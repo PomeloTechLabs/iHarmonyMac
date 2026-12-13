@@ -1,7 +1,7 @@
 import { UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
-import probe from 'libiharmony.so';
+import { start } from 'libiharmony.so';
 
 export default class EntryAbility extends UIAbility {
   private bootRequested: boolean = false;
@@ -28,7 +28,7 @@ export default class EntryAbility extends UIAbility {
     if (showPanel && this.bootRequested) { return; }
     AppStorage.setOrCreate('iHarmonyPanel', showPanel);
     AppStorage.setOrCreate('iHarmonyMacOS', mode.startsWith('macos-'));
-    const status = probe.start(this.context.filesDir, mode, this.context.resourceDir);
+    const status: number = start(this.context.filesDir, mode, this.context.resourceDir);
     if (showPanel && status === 0) { this.bootRequested = true; }
     hilog.info(0x1200, 'IHarmony', 'request mode=%{public}s status=%{public}d', mode, status);
   }
