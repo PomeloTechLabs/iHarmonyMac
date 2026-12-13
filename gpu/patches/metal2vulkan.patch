@@ -1,0 +1,1389 @@
+--- a/crates/metal2vulkan-runtime/Cargo.toml
++++ b/crates/metal2vulkan-runtime/Cargo.toml
+@@ -25,6 +25,7 @@
+ metal2vulkan = { version = "=0.2.0", path = "../metal2vulkan", features = ["ash"] }
+ # The stage keys of kernels past the stage bound, and the digest of a device's enables.
+ sha2.workspace = true
++rspirv = "=0.13.0"
+ 
+ # The host clock of command buffer times, and the ids of the runtime's threads, on unix.
+ [target.'cfg(unix)'.dependencies]
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -966,8 +966,9 @@
+     }
+ 
+     /// `fillBuffer:range:value:`: `value` in every byte of `range` of `buffer`, one
+-    /// `vkCmdFillBuffer` of the byte four times over in each word. The command buffer keeps the
+-    /// buffer until it retires.
++    /// `vkCmdFillBuffer` of the byte four times over in each word, or one `vkCmdUpdateBuffer` of
++    /// the bytes where the driver's fill of that range writes nothing (`crate::fill::words`). The
++    /// command buffer keeps the buffer until it retires.
+     ///
+     /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::FillRange`] for an
+     /// empty range or one past the buffer's end; [`Gap::FillAlignment`] for a range that does not
+@@ -1019,12 +1020,14 @@
+                 command,
+                 &vk::DependencyInfo::default().memory_barriers(&earlier),
+             );
+-            device.cmd_fill_buffer(
++            crate::fill::words(
++                device,
+                 command,
++                core.fill_skips(),
+                 vk_buffer,
+                 offset,
+                 length,
+-                u32::from_ne_bytes([value; 4]),
++                value,
+             );
+             device.cmd_pipeline_barrier2(
+                 command,
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -255,6 +255,7 @@
+     extensions: Vec<CString>,
+     /// The consumer's features enabled.
+     consumer_features: Vec<ConsumerFeature>,
++    shader_int64: bool,
+     pub(crate) queues: Queues,
+     pub(crate) memory_types: floor::MemoryTypes,
+     /// The flushes and invalidates of Shared memory where its type is not host-coherent: the
+@@ -266,16 +267,23 @@
+     /// requirements allow.
+     pub(crate) device_local: u32,
+     unified_memory: bool,
++    /// Whether the driver's `vkCmdFillBuffer` writes nothing for some ranges
++    /// ([`Core::fill_skips`]).
++    fill_skips: bool,
+     pub(crate) counters: Counters,
+     /// What the device's timestamps count.
+     pub(crate) ticks: Ticks,
+     /// `VK_EXT_calibrated_timestamps`, the floor's: the GPU's clock read with the host's.
+-    pub(crate) calibrated: ash::ext::calibrated_timestamps::Device,
++    pub(crate) calibrated: Option<ash::ext::calibrated_timestamps::Device>,
+     /// Device creation enabled the attachment feedback loop (`floor::Capabilities::feedback_loop`):
+     /// a draw reads an attachment of its pass with the image in the feedback layout, through a
+     /// pipeline of a state whose functions can read a texture, which takes the loop's colour flag
+     /// at the state's make (`crate::render::Draws::reads_textures`).
+     pub(crate) feedback_loop: bool,
++    /// `floor::Capabilities::raster_order`: a pass of the own inputs form takes the
++    /// rasterization-order flag on its subpass, and its pipelines the matching colour-blend flag,
++    /// so a draw's reads answer its own earlier fragments as Metal's do.
++    pub(crate) raster_order: bool,
+     /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
+     /// the render pass objects the device keeps.
+     pub(crate) render_passes: crate::render_pass::RenderPasses,
+@@ -674,6 +682,7 @@
+             mut portability,
+             mut feedback_loop,
+             mut divisor,
++            mut raster_order,
+             mut border_swizzle,
+             mut linear_attachment,
+             mut fault,
+@@ -730,6 +739,9 @@
+         }
+         if capabilities.feedback_loop {
+             features = features.push_next(&mut feedback_loop);
++        }
++        if capabilities.raster_order {
++            features = features.push_next(&mut raster_order);
+         }
+         if enabled(ash::khr::vertex_attribute_divisor::NAME)
+             || enabled(ash::ext::vertex_attribute_divisor::NAME)
+@@ -860,7 +872,8 @@
+             properties.properties.limits.timestamp_period,
+             families[family as usize].timestamp_valid_bits,
+         );
+-        let calibrated = ash::ext::calibrated_timestamps::Device::new(vk_instance, &device);
++        let calibrated = enabled(ash::ext::calibrated_timestamps::NAME)
++            .then(|| ash::ext::calibrated_timestamps::Device::new(vk_instance, &device));
+         // SAFETY: the device was made from `raw` with `capabilities.extensions`.
+         let imports = unsafe {
+             Imports::new(
+@@ -941,6 +954,9 @@
+             arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
+             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
+         };
++        // Qualcomm's driver, every version: the one measured is the only one known, and a fill
++        // recorded the other way writes the same bytes on a driver without the fault.
++        let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+@@ -973,15 +989,18 @@
+             family,
+             extensions,
+             consumer_features,
++            shader_int64: capabilities.features.core.shader_int64 == vk::TRUE,
+             queues: Queues { runtime, present },
+             memory_types,
+             coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
+             device_local,
+             unified_memory,
++            fill_skips,
+             counters,
+             ticks,
+             calibrated,
+             feedback_loop: capabilities.feedback_loop,
++            raster_order: capabilities.raster_order,
+             render_passes,
+             fault,
+             mesh,
+@@ -1905,6 +1924,13 @@
+ }
+ 
+ impl Core {
++    pub(crate) fn shader_words<'a>(&self, words: &'a [u32]) -> Result<std::borrow::Cow<'a, [u32]>, Error> {
++        if cfg!(target_env = "ohos") && !self.shader_int64 {
++            return crate::ohos_int64::lower(words);
++        }
++        Ok(std::borrow::Cow::Borrowed(words))
++    }
++
+     /// The layout of a pipeline that reads set 3 where `inputs` ([`Core::inputs_layout`], which a
+     /// pipeline that reads it is made only beside: `crate::pipeline::reads_input_attachments`),
+     /// else of one that reads set 2 where `planes` ([`Core::planes_layout`], likewise:
+@@ -2029,6 +2055,14 @@
+     /// its own ([`Device::new_heap_texture`]).
+     pub(crate) fn unified_memory(&self) -> bool {
+         self.unified_memory
++    }
++
++    /// Whether the driver's `vkCmdFillBuffer` writes nothing for a range that starts on a
++    /// multiple of 64 KiB past the buffer's start and is shorter than 64 KiB
++    /// (`crate::fill::skipped`, where it was measured): Qualcomm's driver. The runtime's fills of
++    /// such a range are recorded as updates there (`crate::fill::words`).
++    pub(crate) fn fill_skips(&self) -> bool {
++        self.fill_skips
+     }
+ 
+     /// A block of `class` for `len` bytes ([`Pool::take`]).
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/driver_guard.rs
+@@ -0,0 +1,173 @@
++//! A driver's pipeline compile that faults, on Android: the vendor's shader compiler runs in this
++//! process, and one shader it dereferences a null pointer over would end every consumer's device
++//! with it. [`guarded`] runs a call into the driver so that a fault on its thread, inside the
++//! call, ends the call alone: the thread leaves the driver's frames as they are (what they held
++//! is lost) and the call is answered as failed.
++//!
++//! Elsewhere the call runs as it is.
++
++#[cfg(target_os = "android")]
++mod imp {
++    use std::cell::UnsafeCell;
++    use std::mem::MaybeUninit;
++    use std::sync::Once;
++    use std::sync::atomic::{AtomicI32, Ordering};
++
++    /// A thread inside a guarded call: its id (0 free, negative taken and not yet armed), the
++    /// signal that ended its call, and where it goes back to.
++    struct Slot {
++        tid: AtomicI32,
++        signal: AtomicI32,
++        env: Env,
++    }
++
++    /// A `sigjmp_buf`, larger than bionic's (32 words on arm64).
++    #[repr(C, align(16))]
++    struct Env(UnsafeCell<[u64; 64]>);
++
++    // SAFETY: a slot's `env` is its one thread's, from its taking the slot to its giving it back.
++    unsafe impl Sync for Slot {}
++
++    const SLOTS: usize = 16;
++    static TABLE: [Slot; SLOTS] = [const {
++        Slot {
++            tid: AtomicI32::new(0),
++            signal: AtomicI32::new(0),
++            env: Env(UnsafeCell::new([0; 64])),
++        }
++    }; SLOTS];
++
++    const SIGNALS: [libc::c_int; 5] = [
++        libc::SIGSEGV,
++        libc::SIGBUS,
++        libc::SIGILL,
++        libc::SIGFPE,
++        libc::SIGABRT,
++    ];
++
++    /// The handlers the process had, which take a signal that is not a guarded call's.
++    struct Before(UnsafeCell<[MaybeUninit<libc::sigaction>; SIGNALS.len()]>);
++    // SAFETY: written once, under `INSTALL`, before the handlers that read it are set.
++    unsafe impl Sync for Before {}
++    static BEFORE: Before = Before(UnsafeCell::new([MaybeUninit::uninit(); SIGNALS.len()]));
++    static INSTALL: Once = Once::new();
++
++    unsafe extern "C" {
++        fn sigsetjmp(env: *mut u64, save_mask: libc::c_int) -> libc::c_int;
++        fn siglongjmp(env: *mut u64, value: libc::c_int) -> !;
++    }
++
++    extern "C" fn on_signal(
++        signal: libc::c_int,
++        info: *mut libc::siginfo_t,
++        context: *mut libc::c_void,
++    ) {
++        // SAFETY: `gettid` is async-signal-safe.
++        let tid = unsafe { libc::gettid() };
++        for slot in &TABLE {
++            if slot.tid.load(Ordering::Acquire) == tid {
++                slot.signal.store(signal, Ordering::Release);
++                slot.tid.store(-tid, Ordering::Release);
++                // SAFETY: the slot is this thread's and armed: `enter` filled `env` on this
++                // thread, and its frame is live, below the driver's.
++                unsafe { siglongjmp(slot.env.0.get().cast(), 1) }
++            }
++        }
++        // Not a guarded call's: the handler the process had (the system's crash reporter).
++        let index = SIGNALS.iter().position(|s| *s == signal);
++        // SAFETY: `BEFORE` was written before this handler was set.
++        let before = index.map(|i| unsafe { (*BEFORE.0.get())[i].assume_init() });
++        match before {
++            Some(before)
++                if before.sa_sigaction != libc::SIG_DFL && before.sa_sigaction != libc::SIG_IGN =>
++            {
++                if before.sa_flags & libc::SA_SIGINFO != 0 {
++                    // SAFETY: a handler of this signature, as its flags say.
++                    let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
++                        unsafe { std::mem::transmute(before.sa_sigaction) };
++                    handler(signal, info, context);
++                } else {
++                    // SAFETY: a handler of this signature, as its flags say.
++                    let handler: extern "C" fn(libc::c_int) =
++                        unsafe { std::mem::transmute(before.sa_sigaction) };
++                    handler(signal);
++                }
++            }
++            _ => {
++                // SAFETY: sets the signal's default action; the fault runs again under it.
++                unsafe { libc::signal(signal, libc::SIG_DFL) };
++            }
++        }
++    }
++
++    fn install() {
++        INSTALL.call_once(|| {
++            for (i, signal) in SIGNALS.iter().enumerate() {
++                // SAFETY: a zeroed `sigaction` is valid; the handler is async-signal-safe.
++                unsafe {
++                    let mut action: libc::sigaction = std::mem::zeroed();
++                    action.sa_sigaction = on_signal as *const () as usize;
++                    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
++                    libc::sigemptyset(&mut action.sa_mask);
++                    let before = (*BEFORE.0.get())[i].as_mut_ptr();
++                    libc::sigaction(*signal, &action, before);
++                }
++            }
++        });
++    }
++
++    /// Runs `call` armed. `false` where a signal ended it.
++    #[inline(never)]
++    unsafe fn enter(slot: &Slot, tid: libc::c_int, call: &mut dyn FnMut()) -> bool {
++        // SAFETY: the slot is this thread's. Nothing this frame holds is read once the jump
++        // comes back here.
++        if unsafe { sigsetjmp(slot.env.0.get().cast(), 1) } != 0 {
++            return false;
++        }
++        slot.tid.store(tid, Ordering::Release);
++        call();
++        slot.tid.store(-tid, Ordering::Release);
++        true
++    }
++
++    /// `call`'s answer, or the signal that ended it on this thread.
++    pub(crate) fn guarded<T>(call: impl FnOnce() -> T) -> Result<T, i32> {
++        install();
++        // SAFETY: no precondition.
++        let tid = unsafe { libc::gettid() };
++        let taken = TABLE.iter().find(|slot| {
++            slot.tid
++                .compare_exchange(0, -tid, Ordering::AcqRel, Ordering::Relaxed)
++                .is_ok()
++        });
++        // More threads inside the driver than slots: the call as it is.
++        let Some(slot) = taken else {
++            return Ok(call());
++        };
++        let mut call = Some(call);
++        let mut answer = None;
++        // SAFETY: the slot is this thread's until it is given back below.
++        let whole = unsafe {
++            enter(slot, tid, &mut || {
++                if let Some(call) = call.take() {
++                    answer = Some(call());
++                }
++            })
++        };
++        let signal = slot.signal.swap(0, Ordering::AcqRel);
++        slot.tid.store(0, Ordering::Release);
++        match (whole, answer) {
++            (true, Some(answer)) => Ok(answer),
++            _ => Err(signal),
++        }
++    }
++}
++
++#[cfg(target_os = "android")]
++pub(crate) use imp::guarded;
++
++/// `call`'s answer: no driver is guarded here.
++#[cfg(not(target_os = "android"))]
++pub(crate) fn guarded<T>(call: impl FnOnce() -> T) -> Result<T, i32> {
++    Ok(call())
++}
+--- a/crates/metal2vulkan-runtime/src/fill.rs
++++ b/crates/metal2vulkan-runtime/src/fill.rs
+@@ -12,6 +12,50 @@
+ /// a row of blocks of a block-compressed texture 16,384 texels wide (4,096 blocks of 16 bytes),
+ /// so that [`zero_regions`] copies a texture of Metal's widest in bands of whole rows.
+ pub(crate) const ZEROS: u64 = 64 << 10;
++
++/// The boundary a skipped fill starts on, and the size it is below ([`skipped`]).
++const SKIP_UNIT: u64 = 64 << 10;
++
++/// Whether a `vkCmdFillBuffer` of `size` bytes at `offset` writes nothing on a driver whose
++/// fills skip ([`Core::fill_skips`]): one that starts on a multiple of 64 KiB past the buffer's
++/// start and is shorter than 64 KiB. **Measured** on an Adreno 840 (Qualcomm's driver
++/// 0x8034a003, Vulkan 1.4.295, Android 16, 2026-12-08) by a program of plain Vulkan calls on a
++/// 1 MiB buffer, bound at 0, 4 KiB and 64 KiB of its memory alike: of 177 fills, of 4 bytes to
++/// 128 KiB at 18 offsets, the 36 of this form wrote nothing and every other wrote its range;
++/// `vkCmdUpdateBuffer` and `vkCmdCopyBuffer` of the same ranges wrote every one.
++pub(crate) fn skipped(offset: u64, size: u64) -> bool {
++    offset != 0 && offset.is_multiple_of(SKIP_UNIT) && size < SKIP_UNIT
++}
++
++/// Records `value` in every byte of the whole 4-byte words `offset..offset + size` of `buffer`:
++/// one `vkCmdFillBuffer`, or, where the driver's fill of that range writes nothing (`skips` and
++/// [`skipped`]), one `vkCmdUpdateBuffer` of the bytes, which is at most 64 KiB there, the most
++/// the command takes.
++///
++/// # Safety
++///
++/// `command` is recording outside a render pass; `buffer` has transfer-destination usage, and
++/// `offset..offset + size`, whole words, lies in it.
++pub(crate) unsafe fn words(
++    device: &ash::Device,
++    command: vk::CommandBuffer,
++    skips: bool,
++    buffer: vk::Buffer,
++    offset: u64,
++    size: u64,
++    value: u8,
++) {
++    // SAFETY: the caller's contract; an update's bytes are within the command's 64 KiB.
++    unsafe {
++        match skips && skipped(offset, size) {
++            true => device.cmd_update_buffer(command, buffer, offset, &vec![value; size as usize]),
++            false => {
++                let word = u32::from_ne_bytes([value; 4]);
++                device.cmd_fill_buffer(command, buffer, offset, size, word);
++            }
++        }
++    }
++}
+ 
+ /// The commands that zero `offset..end`: a fill of the whole 4-byte words inside the range, and
+ /// copies from the zero source for the bytes outside them (a fill writes whole words only).
+@@ -57,7 +101,8 @@
+     }
+ }
+ 
+-/// Records the commands that zero `offset..end` of `buffer` into `command`.
++/// Records the commands that zero `offset..end` of `buffer` into `command`, the fill as the
++/// driver takes it (`skips`, [`words`]).
+ ///
+ /// # Safety
+ ///
+@@ -66,6 +111,7 @@
+ pub(crate) unsafe fn record(
+     device: &ash::Device,
+     command: vk::CommandBuffer,
++    skips: bool,
+     zeros: Option<vk::Buffer>,
+     buffer: vk::Buffer,
+     offset: u64,
+@@ -84,7 +130,7 @@
+     // SAFETY: the caller's contract.
+     unsafe {
+         if let Some((start, end)) = plan.fill {
+-            device.cmd_fill_buffer(command, buffer, start, end - start, 0);
++            words(device, command, skips, buffer, start, end - start, 0);
+         }
+         if let Some(zeros) = zeros.filter(|_| !copies.is_empty()) {
+             device.cmd_copy_buffer(command, zeros, buffer, &copies);
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -152,6 +152,15 @@
+ /// (`Capabilities::feedback_loop`).
+ pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback_loop_layout::NAME];
+ 
++/// The device extension of rasterization-order attachment access
++/// (`VK_EXT_rasterization_order_attachment_access`): device creation enables it, with its colour
++/// feature, where the device lists it and reports the feature. With it a subpass whose draws read
++/// their colour attachments in place orders a fragment's read after every earlier fragment of the
++/// same draw that covers its pixel, as Metal orders them in primitive order, in place of Vulkan's
++/// order between draws alone.
++pub const RASTER_ORDER_EXTENSIONS: &[&CStr] =
++    &[ash::ext::rasterization_order_attachment_access::NAME];
++
+ /// The device extension of a sampler's border colour through a view's component mapping
+ /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
+ /// which no feature is enabled: device creation enables both, with the border swizzle's two
+@@ -441,6 +450,10 @@
+     /// and `VK_EXT_vertex_attribute_divisor` (the same structure): read and enabled only where the
+     /// device lists one of them, and then only the step-rate feature.
+     pub divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR<'static>,
++    /// `VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT`, of
++    /// `VK_EXT_rasterization_order_attachment_access`: read where the device lists it, and
++    /// enabled, its colour feature, where it reports that ([`RASTER_ORDER_EXTENSIONS`]).
++    pub raster_order: vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT<'static>,
+     /// `VkPhysicalDeviceBorderColorSwizzleFeaturesEXT`, of `VK_EXT_border_color_swizzle`: read
+     /// where the device lists it, and enabled, both features, where it reports
+     /// `borderColorSwizzleFromImage` ([`BORDER_SWIZZLE_EXTENSIONS`]).
+@@ -524,6 +537,9 @@
+     };
+     (@structure divisor) => {
+         "VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR"
++    };
++    (@structure raster_order) => {
++        "VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT"
+     };
+     (@structure border_swizzle) => {
+         "VkPhysicalDeviceBorderColorSwizzleFeaturesEXT"
+@@ -844,6 +860,13 @@
+ pub(crate) const BARYCENTRICS: &[Feature] =
+     &[feature!(barycentric.fragment_shader_barycentric => FragmentShaderBarycentric)];
+ 
++/// The colour feature of `VK_EXT_rasterization_order_attachment_access`
++/// ([`RASTER_ORDER_EXTENSIONS`]): enabled where the device lists the extension and reports it.
++pub(crate) const RASTER_ORDER: &[Feature] = &[feature!(
++    raster_order.rasterization_order_color_attachment_access
++        => RasterizationOrderColorAttachmentAccess
++)];
++
+ /// The features of `VK_EXT_border_color_swizzle` ([`BORDER_SWIZZLE_EXTENSIONS`]): enabled together
+ /// where the device lists the extensions and reports `borderColorSwizzleFromImage` (Vulkan requires
+ /// `borderColorSwizzle` of a device that lists it), and neither otherwise. No answer chooses a
+@@ -1180,6 +1203,12 @@
+     /// whose functions can read a texture take. Where it does not hold, a draw reads through a
+     /// copy of the image, and every pass renders through a render pass object.
+     pub feedback_loop: bool,
++    /// The colour feature of [`RASTER_ORDER_EXTENSIONS`] holds: a subpass whose draws read their
++    /// colour attachments in place takes the rasterization-order flag, and the pipelines of such a
++    /// pass the matching colour-blend flag, so a fragment's read answers every earlier fragment of
++    /// its own draw that covers its pixel, as Metal's does. Read only where
++    /// [`feedback_loop`](Self::feedback_loop) does not hold, whose feedback layout orders the same.
++    pub raster_order: bool,
+     /// The features device creation enables: every one the floor requires, each of the optional,
+     /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
+     /// and fault-report ones the device reports, the attachment-read ones where
+@@ -1337,6 +1366,7 @@
+         let feedback_loop_listed = listed(ash::ext::attachment_feedback_loop_layout::NAME);
+         let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
+             || listed(ash::ext::vertex_attribute_divisor::NAME);
++        let raster_order_listed = listed(ash::ext::rasterization_order_attachment_access::NAME);
+         let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
+         let linear_attachment_listed = listed(ash::nv::linear_color_attachment::NAME);
+         let fault_listed = listed(ash::ext::device_fault::NAME);
+@@ -1361,6 +1391,7 @@
+             portability,
+             feedback_loop,
+             divisor,
++            raster_order,
+             border_swizzle,
+             linear_attachment,
+             fault,
+@@ -1403,6 +1434,9 @@
+         if divisor_listed {
+             features = features.push_next(&mut *divisor);
+         }
++        if raster_order_listed {
++            features = features.push_next(&mut *raster_order);
++        }
+         if border_swizzle_listed {
+             features = features.push_next(&mut *border_swizzle);
+         }
+@@ -1447,6 +1481,7 @@
+         portability.p_next = std::ptr::null_mut();
+         feedback_loop.p_next = std::ptr::null_mut();
+         divisor.p_next = std::ptr::null_mut();
++        raster_order.p_next = std::ptr::null_mut();
+         border_swizzle.p_next = std::ptr::null_mut();
+         linear_attachment.p_next = std::ptr::null_mut();
+         fault.p_next = std::ptr::null_mut();
+@@ -1470,6 +1505,16 @@
+     }
+ }
+ 
++// On OHOS, only enable the optional operations the Vulkan driver reports.
++// Missing shader features remain absent from the translator's Vulkan profile.
++fn ohos_optional(feature: &Feature) -> bool {
++    cfg!(target_env = "ohos") && matches!(
++        feature.member, "shader_int64" | "logic_op" | "shader_output_layer" |
++        "multi_viewport" | "shader_output_viewport_index" | "dual_src_blend" |
++        "vertex_pipeline_stores_and_atomics"
++    )
++}
++
+ /// Decides from what [`query`] read.
+ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+     if device.version < VERSION {
+@@ -1478,7 +1523,9 @@
+         });
+     }
+     let mut missing = Vec::new();
+-    for &extension in DEVICE_EXTENSIONS {
++    let calibrated = ash::ext::calibrated_timestamps::NAME;
++    let required_extension = |name| !cfg!(target_env = "ohos") || name != calibrated;
++    for &extension in DEVICE_EXTENSIONS.iter().filter(|&&name| required_extension(name)) {
+         if !device
+             .extensions
+             .iter()
+@@ -1497,7 +1544,7 @@
+     for feature in REQUIRED.iter().chain(portability) {
+         if *(feature.field)(&mut reported) == vk::TRUE {
+             *(feature.field)(&mut features) = vk::TRUE;
+-        } else {
++        } else if !ohos_optional(feature) {
+             missing.push(Missing::Feature {
+                 structure: feature.structure,
+                 member: vulkan_name(feature.member),
+@@ -1534,7 +1581,7 @@
+         missing.extend(lacking);
+     }
+     for domain in TIME_DOMAINS {
+-        if !device.time_domains.contains(&domain) {
++        if !cfg!(target_env = "ohos") && !device.time_domains.contains(&domain) {
+             missing.push(Missing::TimeDomain(time_domain_name(domain)));
+         }
+     }
+@@ -1560,6 +1607,13 @@
+         && (ATTACHMENT_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if feedback_loop {
+         for feature in ATTACHMENT_READS {
++            *(feature.field)(&mut features) = vk::TRUE;
++        }
++    }
++    let raster_order = RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
++        && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
++    if raster_order {
++        for feature in RASTER_ORDER {
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
+@@ -1621,15 +1675,20 @@
+         texel_offset_operand: features.maintenance8.maintenance8 == vk::TRUE,
+         attachment_reads,
+         feedback_loop,
++        raster_order,
+         features,
+         extensions: DEVICE_EXTENSIONS
+             .iter()
++            .filter(|&&name| required_extension(name) || (
++                listed(name) && TIME_DOMAINS.iter().all(|domain| device.time_domains.contains(domain))
++            ))
+             .chain(
+                 OPTIONAL_EXTENSIONS
+                     .iter()
+                     .filter(|&&extension| listed(extension)),
+             )
+             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
++            .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
+             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+             .chain(
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -204,6 +204,8 @@
+     &["vulkan-1.dll"]
+ } else if cfg!(target_vendor = "apple") {
+     &["libvulkan.dylib", "libvulkan.1.dylib"]
++} else if cfg!(target_env = "ohos") {
++    &["libvulkan.so"]
+ } else {
+     &["libvulkan.so.1", "libvulkan.so"]
+ };
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -27,6 +27,7 @@
+ mod depth_stencil;
+ mod device;
+ mod dgc;
++mod driver_guard;
+ mod encoder;
+ mod error;
+ mod event;
+@@ -73,6 +74,7 @@
+ mod tests;
+ mod texture;
+ mod times;
++mod ohos_int64;
+ mod visibility;
+ 
+ pub use arrays::{IndexClass, IndexGrant, ResourceId};
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/ohos_int64.rs
+@@ -0,0 +1,260 @@
++use crate::Error;
++use ash::vk;
++use rspirv::binary::Assemble;
++use rspirv::dr::{self, Instruction, Operand as O};
++use rspirv::spirv::{Capability, Op, Word};
++use std::borrow::Cow;
++use std::collections::{HashMap, HashSet};
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++pub(crate) fn lower(words: &[u32]) -> Result<Cow<'_, [u32]>, Error> {
++    // The module header precedes instructions of (word count, opcode).
++    let mut at = 5;
++    while let Some(&instruction) = words.get(at) {
++        let width = (instruction >> 16) as usize;
++        if width == 0 || width > words.len() - at {
++            return Err(Error::vulkan("invalid SPIR-V")(vk::Result::ERROR_INVALID_SHADER_NV));
++        }
++        if instruction as u16 == Op::Capability as u16 && width == 2
++            && words[at + 1] == Capability::Int64 as u32
++        {
++            return match lower_addresses(words) {
++                Ok(lowered) => Ok(Cow::Owned(lowered)),
++                Err(reason) => {
++                    record_refusal(words, &reason);
++                    Err(Error::vulkan("OHOS SPIR-V Int64 lowering")(vk::Result::ERROR_FEATURE_NOT_PRESENT))
++                }
++            };
++        }
++        at += width;
++    }
++    Ok(Cow::Borrowed(words))
++}
++
++fn record_refusal(words: &[u32], reason: &str) {
++    static COUNT: AtomicUsize = AtomicUsize::new(0);
++    let number = COUNT.fetch_add(1, Ordering::Relaxed);
++    if number >= 8 {
++        return;
++    }
++    if let Some(directory) = std::env::var_os("XDG_CACHE_HOME") {
++        let directory = std::path::Path::new(&directory);
++        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
++        let _ = std::fs::write(directory.join(format!("m2v-int64-{number}.spv")), bytes);
++        let _ = std::fs::write(directory.join(format!("m2v-int64-{number}.txt")), reason);
++    }
++}
++
++/// Rewrite address transport through scalar Int64 to the two-word representation
++/// from GL_EXT_buffer_reference_uvec2. Memory fields keep their byte offsets and size.
++pub(crate) fn lower_addresses(words: &[u32]) -> Result<Vec<u32>, String> {
++    let mut module = dr::load_words(words).map_err(|error| error.to_string())?;
++    let mut types = HashSet::new();
++    let mut word_types = HashSet::new();
++    let mut uint = None;
++    let mut boolean = None;
++    for inst in &module.types_global_values {
++        match (inst.class.opcode, inst.operands.as_slice()) {
++            (Op::TypeInt, [O::LiteralBit32(64), O::LiteralBit32(0)]) => {
++                types.extend(inst.result_id);
++            }
++            (Op::TypeInt, [O::LiteralBit32(64), _]) => return Err("signed Int64".into()),
++            (Op::TypeInt, [O::LiteralBit32(32), O::LiteralBit32(signed)]) => {
++                word_types.extend(inst.result_id);
++                if *signed == 0 {
++                    uint = inst.result_id;
++                }
++            }
++            (Op::TypeBool, _) => boolean = inst.result_id,
++            _ => {}
++        }
++    }
++    let uint = uint.ok_or("no unsigned 32-bit type")?;
++    let pair = module.types_global_values.iter().find_map(|inst| {
++        (inst.class.opcode == Op::TypeVector &&
++            inst.operands == [O::IdRef(uint), O::LiteralBit32(2)])
++            .then_some(inst.result_id).flatten()
++    }).ok_or("no unsigned 32-bit pair")?;
++    let values: HashMap<Word, Word> = module
++        .all_inst_iter()
++        .filter_map(|inst| inst.result_id.zip(inst.result_type))
++        .collect();
++    let physical: HashSet<Word> = module.types_global_values.iter()
++        .filter(|inst| inst.class.opcode == Op::TypePointer && matches!(
++            inst.operands.first(), Some(O::StorageClass(rspirv::spirv::StorageClass::PhysicalStorageBuffer))
++        ))
++        .filter_map(|inst| inst.result_id).collect();
++
++    let header = module.header.as_ref().ok_or("no SPIR-V header")?;
++    let version = header.version;
++    let mut next = header.bound;
++    module.capabilities.retain(|inst| inst.operands != [O::Capability(Capability::Int64)]);
++    module.types_global_values.retain(|inst| !inst.result_id.is_some_and(|id| types.contains(&id)));
++    // A push-constant struct can refer to an address before the vector's
++    // original declaration. Put its two dependency-free types first.
++    let globals = &mut module.types_global_values;
++    let uint_at = globals.iter().position(|inst| inst.result_id == Some(uint)).ok_or("no uint type")?;
++    let uint_type = globals.remove(uint_at);
++    let pair_at = globals.iter().position(|inst| inst.result_id == Some(pair)).ok_or("no pair type")?;
++    let pair_type = globals.remove(pair_at);
++    globals.splice(0..0, [uint_type, pair_type]);
++
++    // Split the words of a wide literal before the composite that uses them.
++    let mut constant = |value| Instruction::new(
++        Op::Constant, Some(uint), Some(new_id(&mut next)), vec![O::LiteralBit32(value)],
++    );
++    let mut rewritten = Vec::with_capacity(globals.len());
++    for mut inst in globals.drain(..) {
++        if inst.class.opcode == Op::Constant && inst.result_type.is_some_and(|ty| types.contains(&ty)) {
++            let [O::LiteralBit64(value)] = inst.operands.as_slice() else {
++                return Err("invalid Int64 constant".into());
++            };
++            let low = constant(*value as u32);
++            let high = constant((*value >> 32) as u32);
++            inst = Instruction::new(
++                Op::ConstantComposite, Some(pair), inst.result_id,
++                vec![O::IdRef(low.result_id.unwrap()), O::IdRef(high.result_id.unwrap())],
++            );
++            rewritten.extend([low, high]);
++        }
++        rewritten.push(inst);
++    }
++    let zero = constant(0);
++    let one = constant(1);
++    let sign_bit = constant(31);
++    let (zero_id, one_id, sign_bit_id) = (
++        zero.result_id.unwrap(), one.result_id.unwrap(), sign_bit.result_id.unwrap(),
++    );
++    rewritten.extend([zero, one, sign_bit]);
++    let boolean = boolean.unwrap_or_else(|| {
++        let id = new_id(&mut next);
++        rewritten.push(Instruction::new(Op::TypeBool, None, Some(id), Vec::new()));
++        id
++    });
++    let boolean_pair = rewritten.iter().find_map(|inst| {
++        (inst.class.opcode == Op::TypeVector &&
++            inst.operands == [O::IdRef(boolean), O::LiteralBit32(2)])
++            .then_some(inst.result_id).flatten()
++    }).unwrap_or_else(|| {
++        let id = new_id(&mut next);
++        rewritten.push(Instruction::new(
++            Op::TypeVector, None, Some(id), vec![O::IdRef(boolean), O::LiteralBit32(2)],
++        ));
++        id
++    });
++    *globals = rewritten;
++
++    for block in module.functions.iter_mut().flat_map(|f| f.blocks.iter_mut()) {
++        let source = std::mem::take(&mut block.instructions);
++        for inst in source {
++            let out = &mut block.instructions;
++            let inputs = inst.operands.as_slice();
++            let wide = |id| values.get(id).is_some_and(|ty| types.contains(ty));
++            match (inst.class.opcode, inputs) {
++                (Op::SConvert | Op::UConvert, [O::IdRef(input)])
++                    if inst.result_type.is_some_and(|ty| types.contains(&ty))
++                        && values.get(input).is_some_and(|ty| word_types.contains(ty)) =>
++                {
++                    let low = if values.get(input) == Some(&uint) {
++                        *input
++                    } else {
++                        emit(out, &mut next, Op::Bitcast, uint, vec![O::IdRef(*input)])
++                    };
++                    let high = if inst.class.opcode == Op::SConvert {
++                        emit(out, &mut next, Op::ShiftRightArithmetic, uint,
++                             vec![O::IdRef(low), O::IdRef(sign_bit_id)])
++                    } else {
++                        zero_id
++                    };
++                    out.push(Instruction::new(Op::CompositeConstruct, Some(pair), inst.result_id,
++                                              vec![O::IdRef(low), O::IdRef(high)]));
++                }
++                (Op::IAdd, [O::IdRef(a), O::IdRef(b)]) if wide(a) && wide(b) => {
++                    let [a_low, a_high, b_low, b_high] = [(*a, 0), (*a, 1), (*b, 0), (*b, 1)]
++                        .map(|(id, lane)| emit(out, &mut next, Op::CompositeExtract, uint,
++                                              vec![O::IdRef(id), O::LiteralBit32(lane)]));
++                    // Preserve the carry out of the low word, as in VKD3D's OHOS query shader.
++                    let low = emit(out, &mut next, Op::IAdd, uint, vec![O::IdRef(a_low), O::IdRef(b_low)]);
++                    let overflow = emit(out, &mut next, Op::ULessThan, boolean,
++                                        vec![O::IdRef(low), O::IdRef(a_low)]);
++                    let carry = emit(out, &mut next, Op::Select, uint,
++                                     vec![O::IdRef(overflow), O::IdRef(one_id), O::IdRef(zero_id)]);
++                    let high_sum = emit(out, &mut next, Op::IAdd, uint,
++                                        vec![O::IdRef(a_high), O::IdRef(b_high)]);
++                    let high = emit(out, &mut next, Op::IAdd, uint, vec![O::IdRef(high_sum), O::IdRef(carry)]);
++                    out.push(Instruction::new(Op::CompositeConstruct, Some(pair), inst.result_id,
++                                              vec![O::IdRef(low), O::IdRef(high)]));
++                }
++                (Op::IEqual, [O::IdRef(a), O::IdRef(b)]) if wide(a) && wide(b) => {
++                    // Both halves must match for the original scalar comparison to be true.
++                    let equal = emit(out, &mut next, Op::IEqual, boolean_pair,
++                                     vec![O::IdRef(*a), O::IdRef(*b)]);
++                    out.push(Instruction::new(Op::All, Some(boolean), inst.result_id,
++                                              vec![O::IdRef(equal)]));
++                }
++                _ => out.push(inst),
++            }
++        }
++    }
++    module.header.as_mut().unwrap().bound = next;
++
++    for inst in module.all_inst_iter_mut() {
++        let opcode = inst.class.opcode;
++        let result_type = inst.result_type;
++        let returns_address = result_type.is_some_and(|ty| types.contains(&ty));
++        let operand_id = |at| match inst.operands.get(at) {
++            Some(O::IdRef(id)) => Some(*id),
++            _ => None,
++        };
++        let takes_address = inst.operands.iter().any(|operand| match operand {
++            O::IdRef(id) => values.get(id).is_some_and(|ty| types.contains(ty)),
++            _ => false,
++        });
++        let names_type = inst.operands.iter().any(|operand| matches!(operand, O::IdRef(id) if types.contains(id)));
++        if names_type && !matches!(opcode, Op::TypeStruct | Op::TypePointer | Op::TypeFunction | Op::Name) {
++            return Err(format!("Int64 type used by {opcode:?}"));
++        }
++        if returns_address || takes_address {
++            match opcode {
++                Op::ConvertUToPtr if takes_address && result_type.is_some_and(|ty| physical.contains(&ty)) => {
++                    *inst = Instruction::new(Op::Bitcast, result_type, inst.result_id, std::mem::take(&mut inst.operands));
++                }
++                Op::Bitcast if returns_address => {
++                    let source = operand_id(0).and_then(|id| values.get(&id).copied());
++                    if source.is_some_and(|ty| ty == pair || types.contains(&ty)) {
++                        *inst = Instruction::new(Op::CopyObject, Some(pair), inst.result_id, std::mem::take(&mut inst.operands));
++                    }
++                }
++                Op::Bitcast | Op::Load | Op::Store | Op::CopyObject | Op::ConstantNull | Op::Phi |
++                Op::FunctionParameter | Op::Function | Op::FunctionCall | Op::ReturnValue | Op::Name |
++                Op::CompositeExtract | Op::BitwiseAnd | Op::BitwiseOr | Op::BitwiseXor => {}
++                Op::IEqual if result_type == Some(boolean_pair) => {}
++                Op::Select if version >= 0x0001_0400 => {}
++                _ => return Err(format!("Int64 data used by {opcode:?}")),
++            }
++        }
++        if returns_address {
++            inst.result_type = Some(pair);
++        }
++        for operand in &mut inst.operands {
++            if let O::IdRef(id) = operand {
++                if types.contains(id) {
++                    *id = pair;
++                }
++            }
++        }
++    }
++    Ok(module.assemble())
++}
++
++fn new_id(next: &mut Word) -> Word {
++    let id = *next;
++    *next += 1;
++    id
++}
++
++fn emit(out: &mut Vec<Instruction>, next: &mut Word, opcode: Op, ty: Word, args: Vec<O>) -> Word {
++    let id = new_id(next);
++    out.push(Instruction::new(opcode, Some(ty), Some(id), args));
++    id
++}
+--- a/crates/metal2vulkan-runtime/src/own.rs
++++ b/crates/metal2vulkan-runtime/src/own.rs
+@@ -35,7 +35,8 @@
+ 
+ /// `words` as a shader module of `core`'s device.
+ fn module(core: &Core, words: &[u32]) -> Result<vk::ShaderModule, Error> {
+-    let info = vk::ShaderModuleCreateInfo::default().code(words);
++    let words = core.shader_words(words)?;
++    let info = vk::ShaderModuleCreateInfo::default().code(&words);
+     // SAFETY: the words are the translator's SPIR-V for the device's profile.
+     unsafe { core.device.create_shader_module(&info, None) }.map_err(|result| Error::Vulkan {
+         call: "vkCreateShaderModule",
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1556,6 +1556,20 @@
+     resolve: Option<Box<Resolve>>,
+ ) -> Result<Target, Error> {
+     let (load, store) = ops(load, store)?;
++    // A colour the pass does not load (`DontCare`) begins cleared to zero bits. A fragment
++    // function may read such a colour (`[[color(n)]]`) before any draw of the pass writes it, and
++    // an Apple GPU answers zeros there, which a program like Core Animation's compositor relies
++    // on: its passes attach scratch colours they neither load nor store and read them at their
++    // first draw. Vulkan's `DONT_CARE` leaves what the memory last held, which a tiled GPU
++    // (Adreno) hands to that read as it is. A clear costs a tiled GPU a fill of its tile memory
++    // and no read of the image. The clear value the caller gave a colour it does not load is the
++    // default, zero.
++    let load = match load == vk::AttachmentLoadOp::DONT_CARE
++        && attachment.aspects == vk::ImageAspectFlags::COLOR
++    {
++        true => vk::AttachmentLoadOp::CLEAR,
++        false => load,
++    };
+     let layout = match attachment.home {
+         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+         home => home,
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1781,10 +1781,23 @@
+ ) -> Result<vk::Pipeline, Error> {
+     let creation = cache::creation(core);
+     let began = host_time();
+-    let made = create(creation.handle());
++    // A driver whose compiler faults over the shader (Android's run in this process) fails the
++    // one pipeline, not the process.
++    let handle = creation.handle();
++    let made = crate::driver_guard::guarded(|| create(handle));
+     core.counters
+         .pipeline_creation(host_time().saturating_sub(began));
+     drop(creation);
++    let made = match made {
++        Ok(made) => made,
++        Err(signal) => {
++            eprintln!("metal2vulkan: the driver ended {call} with signal {signal}: the pipeline is not made");
++            return Err(Error::Vulkan {
++                call,
++                result: vk::Result::ERROR_UNKNOWN,
++            });
++        }
++    };
+     let pipeline = made.map_err(|(_, result)| Error::Vulkan { call, result })?[0];
+     core.counters.count(Metric::PipelinesCreated);
+     core.counters.rise(Gauge::Pipelines);
+@@ -3194,6 +3207,7 @@
+         let (ids, data) = self.specialization(variant, words);
+         let stage = self.create(&ids, &data);
+         let words = stage.specialize(self.code.words())?;
++        let words = core.shader_words(&words)?.into_owned();
+         // The translator pins a size only for a stage the device lists in
+         // `requiredSubgroupSizeStages`, and the encoder dispatches such a kernel only in whole
+         // subgroups of it, so its full-subgroups flag holds.
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1768,7 +1768,9 @@
+     };
+     let synthesized = g.line_band.is_some()
+         || (pipeline.stages.iter()).any(|stage| !stages.contains(&stage.stage));
+-    let unenabled = !(requirements.features).is_subset(&enabled.features)
++    let unenabled = requirements.features.difference(&enabled.features).any(|&feature| {
++        !cfg!(target_env = "ohos") || feature != metal2vulkan::device::VkFeature::ShaderInt64
++    })
+         || !(requirements.extensions).is_subset(&enabled.extensions);
+     let separate = matches!(
+         (g.depth_format, g.stencil_format),
+@@ -2850,6 +2852,15 @@
+         if let Some(op) = fixed.logic_op {
+             blend = blend.logic_op_enable(true).logic_op(op);
+         }
++        // Of the own inputs form on a device with the rasterization-order feature: the flag its
++        // subpass's matches (`crate::render_pass`), under which a fragment's colour read answers
++        // every earlier fragment of its own draw that covers its pixel, as Metal's does.
++        let ordered_blend = inputs && self.bare.is_some() && core.raster_order;
++        if ordered_blend {
++            blend = blend.flags(
++                vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
++            );
++        }
+         // A state without rasterization takes its discard as dynamic state, which the encoder sets
+         // at each bind: a static discard would leave the fragment shader and output state out of
+         // the pipeline, its attachment formats and the dynamic depth, stencil and blend state above
+@@ -2890,7 +2901,7 @@
+             _ => (self.pass.as_ref(), self.draws.inputs),
+         };
+         info = match pass {
+-            Some(pass) => info.render_pass(pass.handle()).subpass(0),
++            Some(pass) => info.render_pass(pass.handle()).subpass(pass.subpass()),
+             None => info.push_next(&mut rendering),
+         };
+         let mut info = info
+@@ -2909,12 +2920,37 @@
+         if topology == vk::PrimitiveTopology::PATCH_LIST {
+             info = info.tessellation_state(&tessellation);
+         }
+-        made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
++        // What the driver is asked to compile, said where it fails, or for every pipeline where
++        // the modules' words are kept (`M2V_DUMP_SPIRV`, a directory).
++        let described = || {
++            use ash::vk::Handle as _;
++            let modules: Vec<String> = (stages.iter())
++                .map(|s| format!("{:x}:{:#x}", s.module.as_raw(), s.stage.as_raw()))
++                .collect();
++            let colors: Vec<i32> = fixed.colors.iter().map(|f| f.as_raw()).collect();
++            format!(
++                "modules {modules:?} colors {colors:?} depth {} stencil {} samples {} topology {} pass {} inputs {reads_inputs}",
++                fixed.depth.as_raw(),
++                fixed.stencil.as_raw(),
++                fixed.samples.as_raw(),
++                topology.as_raw(),
++                pass.is_some(),
++            )
++        };
++        let kept = std::env::var_os("M2V_DUMP_SPIRV").is_some();
++        if kept {
++            eprintln!("metal2vulkan: pipeline: {}", described());
++        }
++        let made = made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
+             // SAFETY: the modules, the layout and the cache are the device's; each module holds
+             // its constants fixed; the formats are the attachments' the translator maps for the
+             // device, for the features device creation enabled.
+             unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
+-        })
++        });
++        if made.is_err() {
++            eprintln!("metal2vulkan: pipeline not made: {}", described());
++        }
++        made
+     }
+ }
+ 
+@@ -2960,6 +2996,7 @@
+         values.push((constant.id, u64::from(value)));
+     }
+     let words = specialize(&stage.spirv, &values).map_err(Error::translation)?;
++    let words = core.shader_words(&words)?;
+     // The translator's entry points hold no NUL; one that did would name no entry point.
+     let Ok(entry) = CString::new(stage.entry_point.as_str()) else {
+         return Err(Error::Unsupported(Gap::RenderPipeline {
+@@ -2973,6 +3010,13 @@
+     // translator's are, for the features device creation enabled.
+     let module = unsafe { core.device.create_shader_module(&info, None) }
+         .map_err(Error::vulkan("vkCreateShaderModule"))?;
++    // The module's words, by its handle, where a directory is named to keep them in.
++    if let Some(dir) = std::env::var_os("M2V_DUMP_SPIRV") {
++        use ash::vk::Handle as _;
++        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
++        let name = format!("{:x}.spv", module.as_raw());
++        let _ = std::fs::write(std::path::Path::new(&dir).join(name), bytes);
++    }
+     Ok(Module {
+         module,
+         entry,
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2570,7 +2570,10 @@
+         let core = &*self.core;
+         let building = (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+-        if self.in_place_owed {
++        // The rendering's first draw that reads in place pays it too: Vulkan orders the
++        // attachment's load before the draw's input attachment read, and the barrier makes that
++        // order explicit on tiled GPUs whose drivers need it.
++        if self.in_place_owed || !self.drew {
+             let barrier = [vk::MemoryBarrier2::default()
+                 .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                 .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -5,15 +5,20 @@
+ //! dynamic rendering, and makes every render pipeline against a render pass object of its
+ //! attachments' formats and samples ([`RenderPasses::compat`]), in one of two forms:
+ //!
+-//! - Own inputs: the subpass takes each colour attachment below
++//! - Own inputs: the drawing subpass takes each colour attachment below
+ //!   [`IN_PLACE_COLORS`], but a second plane, as the
+ //!   input attachment of the same index too, in the general layout, the one Vulkan leaves a colour
+ //!   and input attachment of one subpass (`VUID-VkSubpassDescription2-layout-02528`), and depends
+ //!   on itself, from colour attachment writes to input attachment reads, by region, so a barrier
+-//!   may be recorded inside it. A pass takes it where each colour it attaches below that bound is
+-//!   its own input ([`own_input`]): its view takes the input attachment usage and the pass renders
+-//!   it in place. A draw of it reads such a colour at its own pixel in place
+-//!   (`crate::render_encoder`).
++//!   may be recorded inside it. A single-sample pass of this form with two or more colour
++//!   attachments prepends an empty subpass 0 that references the pass's attachments and feeds the
++//!   drawing subpass (subpass 1) through a by-region dependency, so attachment loads complete in
++//!   subpass 0 and tile-based renderers stay on their on-chip tile path across load and input
++//!   attachment reads; single-sample passes carry no resolve attachments, so render pass
++//!   compatibility across both subpasses holds (Vulkan 1.4, section 8.3). A pass takes it where
++//!   each colour it attaches below that bound is its own input ([`own_input`]): its view takes the
++//!   input attachment usage and the pass renders it in place. A draw of it reads such a colour at
++//!   its own pixel in place (`crate::render_encoder`).
+ //! - No inputs: the subpass takes no input attachment and has no dependency. Every other pass
+ //!   takes it, and a draw of it reads an attachment through the copy form.
+ //!
+@@ -186,6 +191,22 @@
+             shape.attachments[at as usize] = self.attachments[at as usize];
+         }
+         shape
++    }
++
++    /// Whether this render pass object prepends an empty subpass 0 before its drawing subpass:
++    /// a single-sample pass of the own inputs form with two or more colour attachments.
++    ///
++    /// Single-sample passes have no resolve attachments, so a pipeline's compatibility object and
++    /// each pass's object keep identical attachment references across both subpasses (Vulkan 1.4,
++    /// section 8.3). Separating attachment loads (subpass 0) from in-place input attachment reads
++    /// (subpass 1) through a by-region dependency keeps tile-based renderers on their on-chip tile
++    /// path across load and `subpassLoad`.
++    pub(crate) fn two_subpasses(&self) -> bool {
++        self.inputs.is_some()
++            && self.colors.iter().flatten().count() >= 2
++            && self.resolves.is_empty()
++            && self.depth_stencil_resolve.is_none()
++            && (self.attachments.iter()).all(|a| a.samples == vk::SampleCountFlags::TYPE_1)
+     }
+ 
+     /// Makes the render pass object on `core`'s device.
+@@ -235,6 +256,16 @@
+             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+             .color_attachments(&colors)
+             .input_attachments(&inputs);
++        // With the rasterization-order feature, the own inputs form's subpass orders a fragment's
++        // colour read after every earlier fragment of its own draw that covers its pixel, as Metal
++        // orders them in primitive order; the pipelines of such a pass take the matching
++        // colour-blend flag (`crate::render`). Vulkan then asks for no self-dependency.
++        let ordered = self.inputs.is_some() && core.raster_order;
++        if ordered {
++            subpass = subpass.flags(
++                vk::SubpassDescriptionFlags::RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_EXT,
++            );
++        }
+         if !resolves.is_empty() {
+             subpass = subpass.resolve_attachments(&resolves);
+         }
+@@ -250,35 +281,79 @@
+                 .depth_stencil_resolve_attachment(resolved);
+             subpass = subpass.push_next(&mut resolve);
+         }
+-        // The own inputs form's one dependency, of the subpass on itself: a barrier recorded
+-        // inside it orders its colour attachment writes before its input attachment reads, by
+-        // region (`VUID-VkSubpassDependency2-srcSubpass-06810`).
++        let two_subpasses = self.two_subpasses();
++        let active = u32::from(two_subpasses);
++        // The own inputs form's self-dependency on the drawing subpass: a barrier recorded inside
++        // it orders its colour attachment writes before its input attachment reads, by region
++        // (`VUID-VkSubpassDependency2-srcSubpass-06810`).
+         let dependency = vk::SubpassDependency2::default()
+-            .src_subpass(0)
+-            .dst_subpass(0)
++            .src_subpass(active)
++            .dst_subpass(active)
+             .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+             .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+             .dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ)
+             .dependency_flags(vk::DependencyFlags::BY_REGION);
+-        let subpasses = [subpass];
+-        let dependencies = match self.inputs {
++        let mut subpasses = Vec::with_capacity(if two_subpasses { 2 } else { 1 });
++        if two_subpasses {
++            let mut load_subpass = vk::SubpassDescription2::default()
++                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
++                .color_attachments(&colors);
++            if let Some(depth_stencil) = &depth_stencil {
++                load_subpass = load_subpass.depth_stencil_attachment(depth_stencil);
++            }
++            subpasses.push(load_subpass);
++        }
++        subpasses.push(subpass);
++        // Kept with the rasterization-order flag too, so a barrier the encoder records inside the
++        // subpass stays legal (`VUID-vkCmdPipelineBarrier2-None-07889`); the flag orders the reads
++        // without it.
++        let mut dependencies = match self.inputs {
+             Some(_) => vec![dependency],
+             None => Vec::new(),
+         };
++        if two_subpasses {
++            let mut src_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
++            let mut dst_stage = vk::PipelineStageFlags::FRAGMENT_SHADER
++                | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
++            let mut src_access = vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
++            let mut dst_access = vk::AccessFlags::INPUT_ATTACHMENT_READ
++                | vk::AccessFlags::COLOR_ATTACHMENT_READ
++                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
++            if depth_stencil.is_some() {
++                let ds_stage = vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
++                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
++                src_stage |= ds_stage;
++                dst_stage |= ds_stage;
++                src_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
++                dst_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
++                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
++            }
++            dependencies.push(
++                vk::SubpassDependency2::default()
++                    .src_subpass(0)
++                    .dst_subpass(1)
++                    .src_stage_mask(src_stage)
++                    .dst_stage_mask(dst_stage)
++                    .src_access_mask(src_access)
++                    .dst_access_mask(dst_access)
++                    .dependency_flags(vk::DependencyFlags::BY_REGION),
++            );
++        }
+         let info = vk::RenderPassCreateInfo2::default()
+             .attachments(&attachments)
+             .subpasses(&subpasses)
+             .dependencies(&dependencies);
+         // SAFETY: the info is valid: each attachment's layout suits each reference to it, a colour
+-        // attachment that is an input attachment too in the general layout, and the dependency
+-        // is of the subpass on itself, in framebuffer-space stages, by region.
++        // attachment that is an input attachment too in the general layout, and every dependency
++        // uses framebuffer-space stages by region.
+         let pass = unsafe { core.device.create_render_pass2(&info, None) }
+             .map_err(Error::vulkan("vkCreateRenderPass2"))?;
+         core.counters.rise(Gauge::RenderPasses);
+         Ok(Arc::new(Object {
+             core: Arc::clone(core),
+             pass,
++            subpass: active,
+         }))
+     }
+ }
+@@ -289,11 +364,16 @@
+ pub(crate) struct Object {
+     core: Arc<Core>,
+     pass: vk::RenderPass,
++    subpass: u32,
+ }
+ 
+ impl Object {
+     pub(crate) fn handle(&self) -> vk::RenderPass {
+         self.pass
++    }
++
++    pub(crate) fn subpass(&self) -> u32 {
++        self.subpass
+     }
+ }
+ 
+@@ -563,7 +643,12 @@
+         let contents = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
+         // SAFETY: as the caller states; the framebuffer was made with a render pass object
+         // compatible with both, of the pass's views; the render area is the framebuffer's.
+-        unsafe { device.cmd_begin_render_pass2(command, &info, &contents) };
++        unsafe {
++            device.cmd_begin_render_pass2(command, &info, &contents);
++            if object.subpass > 0 {
++                device.cmd_next_subpass2(command, &contents, &vk::SubpassEndInfo::default());
++            }
++        }
+     }
+ }
+ 
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -1570,7 +1570,8 @@
+             // SAFETY: the upload's command buffer is recording, under the lock; `held` holds the
+             // buffer, which has every usage, `start..end` lies in it, and `zeros` is what
+             // `zeros_for` answered for it.
+-            unsafe { fill::record(device, upload.command, zeros, buffer, start, end) }
++            let skips = core.fill_skips();
++            unsafe { fill::record(device, upload.command, skips, zeros, buffer, start, end) }
+         })
+     }
+ 
+--- a/crates/metal2vulkan-runtime/src/tests/memory.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
+@@ -13,9 +13,31 @@
+ //! outside its buffers, and that
+ //! teardown frees everything with the gauges at zero.
+ 
+-use crate::fill::{plan, Plan};
++use crate::fill::{plan, skipped, Plan};
+ use crate::memory::{base_align, idle_due, round, IDLE_AGE_NANOS};
+ use crate::{Error, Limit};
++
++/// The fills Qualcomm's driver skips (`crate::fill::skipped`): those that start on a multiple of
++/// 64 KiB past the buffer's start and are shorter than 64 KiB, each within the 64 KiB an update
++/// takes.
++#[test]
++fn a_skipped_fill_starts_on_a_later_64_kib_boundary_and_is_shorter_than_64_kib() {
++    const UNIT: u64 = 64 << 10;
++    for offset in [UNIT, 2 * UNIT, 15 * UNIT, 1 << 30] {
++        for size in [4, 64, 4096, UNIT - 4] {
++            assert!(skipped(offset, size), "{offset:#x}+{size:#x}");
++        }
++        for size in [UNIT, UNIT + 4, 2 * UNIT] {
++            assert!(!skipped(offset, size), "{offset:#x}+{size:#x}");
++        }
++    }
++    // The buffer's start, and every offset off a boundary.
++    for offset in [0, 4, 4096, UNIT - 4, UNIT + 4, UNIT + 4096, 2 * UNIT - 4] {
++        for size in [4, 64, 4096, UNIT - 4, UNIT, 2 * UNIT] {
++            assert!(!skipped(offset, size), "{offset:#x}+{size:#x}");
++        }
++    }
++}
+ 
+ #[test]
+ fn a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them() {
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -63,6 +63,25 @@
+ fn the_no_inputs_form_takes_no_input() {
+     let (_, inputs) = Shape::of(&form(&[A, B], 0, D, D), false).references();
+     assert!(inputs.is_none());
++}
++
++#[test]
++fn single_sample_multi_colour_own_inputs_takes_two_subpasses() {
++    let one = |colors: &[vk::Format]| Form {
++        colors: colors.to_vec(),
++        planes: 0,
++        depth: D,
++        stencil: D,
++        samples: vk::SampleCountFlags::TYPE_1,
++    };
++    let multi = Shape::of(&one(&[A, B]), true);
++    assert!(multi.two_subpasses());
++    assert!(multi.resumed().two_subpasses());
++    assert!(Shape::of(&one(&[A, NONE, B]), true).two_subpasses());
++    assert!(!Shape::of(&one(&[A]), true).two_subpasses());
++    assert!(!Shape::of(&one(&[]), true).two_subpasses());
++    assert!(!Shape::of(&one(&[A, B]), false).two_subpasses());
++    assert!(!Shape::of(&form(&[A, B], 0, D, D), true).two_subpasses());
+ }
+ 
+ #[test]
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -180,6 +180,7 @@
+ impl Calibration {
+     /// Reads the two clocks in one call, or None where the call fails.
+     pub(crate) fn read(core: &Core) -> Option<Calibration> {
++        let calibrated = core.calibrated.as_ref()?;
+         let infos = [
+             vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::DEVICE),
+             vk::CalibratedTimestampInfoKHR::default().time_domain(HOST_DOMAIN),
+@@ -187,7 +188,7 @@
+         // The call's own time, counted with it (`Metrics::calibrations`): two clock reads.
+         let began = host_time();
+         // SAFETY: the device enables the extension (the floor's), and calibrates both domains.
+-        let read = unsafe { core.calibrated.get_calibrated_timestamps(&infos) };
++        let read = unsafe { calibrated.get_calibrated_timestamps(&infos) };
+         core.counters.calibrated(host_time().saturating_sub(began));
+         let (values, _) = read.ok()?;
+         let host = host_nanos(values[1])?;
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -139,7 +139,8 @@
+ /// The identity domains need device addresses and 64-bit integers: a pointer is a 64-bit device
+ /// address.
+ fn identity_domains(desc: &DeviceDescription) -> Result<(), Error> {
+-    let needs = [VkFeature::BufferDeviceAddress, VkFeature::ShaderInt64];
++    let native = [VkFeature::BufferDeviceAddress, VkFeature::ShaderInt64];
++    let needs = if cfg!(target_env = "ohos") { &native[..1] } else { &native[..] };
+     if !needs.iter().all(|&f| desc.has(f)) {
+         let all = needs.iter().map(|&f| Capability::Feature(f)).collect();
+         return Err(Unsupported::needs_any_of(Feature::IdentityDomains, vec![all]).into());
+--- a/crates/metal2vulkan/src/spirv/verify/rules.rs
++++ b/crates/metal2vulkan/src/spirv/verify/rules.rs
+@@ -451,6 +451,14 @@
+             return Err(Violation::WorkgroupInitializer(GlobalId::new(gi as u32)).into());
+         }
+     }
+-    p.check(&m.requirements)
+-        .map_err(VerifyError::ExceedsProfile)
+-}
++    let mut check = p.check(&m.requirements);
++    // The host legalizes the translator's Int64 address instructions before Vulkan.
++    if cfg!(target_env = "ohos") && matches!(
++        check, Err(crate::error::Capability::Feature(VkFeature::ShaderInt64))
++    ) {
++        let mut lowered = m.requirements.clone();
++        lowered.features.remove(&VkFeature::ShaderInt64);
++        check = p.check(&lowered);
++    }
++    check.map_err(VerifyError::ExceedsProfile)
++}

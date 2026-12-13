@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "iDroid host validation entry.",
+  "main": "",
+  "author": "",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "libiharmony.so": "file:./src/main/cpp/types/libiharmony"
+  }
+}

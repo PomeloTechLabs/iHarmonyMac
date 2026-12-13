@@ -1,0 +1,11 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ arm64-macos ]
+    symbols: [ _bootstrap_check_in, _bootstrap_look_up, _close, _fflush,
+               _getattrlist, _mach_msg, _mach_port_allocate, _mach_task_self_,
+               _mount, _open, _pread, _printf, _pwrite, _strcmp,
+               _task_get_special_port, _unlink, dyld_stub_binder ]
+...

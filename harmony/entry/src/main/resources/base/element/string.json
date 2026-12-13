@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Entry module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "iHarmony Pro S hardware probe"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "iHarmony Probe"
+    }
+  ]
+}
