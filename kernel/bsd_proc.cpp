@@ -10,6 +10,8 @@
 #include "darwin.h"
 #include "host_memory.h"
 #include "loader.h"
+#include "mac_abi.h"
+#include "path.h"
 #include "log.h"
 #include "trap.h"
 #include "proc.h"
@@ -63,7 +65,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
   uint64_t buf = a[4], cap = a[5];
   int self = proc::self_pid();
   int32_t target_ppid = 0;
-  char target_path[256] = {};
+  char target_path[sizeof(g_exe_path)] = {};
   uint8_t target_uuid[16] = {};
   if (call == 2) {
     // Any process in the table: answers are about it (`self` below means the target).
@@ -84,46 +86,75 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (pid != self && pid != 0) return Sys::fail(d::ESRCH_);
       proc::Cred cr{};
       proc::cred_of_pid(pid, &cr);  // the target's ids
+      // Darwin proc_taskallinfo is proc_bsdinfo followed by proc_taskinfo.
+      // Keep the target PID and credentials consistent across all three queries.
+      const bool desktop = loader::macos_profile();
+      proc::BsdState state{uint32_t(self), 2, 0x10, 0, 0, uint64_t(g_start), 0};
+      if (desktop && (flavor == 2 || flavor == 3 || flavor == 13 || flavor == 18) &&
+          !proc::bsd_state(self, state)) return Sys::fail(d::ESRCH_);
+      auto bsdinfo = [&](uint8_t* b) {
+        uint32_t v[12] = {state.flags, state.status, 0, static_cast<uint32_t>(self),
+                          static_cast<uint32_t>(target_ppid), cr.euid, cr.egid, cr.ruid, cr.rgid,
+                          cr.svuid, cr.svgid};
+        memcpy(b, v, sizeof v);
+        strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
+        strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
+        memcpy(b + 100, &state.pgid, 4);
+        memcpy(b + 108, &state.tty, 4);
+        memcpy(b + 112, &state.foreground, 4);
+        memcpy(b + 120, &state.seconds, 8);
+        memcpy(b + 128, &state.microseconds, 8);
+      };
+      auto taskinfo = [&](uint8_t* b) {
+        if (desktop) {
+          // MACH_TASK_BASIC_INFO already validates host PID reuse, exec
+          // and exit. Unavailable counters stay zero, never a fixed RSS.
+          alignas(uint64_t) int32_t words[12]{};
+          const uint64_t ticket = proc::stats_ticket(self);
+          if (ticket && proc::task_memory_info(self, 20, words, 12) == 12 &&
+              proc::stats_ticket(self) == ticket) memcpy(b, words, 16);
+          return;
+        }
+        uint64_t vsz = 1ull << 32, rsz = 64ull << 20;
+        memcpy(b, &vsz, 8);
+        memcpy(b + 8, &rsz, 8);
+      };
       switch (flavor) {
+        case 2: {  // PROC_PIDTASKALLINFO (iDroid bc3d328)
+          uint8_t b[136 + 96] = {};
+          bsdinfo(b);
+          taskinfo(b + 136);
+          return copy_out(buf, cap, b, sizeof b);
+        }
         case 3: {  // PROC_PIDTBSDINFO
           uint8_t b[136] = {};
-          uint32_t v[12] = {0x10 /*LP64*/, 2 /*SRUN*/, 0, static_cast<uint32_t>(self),
-                            static_cast<uint32_t>(target_ppid), cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid,
-                            cr.svgid};
-          memcpy(b, v, 48);
-          strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
-          strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
-          uint32_t pgid = static_cast<uint32_t>(self);
-          memcpy(b + 100, &pgid, 4);
-          uint64_t start = static_cast<uint64_t>(g_start);
-          memcpy(b + 120, &start, 8);
+          bsdinfo(b);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 13: {  // PROC_PIDT_SHORTBSDINFO
           uint8_t b[64] = {};
           uint32_t v[4] = {static_cast<uint32_t>(self), static_cast<uint32_t>(target_ppid),
-                           static_cast<uint32_t>(self), 2};
+                           state.pgid, state.status};
           memcpy(b, v, 16);
           strncpy(reinterpret_cast<char*>(b + 16), exe_name(target_path), 16);
-          uint32_t tail[7] = {0x10 /*LP64*/, cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid, cr.svgid};
+          uint32_t tail[7] = {state.flags, cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid, cr.svgid};
           memcpy(b + 32, tail, sizeof tail);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 11: {  // PROC_PIDPATHINFO: copies the NUL-terminated path and returns 0
-          size_t len = strlen(target_path) + 1;
+          // Present the same bundle name as dyld and F_GETPATH. Keep the
+          // stored image path for code identity and the audit token.
+          const char* name=desktop && target_ppid==1 && cr.ruid==501 && cr.euid==501 ?
+              idroid::mac_abi::launch_executable(target_path,path::logical_guest_path(target_path)) : target_path;
+          size_t len = strlen(name) + 1;
           if (cap < len) return Sys::fail(d::ENOMEM_);
-          memcpy(reinterpret_cast<void*>(buf), target_path, len);
+          memcpy(reinterpret_cast<void*>(buf), name, len);
           return Sys::ok(0);
         }
         case 18: {  // PROC_PIDT_BSDINFOWITHUNIQID: proc_bsdinfo + proc_uniqidentifierinfo
           uint8_t b[192] = {};
-          uint32_t v[11] = {0x10, 2, 0, static_cast<uint32_t>(self), static_cast<uint32_t>(target_ppid),
-                            cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid, cr.svgid};
-          memcpy(b, v, 44);
-          strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
-          strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
-          uint64_t start = static_cast<uint64_t>(g_start), uniq = static_cast<uint64_t>(self);
-          memcpy(b + 120, &start, 8);
+          bsdinfo(b);
+          uint64_t uniq = static_cast<uint64_t>(self);
           memcpy(b + 136, target_uuid, sizeof target_uuid);
           memcpy(b + 136 + 16, &uniq, 8);
           if (loader::macos_profile()) {
@@ -142,11 +173,9 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           memcpy(b + 32, &idv, 4);
           return copy_out(buf, cap, b, sizeof b);
         }
-        case 4: {  // PROC_PIDTASKINFO: virtual/resident size, times, counts
+        case 4: {  // PROC_PIDTASKINFO
           uint8_t b[96] = {};
-          uint64_t vsz = 1ull << 32, rsz = 64ull << 20;
-          memcpy(b, &vsz, 8);
-          memcpy(b + 8, &rsz, 8);
+          taskinfo(b);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 30: {  // PROC_PIDPLATFORMINFO: the platform the binary was built for
@@ -155,6 +184,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         }
         case 20: {  // PROC_PIDCOALITIONINFO: resource and jetsam coalition ids, then reserved
           uint64_t b[5] = {1, 2, 0, 0, 0};
+          if (loader::macos_profile() && !proc::coalitions_of_pid(pid, b))
+            return Sys::fail(d::ESRCH_);
           return copy_out(buf, cap, b, sizeof b);
         }
         default:
@@ -201,7 +232,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (copy_local(tokens, reinterpret_cast<const void*>(buf), size) != static_cast<ssize_t>(size))
         return Sys::fail(d::EFAULT_);
       const auto* target = tokens + (delegate ? 8 : 0);
-      // No sudden-termination dirty tracking yet: XNU sends SIGTERM for untracked jobs.
+      // Keep graceful termination independent of activity bookkeeping.
       const auto result = proc::signal_by_token(static_cast<int32_t>(target[5]), target[7],
                                                 terminate ? 15 : flavor, terminate,
                                                 delegate ? tokens : nullptr);
@@ -209,8 +240,10 @@ Sys proc_info(Ctx&, const uint64_t* a) {
            self, target[5], target[7], result.err);
       return result;
     }
-    case 5:   // SETCONTROL
     case 8:   // DIRTYCONTROL
+      if (loader::macos_profile()) return proc::dirty_control(pid, flavor, static_cast<uint32_t>(a[3]));
+      return Sys::ok();
+    case 5:   // SETCONTROL
     case 0xf: // SET_DYLD_IMAGES
     case 0xe: // UDATA_INFO
       return Sys::ok();

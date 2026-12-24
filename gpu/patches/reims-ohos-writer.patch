@@ -1,0 +1,101 @@
+--- a/crates/reims-vgpu-vulkan/src/core/trip.rs
++++ b/crates/reims-vgpu-vulkan/src/core/trip.rs
+@@ -42,6 +42,41 @@
+     /// When this thread's last commit called rt's, and how long that call took.
+     static COMMIT: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+ }
++
++// Only scoped to the actual completed handler, including the final part
++// of a split command. Restore outer callbacks even on unwinding.
++#[cfg(target_env = "ohos")]
++thread_local! {
++    static INTERVALS: Cell<[u64; 12]> = const { Cell::new([0; 12]) };
++    static RELATIVE_NS: Cell<u64> = const { Cell::new(0) };
++}
++
++#[cfg(target_env = "ohos")]
++pub(crate) fn with_relative_ns<R>(ns: u64, call: impl FnOnce() -> R) -> R {
++    struct Restore(u64);
++    impl Drop for Restore {
++        fn drop(&mut self) { RELATIVE_NS.set(self.0); }
++    }
++    let _guard = Restore(RELATIVE_NS.replace(ns));
++    call()
++}
++
++#[cfg(target_env = "ohos")]
++pub(crate) fn with_writer_intervals<R>(steps: [u64; 12], call: impl FnOnce() -> R) -> R {
++    struct Restore([u64; 12]);
++    impl Drop for Restore {
++        fn drop(&mut self) { INTERVALS.set(self.0); }
++    }
++    let _guard = Restore(INTERVALS.replace(steps));
++    call()
++}
++
++#[cfg(target_env = "ohos")]
++pub fn writer_intervals() -> [u64; 12] { INTERVALS.get() }
++
++/// Uncalibrated device-clock interval for this handler only, zero if absent.
++#[cfg(target_env = "ohos")]
++pub fn relative_ns() -> u64 { RELATIVE_NS.get() }
+ 
+ /// Stamps from now on, on `clock`; the first clock installed stays.
+ pub fn set_clock(clock: fn() -> u64) {
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -1121,6 +1121,9 @@
+         // A callout on rt's thread: marked ours, so a panic here aborts.
+         let _env = BlockEnv::foreign();
+         let run = || run_completed(carried, || completed_info(made, &failure, &failed), block);
++        #[cfg(target_env = "ohos")]
++        let run = || crate::core::trip::with_writer_intervals(made.ohos_writer_intervals(), ||
++            crate::core::trip::with_relative_ns(made.ohos_relative_ns(), run));
+         #[cfg(test)]
+         crate::core::testkit::capture::with_slot(slot, run);
+         #[cfg(not(test))]
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -2633,6 +2633,8 @@
+         let submission = submission_handler(submitted.clone(), held.clone(), unposted);
+         let submission = taken_with(submission, order_hold.clone());
+         let handler = self.completed_handler(
++            #[cfg(target_env = "ohos")]
++            queue_obj_id,
+             cb_obj_id,
+             seqno,
+             events,
+@@ -2899,6 +2901,8 @@
+             self.order_signal(device, queue_obj_id, &counts.order, seqno, names, &cb)?;
+         let signal_committed = signalled.as_ref().map(Signalled::committed);
+         let handler = self.completed_handler(
++            #[cfg(target_env = "ohos")]
++            queue_obj_id,
+             m.cb_obj_id,
+             m.header.seqno,
+             events,
+@@ -3067,6 +3071,7 @@
+     #[allow(clippy::too_many_arguments)]
+     fn completed_handler(
+         &self,
++        #[cfg(target_env = "ohos")] writer_queue: u64,
+         cb_obj_id: u64,
+         seqno: u64,
+         events: EventOps,
+@@ -3090,6 +3095,16 @@
+             // enters, and, where the walk could cut the buffer into parts, its last part's own GPU
+             // end, each on the clock the record's GPU times are placed on, which the post carries
+             // to the completion's sink (`present::with_handled`).
++            #[cfg(target_env = "ohos")]
++            if present::late_lines() && !stand_in && !info.is_refused() && info.error.is_none() {
++                let ns = reims_vgpu_vulkan::core::trip::relative_ns();
++                if ns > 0 {
++                    let steps = reims_vgpu_vulkan::core::trip::writer_intervals();
++                    let part = super::split::last_part_end().is_some();
++                    log::debug!(target: present::TIMING,
++                        "writer queue {writer_queue:#x} seqno {seqno} relative_ns {ns} tail {part} stages_ns {steps:?}");
++                }
++            }
+             let handled = if present::late_lines() {
+                 let cut = match super::split::last_part_end() {
+                     None => present::Cut::Whole,

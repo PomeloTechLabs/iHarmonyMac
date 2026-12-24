@@ -21,20 +21,21 @@ inline long futex_call(void* addr, int op, int val, const struct timespec* ts = 
 
 class Lock {
  public:
-  void lock() {
+  void lock(unsigned site = __builtin_LINE()) {
     int c = 0;
-    if (s_.compare_exchange_strong(c, 1, std::memory_order_acquire)) { owner_ = gettid(); return; }
+    if (s_.compare_exchange_strong(c, 1, std::memory_order_acquire)) { owner_ = gettid(); site_.store(site, std::memory_order_relaxed); return; }
     if (c != 2) c = s_.exchange(2, std::memory_order_acquire);
     int waits = 0;
     while (c != 0) {
       // Waits are bounded only for diagnosis: a lock held for seconds is a kernel bug.
       struct timespec ts{5, 0};
       if (futex_call(&s_, FUTEX_WAIT_PRIVATE, 2, &ts) != 0 && errno == ETIMEDOUT && ++waits == 1)
-        logf("ikernel: kernel lock %p held > 5 s by tid %d (waiter tid %d)", static_cast<void*>(this),
-             owner_.load(), static_cast<int>(gettid()));
+        logf("ikernel: kernel lock %p held > 5 s by tid %d (waiter tid %d) pid %d site %u wait_site %u", static_cast<void*>(this),
+             owner_.load(), static_cast<int>(gettid()), int(getpid()), site_.load(std::memory_order_relaxed), site);
       c = s_.exchange(2, std::memory_order_acquire);
     }
     owner_ = gettid();
+    site_.store(site, std::memory_order_relaxed);
   }
   void unlock() {
     owner_ = 0;
@@ -44,10 +45,11 @@ class Lock {
  private:
   std::atomic<int> s_{0};
   std::atomic<int> owner_{0};
+  std::atomic<unsigned> site_{0};
 };
 
 struct Hold {
-  explicit Hold(Lock& l) : l_(l) { l_.lock(); }
+  explicit Hold(Lock& l, unsigned site = __builtin_LINE()) : l_(l) { l_.lock(site); }
   ~Hold() { l_.unlock(); }
   Hold(const Hold&) = delete;
   Hold& operator=(const Hold&) = delete;

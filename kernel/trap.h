@@ -17,10 +17,18 @@ struct ThreadHost;
 
 namespace idroid::trap {
 void report_boot_cost();
+#if defined(__OHOS__) && !defined(NDEBUG)
+void observe_startup(bool enable);
+unsigned startup_generation();
+void report_recent_calls();
+#endif
 
 struct Ctx {
   ucontext_t* uc;
   ThreadHost* th;
+#if defined(__OHOS__) && !defined(NDEBUG)
+  uint32_t* sampled_attributes{};
+#endif
   uint64_t* x() { return reinterpret_cast<uint64_t*>(uc->uc_mcontext.regs); }
 };
 
@@ -52,22 +60,28 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
 // the file is outside the guest's root (pipes, sockets, the host's device nodes).
 void initialize_macos_boot_identity();
 void configure_macos_volumes();
+const char* mounted_guest_path(const char* guest, char* out);
+size_t active_fsids(int32_t (*ids)[2], size_t capacity);
 void configure_macos_audit();
-void init_local_sockets();
+void init_local_sockets(bool datagrams);
 bool readonly_volume(const char* host_path);
 void boot_volume_uuid(uint8_t out[16]);
 struct MountedVolume {
   const char* bsd;
   int32_t fsid;
   bool writable;
+  uint64_t capacity, block_size;
   char uuid[37];
+  uint16_t apfs_role;
+  uint32_t apfs_index;
 };
 bool mounted_volume(size_t index, MountedVolume* volume);
 void format_volume_uuid(char* dst, const uint8_t value[16]);
 bool readonly_file(const char* host_path);
 bool readonly_file(int fd);
-int32_t volume_dev(const char* host_path);
-int32_t volume_dev(int fd);
+int32_t volume_dev(const char* host_path, uint64_t ino = 0, uint64_t* dir_ino = nullptr);
+int32_t volume_dev(int fd, uint64_t ino = 0, uint64_t* dir_ino = nullptr);
+bool recent_file_path(uint32_t dev, uint64_t ino, char* out);
 
 const char* bsd_name(int num);
 const char* mach_name(int num);

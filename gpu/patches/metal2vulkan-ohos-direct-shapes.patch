@@ -1,0 +1,163 @@
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -1121,9 +1121,9 @@
+     cx.precision.insert(PrecisionNote::RestrictedDepthRange);
+ }
+ 
+-// The OHOS runtime validates direct bindings when Vulkan cannot supply null descriptors.
++// Direct slots are validated by the encoder. Indirect heap accesses require null descriptors.
+ fn needs_bound_texture_slots(cx: &SelectCx<'_>) -> bool {
+-    cfg!(target_env = "ohos") && !cx.profile.descriptors().null_descriptor
++    !cx.profile.descriptors().null_descriptor
+ }
+ 
+ /// Complete the texture family's plan: declare every slot the function reads, writes, or
+@@ -1142,8 +1142,9 @@
+             continue;
+         };
+         if needs_bound_texture_slots(cx)
+-            && (!matches!(shape.dim, ImageDim::D2 | ImageDim::D3)
+-                || shape.ms || shape.depth || s.uses.atomic
++            && (shape.dim == ImageDim::Buffer
++                || (s.storage() && (shape.ms || shape.depth))
++                || s.uses.atomic
+                 || s.texel == Some(TexelClass::Uint64))
+         {
+             return Err(Unsupported::identity(IdentityCause::TextureState)
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4030,12 +4030,12 @@
+     let format = descriptor.pixel_format;
+     let ms = multisampled(kind);
+     kind == descriptor.texture_type
+-        && matches!(kind, T::Type2D | T::Type2DArray | T::Type3D |
+-            T::Type2DMultisample | T::Type2DMultisampleArray)
++        && matches!(kind, T::Type1D | T::Type1DArray | T::Type2D | T::Type2DArray |
++            T::Type3D | T::Cube | T::CubeArray | T::Type2DMultisample | T::Type2DMultisampleArray)
+         && (descriptor.sample_count > 1) == ms
+         && formats::sampled_type(format) == Some(sampled)
+         && !(storage && (ms || formats::is_depth_stencil(format)))
+-        && (!compare || (!ms && matches!(kind, T::Type2D | T::Type2DArray)
++        && (!compare || (!storage && !ms && matches!(kind, T::Type2D | T::Type2DArray | T::Cube | T::CubeArray)
+             && formats::aspects(format).is_some_and(|a| a.contains(metal2vulkan::vk::ImageAspectFlags::DEPTH))))
+ }
+ 
+@@ -4050,6 +4050,17 @@
+     assert!(!legacy_shape(&d, T::Type2D, Float, false, true));
+     d.pixel_format = PixelFormat::Stencil8;
+     assert!(!legacy_shape(&d, T::Type2D, Uint, false, true));
++    for kind in [T::Type1D, T::Type1DArray, T::Cube, T::CubeArray] {
++        let mut view = TextureDescriptor::new(kind, PixelFormat::RGBA8Unorm, 8, 8);
++        assert!(legacy_shape(&view, kind, Float, false, false));
++        assert!(legacy_shape(&view, kind, Float, true, false));
++        assert!(!legacy_shape(&view, T::Type2D, Float, false, false));
++        assert!(!legacy_shape(&view, kind, Uint, false, false));
++        assert!(!legacy_shape(&view, kind, Float, false, true));
++        view.pixel_format = PixelFormat::Depth32Float;
++        assert_eq!(legacy_shape(&view, kind, Float, false, true),
++                   matches!(kind, T::Cube | T::CubeArray));
++    }
+     d.sample_count = 4;
+     assert!(!legacy_shape(&d, T::Type2D, Uint, false, false));
+     for kind in [T::Type2DMultisample, T::Type2DMultisampleArray] {
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -30,7 +30,6 @@
+ use crate::texture::{Region, StorageGap, Texture, TextureObject};
+ use ash::vk;
+ use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
+-use metal2vulkan::metal::TextureUsage;
+ use metal2vulkan::pipeline::{
+     grid_tile, nonuniform_region_bytes, region_bytes, Stage, DEEP_THREADGROUP, GRID_TILE_THREADS,
+ };
+@@ -135,24 +134,27 @@
+     stride as u32
+ }
+ 
+-/// [`Refusal::TextureUsageAtSlot`] where a texture of `usage` (its usage as Metal answers it) is
+-/// bound at texture slot `index`, which a function of `stage` uses, and lacks the usage `asked`
+-/// that the function's access there asks (`crate::pipeline::slot_usage`). A dispatch and a draw
+-/// check each texture their functions' slots reach before they record anything.
++/// Check Metal usage before the device-specific image view requirements, for both
++/// dispatches and draws. Neither path may submit an unbound Vulkan descriptor.
+ pub(crate) fn check_usage(
+     stage: Stage,
+     index: u32,
+-    asked: TextureUsage,
+-    usage: TextureUsage,
++    expected: metal2vulkan::pipeline::TextureSlot,
++    texture: Option<&Arc<crate::texture::TextureInner>>,
++    null_descriptors: bool,
+ ) -> Result<(), Error> {
+-    match usage.contains(asked) {
+-        true => Ok(()),
+-        false => Err(Error::Refused(Refusal::TextureUsageAtSlot {
+-            stage,
+-            index,
+-            usage,
+-        })),
+-    }
++    if let Some(t) = texture {
++        let usage = t.metal_usage();
++        if !usage.contains(crate::pipeline::slot_usage(&expected)) {
++            return Err(Error::Refused(Refusal::TextureUsageAtSlot { stage, index, usage }));
++        }
++    }
++    if !null_descriptors && !texture.is_some_and(|t| t.legacy_binding(expected)) {
++        return Err(Error::Unsupported(Gap::LegacyTextureBinding {
++            stage, index, bound: texture.is_some(),
++        }));
++    }
++    Ok(())
+ }
+ 
+ /// [`Refusal::BufferOffsetAlignment`] where `buffer`, bound at `offset` to buffer argument
+@@ -1272,20 +1274,8 @@
+             }
+             // Each texture the kernel's slots reach, of the usage its access there asks.
+             for &(slot, expected) in &inner.whole.interface.usages {
+-                let asked = crate::pipeline::slot_usage(&expected);
+-                let texture = self.textures.get(slot as usize).and_then(Option::as_ref);
+-                if !self.core.arrays.null_descriptors
+-                    && !texture.is_some_and(|t| t.legacy_binding(expected))
+-                {
+-                    return Err(Error::Unsupported(Gap::LegacyTextureBinding {
+-                        bound: texture.is_some(),
+-                        stage: Stage::Kernel,
+-                        index: slot,
+-                    }));
+-                }
+-                if let Some(texture) = texture {
+-                    check_usage(Stage::Kernel, slot, asked, texture.metal_usage())?;
+-                }
++                let texture = self.textures.get(slot as usize).and_then(Option::as_deref);
++                check_usage(Stage::Kernel, slot, expected, texture, self.core.arrays.null_descriptors)?;
+             }
+             let interface = &inner.whole.interface;
+             // A 1D texture bound for a kernel of OpenCL mode, which reads each 1D image as the 2D
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -383,7 +383,6 @@
+         }
+         // Each texture the functions' slots reach, of the usage their access there asks.
+         for &(table, slot, expected) in &draws.usages {
+-            let asked = crate::pipeline::slot_usage(&expected);
+             let texture = tables[table].texture(slot);
+             let stage = match table {
+                 VERTEX => Stage::Vertex,
+@@ -391,14 +390,7 @@
+                 MESH => Stage::Mesh,
+                 _ => Stage::Fragment,
+             };
+-            if !null_descriptors && !texture.is_some_and(|t| t.legacy_binding(expected)) {
+-                return Err(Error::Unsupported(Gap::LegacyTextureBinding {
+-                    stage, index: slot, bound: texture.is_some(),
+-                }));
+-            }
+-            if let Some(texture) = texture {
+-                check_usage(stage, slot, asked, texture.metal_usage())?;
+-            }
++            check_usage(stage, slot, expected, texture, null_descriptors)?;
+         }
+         // A bicubic sample's texture, of a format the filter's treatment is known for; a content
+         // with no bicubic slot has none to look at.

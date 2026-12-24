@@ -1,0 +1,14 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+@@ -659,8 +659,11 @@
+         // Report bounded refusal details to the OHOS app host, which can have no stderr.
+         static PIPELINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
+         static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
++        static SURFACES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
+         let site = if sel == super::render_pipeline::WITH_DESCRIPTOR {
+             Some(("pipeline", &PIPELINES))
++        } else if sel == "newTextureWithDescriptor:iosurface:plane:" {
++            Some(("surface", &SURFACES))
+         } else if sel.starts_with("draw") || sel.starts_with("renderCommandEncoder") {
+             Some(("command", &DRAWS))
+         } else {

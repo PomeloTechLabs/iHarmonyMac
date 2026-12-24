@@ -1,0 +1,293 @@
+--- a/crates/reims-vgpu-window/src/lib.rs
++++ b/crates/reims-vgpu-window/src/lib.rs
+@@ -53,6 +53,89 @@
+ 
+ pub mod beyond;
+ mod close;
++
++/// Single-window OHOS telemetry only. These counters never retire frames.
++#[cfg(target_env = "ohos")]
++pub mod ohos_draw {
++    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, Release, Acquire}};
++
++    static REQUESTS: AtomicU64 = AtomicU64::new(0);
++    static DRAWING: AtomicU64 = AtomicU64::new(0);
++    static NO_IMAGE: AtomicU64 = AtomicU64::new(0);
++
++    // Called under the same Surface lock as the dirty flag. A request made
++    // during a draw invalidates that draw's negative result.
++    pub(crate) fn requested() {
++        REQUESTS.fetch_add(1, Release);
++    }
++    pub(crate) fn taken() {
++        DRAWING.store(REQUESTS.load(Acquire), Relaxed);
++    }
++
++    // Only the final Nothing gets here. The first Nothing returns directly
++    // from Presenting::draw for a retry, and Retry never calls this.
++    pub(crate) fn no_image() {
++        EMPTY.fetch_add(1, Relaxed);
++        NO_IMAGE.store(DRAWING.load(Relaxed), Release);
++        super::ohos_present::wake();
++    }
++
++    /// The low bit reports a completed empty draw for this request only.
++    /// Never use the bit to grant a surface release.
++    pub fn ticket() -> u64 {
++        let empty = NO_IMAGE.load(Acquire);
++        let request = REQUESTS.load(Acquire);
++        (request << 1) | u64::from(request != 0 && request == empty)
++    }
++
++    /// A terminal miss can appear after the control reply or between the
++    /// initial check and the wait. It only ends the wait for this generation.
++    pub fn wait_draw(before: u64, issued: u64, timeout_ms: u32) -> u64 {
++        super::ohos_present::wait_until(before, timeout_ms, || {
++            let t = ticket();
++            t & 1 != 0 && (t >> 1) > issued
++        })
++    }
++
++    // Failure sites must be local to the window thread. The readback
++    // thread can also call encode_shown and must not affect these codes.
++    std::thread_local! {
++        static SITE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
++    }
++    static FAILURES: AtomicU32 = AtomicU32::new(0);
++    pub fn failed(site: u8) {
++        SITE.set(site);
++    }
++    pub fn finish_empty() {
++        let code = SITE.replace(0);
++        let phase = PHASE.load(Relaxed);
++        let code = if code == 0 { phase } else { u32::from(code) };
++        let last = FAILURES.load(Relaxed) & 15;
++        FAILURES.store(last << 4 | code, Relaxed);
++    }
++
++    pub(crate) static DRAWS: AtomicU32 = AtomicU32::new(0);
++    pub(crate) static RETRIES: AtomicU32 = AtomicU32::new(0);
++    pub(crate) static EMPTY: AtomicU32 = AtomicU32::new(0);
++    static PHASE: AtomicU32 = AtomicU32::new(0);
++
++    /// Last observed point in the draw loop. No guest data is recorded.
++    pub fn phase(value: u32) {
++        if value == 1 { SITE.set(0); }
++        PHASE.store(value, Relaxed);
++    }
++
++    /// Low bits of independent counters are enough for one 160 ms interval.
++    pub fn sample() -> u64 {
++        (REQUESTS.load(Relaxed) & 0xffff)
++            | u64::from(DRAWS.load(Relaxed) & 0xffff) << 16
++            | u64::from(RETRIES.load(Relaxed) & 0xff) << 32
++            | u64::from(EMPTY.load(Relaxed) & 0xff) << 40
++            | u64::from(PHASE.load(Relaxed)) << 48
++            | u64::from(FAILURES.load(Relaxed)) << 56
++    }
++}
++
+ pub mod config;
+ pub mod env;
+ pub mod game;
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -229,7 +229,11 @@
+ 
+     /// A new frame, or a change of what the display shows: it is drawn.
+     pub(crate) fn request_draw(&self) {
+-        self.update(|s| s.dirty = true);
++        self.update(|s| {
++            #[cfg(target_env = "ohos")]
++            crate::ohos_draw::requested();
++            s.dirty = true;
++        });
+     }
+ 
+     /// A change of the guest's cursor: the window draws none (the module doc).
+@@ -256,6 +260,8 @@
+                 return false;
+             }
+             if std::mem::take(&mut state.dirty) {
++                #[cfg(target_env = "ohos")]
++                crate::ohos_draw::taken();
+                 return true;
+             }
+             self.wake.wait(&mut state);
+@@ -294,6 +300,11 @@
+     let mut presenting = Presenting::new(window.port());
+     let mut retry = false;
+     while surface.next(retry) {
++        #[cfg(target_env = "ohos")]
++        {
++            crate::ohos_draw::DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            crate::ohos_draw::phase(1);
++        }
+         retry = false;
+         // A frame is a step of the exit gate's: the process's exit waits for the frame in
+         // progress, and the next one parks the thread for good.
+@@ -321,6 +332,13 @@
+             None,
+             None,
+         );
++        #[cfg(target_env = "ohos")]
++        {
++            if retry {
++                crate::ohos_draw::RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            }
++            crate::ohos_draw::phase(0);
++        }
+         if presenting.shown() {
+             window.set_shown();
+         }
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -29,6 +29,8 @@
+ #[cfg(all(windows, target_arch = "x86_64"))]
+ mod faults;
+ mod graphics;
++#[cfg(target_env = "ohos")]
++pub use reims_vgpu_window::ohos_draw;
+ mod memory;
+ pub mod platform;
+ mod pool;
+--- a/crates/reims-vgpu-c/src/lib.rs
++++ b/crates/reims-vgpu-c/src/lib.rs
+@@ -35,6 +35,28 @@
+ mod ffi;
+ mod handle;
+ mod sized;
++
++/// Returns only the real swap count, including when woken by an empty draw.
++#[cfg(target_env = "ohos")]
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_ohos_wait_draw(before: u64, issued: u64, timeout_ms: u32) -> u64 {
++    reims_vgpu::ohos_draw::wait_draw(before, issued, timeout_ms)
++}
++
++/// Generation and negative result of the most recent window request.
++#[cfg(target_env = "ohos")]
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_ohos_draw_ticket() -> u64 {
++    reims_vgpu::ohos_draw::ticket()
++}
++
++/// Diagnostic state of the single OHOS window. This is not a release fence.
++#[cfg(target_env = "ohos")]
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_ohos_draw_progress() -> u64 {
++    reims_vgpu::ohos_draw::sample()
++}
++
+ mod table;
+ 
+ pub use status::RvgStatus;
+--- a/crates/reims-vgpu/src/graphics/rt_window.rs
++++ b/crates/reims-vgpu/src/graphics/rt_window.rs
+@@ -188,6 +188,8 @@
+     ) -> Drawn {
+         entry::run(|_| {
+             self.draw.drawn(drawable, scale);
++            #[cfg(target_env = "ohos")]
++            crate::ohos_draw::phase(2);
+             let frame = match self.swapchain.acquire(drawable) {
+                 Acquired::Image(frame) => frame,
+                 Acquired::Retry => return Drawn::Retry,
+@@ -196,16 +198,24 @@
+                 Acquired::Lost => return Drawn::Lost,
+             };
+             let Some(texture) = self.swapchain.texture(frame) else {
++                #[cfg(target_env = "ohos")]
++                crate::ohos_draw::finish_empty();
+                 return Drawn::Nothing;
+             };
++            #[cfg(target_env = "ohos")]
++            crate::ohos_draw::phase(3);
+             let swapchain = &self.swapchain;
+             let committed = self.draw.scoped(|| {
+                 let (command_buffer, presents) =
+                     self.draw.encode(texture, region, cursor, overlay)?;
+                 // A draw dropped here answers its presents at the next refresh.
+                 if !swapchain.encode_ready(frame, &command_buffer) {
++                    #[cfg(target_env = "ohos")]
++                    crate::ohos_draw::failed(6);
+                     return None;
+                 }
++                #[cfg(target_env = "ohos")]
++                crate::ohos_draw::phase(4);
+                 presents.after(&command_buffer);
+                 if window_times::on() {
+                     // Its GPU time, for the host's summary (the module doc).
+@@ -218,11 +228,19 @@
+                 Some(command_buffer)
+             });
+             let Some(command_buffer) = committed else {
++                #[cfg(target_env = "ohos")]
++                crate::ohos_draw::finish_empty();
+                 return Drawn::Nothing;
+             };
++            #[cfg(target_env = "ohos")]
++            crate::ohos_draw::phase(5);
+             match self.swapchain.present(frame, &command_buffer) {
+                 true => Drawn::Presented,
+-                false => Drawn::Nothing,
++                false => {
++                    #[cfg(target_env = "ohos")]
++                    crate::ohos_draw::finish_empty();
++                    Drawn::Nothing
++                },
+             }
+         })
+     }
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -950,6 +950,10 @@
+             let mut presents = self.presented.drawn();
+             let mut recorded = Encoded::RECORDED;
+             let shown = self.encode_shown(texture, region, &mut recorded);
++            #[cfg(target_env = "ohos")]
++            if !recorded.recorded() {
++                crate::ohos_draw::failed(7);
++            }
+             if !recorded.recorded() {
+                 return frame_refused();
+             }
+@@ -1266,6 +1270,8 @@
+             let frame = (surface.width(), surface.height());
+             self.note_route("a presented surface, sampled", frame, region);
+             let Some(read) = view.of(&surface) else {
++                #[cfg(target_env = "ohos")]
++                crate::ohos_draw::failed(8);
+                 reims_vgpu_vulkan::answer::count_kind(VIEW_REFUSED_CODE);
+                 log::warn!(
+                     target: "reims_vgpu::graphics", kind:% = VIEW_REFUSED_CODE;
+@@ -1292,7 +1298,12 @@
+             fold(recorded, self.clear(&command_buffer, texture));
+             return Some((command_buffer, None));
+         }
+-        let scanout = (*self.shown.scanout.lock())?;
++        let scanout = *self.shown.scanout.lock();
++        #[cfg(target_env = "ohos")]
++        if scanout.is_none() {
++            crate::ohos_draw::failed(9);
++        }
++        let scanout = scanout?;
+         let frame = (u64::from(scanout.width), u64::from(scanout.height));
+         let unscaled = frame == (region.width, region.height);
+         let command_buffer = match &color {
+--- a/crates/reims-vgpu-window/src/present.rs
++++ b/crates/reims-vgpu-window/src/present.rs
+@@ -280,7 +280,12 @@
+         match drawn {
+             Drawn::Presented => self.0 = 0,
+             Drawn::Ended => self.0 = self.0.saturating_add(1),
+-            Drawn::Nothing | Drawn::Retry | Drawn::Lost => {}
++            Drawn::Nothing | Drawn::Retry | Drawn::Lost => {
++                #[cfg(target_env = "ohos")]
++                if drawn == Drawn::Nothing {
++                    crate::ohos_draw::no_image();
++                }
++            }
+         }
+         self.0 <= RENEWALS
+     }

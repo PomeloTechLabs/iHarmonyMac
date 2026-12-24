@@ -1,0 +1,275 @@
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -409,7 +409,7 @@
+ /// The reaper thread, until it is stopped and its queue is empty: the pipeline cache first.
+ pub(crate) fn run(core: Arc<Core>) {
+     // SAFETY: the caches are the core's device's.
+-    unsafe { core.caches.seed(&core.device, &core.counters) };
++    unsafe { core.caches.seed(&core.device, &core.counters, core.dynamic_state) };
+     let reaper = &core.reaper;
+     loop {
+         let next = {
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -1070,6 +1070,8 @@
+     expensive: AtomicBool,
+     #[cfg(target_env = "ohos")]
+     checkpoints: AtomicUsize,
++    #[cfg(target_env = "ohos")]
++    large: Mutex<Option<LargeCache>>,
+     /// [`PIPELINE_CACHE_BOUND`], lower in a test.
+     bound: AtomicU64,
+     /// The lowerings, refusals and records waiting for the reaper to write them.
+@@ -1285,7 +1287,113 @@
+     _shared: RwLockReadGuard<'a, ()>,
+ }
+ 
++// A fixed, separate, driver-owned blob for large static graphics pipelines.
++// Only the reaper does file I/O. Never parse or splice the Vulkan payload.
++#[cfg(any(target_env = "ohos", test))]
++const LARGE_LIMIT: u64 = 4 << 20;
++
++#[cfg(any(target_env = "ohos", test))]
++fn large_blob<'a>(file: &'a [u8], header: &[u8; 32]) -> Option<&'a [u8]> {
++    if file.len() as u64 > LARGE_LIMIT + 24 { return None; }
++    unframe(file).filter(|data| data.len() > header.len() && data.starts_with(header))
++}
++
++#[cfg(any(target_env = "ohos", test))]
++fn large_static(dynamic: bool, fragment_words: usize) -> bool {
++    !dynamic && fragment_words >= 192 * 1024
++}
++
++// Drivers may reorder entries on a cheap hit. Preserve the write budget
++// for growth or for a slow compile that displaced another entry.
++#[cfg(any(target_env = "ohos", test))]
++fn large_needs_snapshot(size: u64, previous: Option<u64>, slow: bool, attempts: u8) -> bool {
++    (33..=LARGE_LIMIT).contains(&size) && attempts < 2
++        && (slow || size > previous.unwrap_or(0))
++}
++
++#[cfg(target_env = "ohos")]
++struct LargeCache {
++    handle: Option<vk::PipelineCache>,
++    path: PathBuf,
++    header: [u8; 32],
++    previous: Option<(u64, [u8; 24])>,
++    slow: bool,
++    dirty: bool,
++    attempts: u8,
++}
++
++#[cfg(target_env = "ohos")]
++impl LargeCache {
++    // Called by the reaper after the common cache is ready. If there is
++    // no usable seed, do not allocate a cache until a matching draw.
++    unsafe fn seed(device: &ash::Device, path: PathBuf, header: [u8; 32]) -> Self {
++        let file = read_fitting(&path, |n| n <= LARGE_LIMIT + 24).ok().flatten();
++        let data = file.as_deref().and_then(|f| large_blob(f, &header));
++        // SAFETY: intact, framed device data matching this device's header.
++        let handle = data.and_then(|d| unsafe { make_cache(device, d) });
++        let previous = handle.and_then(|_| data.map(|d| (d.len() as u64, frame(d))));
++        if file.is_some() {
++            log::info!(target: "reims_vgpu::pipeline",
++                "large seed bytes={} accepted={}", data.map_or(0, |d| d.len()), u8::from(handle.is_some()));
++        }
++        Self { handle, path, header, previous, slow: false, dirty: false, attempts: 0 }
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn static_blob_is_bounded_and_device_specific() {
++    let mut data = vec![1; 80];
++    let header = [1; 32];
++    let mut file = [frame(&data).as_slice(), data.as_slice()].concat();
++    assert_eq!(large_blob(&file, &header), Some(data.as_slice()));
++    assert!(large_blob(&file, &[2; 32]).is_none());
++    assert!(large_blob(&file[..file.len()-1], &header).is_none());
++    file[75] ^= 1;
++    assert!(large_blob(&file, &header).is_none());
++    data.resize(LARGE_LIMIT as usize + 1, 0);
++    assert!(large_blob(&[frame(&data).as_slice(), data.as_slice()].concat(), &header).is_none());
++    assert!(large_static(false, 199382));
++    assert!(!large_static(false, 192 * 1024 - 1));
++    assert!(!large_static(true, 199382));
++}
++
++#[cfg(test)]
++#[test]
++fn static_snapshot_skips_warm_lookups_but_keeps_slow_replacements() {
++    assert!(large_needs_snapshot(100, None, false, 0));
++    assert!(large_needs_snapshot(200, Some(100), false, 1));
++    assert!(!large_needs_snapshot(200, Some(200), false, 0));
++    assert!(!large_needs_snapshot(100, Some(200), false, 0));
++    assert!(large_needs_snapshot(200, Some(200), true, 1));
++    assert!(!large_needs_snapshot(200, Some(200), true, 2));
++    assert!(!large_needs_snapshot(32, None, true, 0));
++    assert!(!large_needs_snapshot(LARGE_LIMIT + 1, None, true, 0));
++}
++
+ impl Creation<'_> {
++    // This creation's shared guard covers the entire driver call, even
++    // when the reaper is concurrently checking the ordinary cache.
++    #[cfg(target_env = "ohos")]
++    pub(crate) fn large_handle(&self, fragment_words: usize) -> Option<vk::PipelineCache> {
++        if !large_static(self.core.dynamic_state, fragment_words) { return None; }
++        let mut slot = lock(&self.core.caches.large);
++        let large = slot.as_mut()?;
++        if large.handle.is_none() {
++            // SAFETY: empty cache, using the current core's live device.
++            large.handle = unsafe { make_cache(&self.core.device, &[]) };
++        }
++        large.handle
++    }
++
++    #[cfg(target_env = "ohos")]
++    pub(crate) fn large_created(&self, elapsed_ns: u64) {
++        if let Some(large) = lock(&self.core.caches.large).as_mut() {
++            large.dirty = true;
++            large.slow |= elapsed_ns >= 1_000_000_000;
++        }
++    }
++
+     #[cfg(target_env = "ohos")]
+     pub(crate) fn mark_expensive(&self) {
+         self.core.caches.expensive.store(true, Relaxed);
+@@ -1401,6 +1509,8 @@
+             expensive: AtomicBool::new(false),
+             #[cfg(target_env = "ohos")]
+             checkpoints: AtomicUsize::new(0),
++            #[cfg(target_env = "ohos")]
++            large: Mutex::new(None),
+             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
+             pending: Mutex::new(Pending::new(PENDING_BYTES)),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1658,7 +1768,9 @@
+     /// # Safety
+     ///
+     /// `device` is the device of the caches.
+-    pub(crate) unsafe fn seed(&self, device: &ash::Device, counters: &Counters) {
++    pub(crate) unsafe fn seed(
++        &self, device: &ash::Device, counters: &Counters, _dynamic_state: bool,
++    ) {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         std::thread::sleep(self.seed_delay);
+         // SAFETY: no data.
+@@ -1702,6 +1814,12 @@
+                 None => {}
+             }
+             let _ = self.blob.set(path);
++            #[cfg(target_env = "ohos")]
++            if !_dynamic_state && self.blob_to_write().is_some() {
++                // SAFETY: the cache is created on its owning device.
++                let large = unsafe { LargeCache::seed(device, dir.join("static-large-v1"), header) };
++                *lock(&self.large) = Some(large);
++            }
+         }
+         // Where no blob was taken, the empty cache stays the one creations take.
+         lock(&self.pipelines).seeding = false;
+@@ -1800,9 +1918,21 @@
+         self.held_alone(true);
+         // SAFETY: the caller's contract; no creation runs while `alone` is held.
+         let write = unsafe { self.look_alone(device, counters) };
++        #[cfg(target_env = "ohos")]
++        // SAFETY: the same exclusive guard also covers every large pipeline.
++        let large = unsafe { self.large_snapshot(device) };
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.held_alone(false);
+         drop(alone);
++        #[cfg(target_env = "ohos")]
++        if let Some((path, data)) = large {
++            let head = frame(&data);
++            if write_whole(&path, &[&head, &data]).is_ok() {
++                counters.cache_written(24 + data.len() as u64);
++                if let Some(slot) = lock(&self.large).as_mut() { slot.previous = Some((data.len() as u64, head)); }
++                log::info!(target: "reims_vgpu::pipeline", "large saved bytes={}", data.len());
++            }
++        }
+         if let Some((path, data, size)) = write {
+             self.write(path, &data, size, counters);
+         }
+@@ -1812,6 +1942,33 @@
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.looks
+             .fetch_add(1, std::sync::atomic::Ordering::Release);
++    }
++
++    // The reaper owns creations exclusively. Stop using an oversized
++    // cache altogether, falling back to the common cache on future draws.
++    #[cfg(target_env = "ohos")]
++    unsafe fn large_snapshot(&self, device: &ash::Device) -> Option<(PathBuf, Vec<u8>)> {
++        let mut slot = lock(&self.large);
++        let large = slot.as_mut()?;
++        if !std::mem::take(&mut large.dirty) { return None; }
++        let handle = large.handle?;
++        // SAFETY: no driver creation holds this device's cache.
++        let size = unsafe { data_size(device, handle) };
++        if size > LARGE_LIMIT {
++            *slot = None;
++            unsafe { device.destroy_pipeline_cache(handle, None) };
++            return None;
++        }
++        let slow = std::mem::take(&mut large.slow);
++        if !large_needs_snapshot(size, large.previous.map(|p| p.0), slow, large.attempts) {
++            return None;
++        }
++        large.attempts += 1;
++        // SAFETY: same exclusive access as the size query.
++        let data = unsafe { device.get_pipeline_cache_data(handle) }.ok()?;
++        if data.len() as u64 != size || !data.starts_with(&large.header)
++            || large.previous == Some((size, frame(&data))) { return None; }
++        Some((large.path.clone(), data))
+     }
+ 
+     /// The work of [`Caches::look`] while it holds [`Caches::creations`] exclusive: the blob, the
+@@ -1999,6 +2156,11 @@
+     ///
+     /// `device` is the device of the caches, and no creation runs.
+     pub(crate) unsafe fn close(&self, device: &ash::Device, counters: &Counters) {
++        #[cfg(target_env = "ohos")]
++        if let Some(handle) = lock(&self.large).take().and_then(|s| s.handle) {
++            // SAFETY: the core is shutting down and no creations remain.
++            unsafe { device.destroy_pipeline_cache(handle, None) };
++        }
+         let (current, written) = {
+             let mut pipelines = lock(&self.pipelines);
+             (pipelines.current.take(), pipelines.written)
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1841,16 +1841,24 @@
+     create: impl FnOnce(vk::PipelineCache) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
+ ) -> Result<vk::Pipeline, Error> {
+     let creation = cache::creation(core);
++    #[cfg(target_env = "ohos")]
++    let large = creation.large_handle(sizes.1);
+     let began = host_time();
+     // A driver whose compiler faults over the shader (Android's run in this process) fails the
+     // one pipeline, not the process.
+     let handle = creation.handle();
++    #[cfg(target_env = "ohos")]
++    let handle = large.unwrap_or(handle);
+     let made = crate::driver_guard::guarded(|| create(handle));
+     let elapsed = host_time().saturating_sub(began);
+     core.counters.pipeline_creation(elapsed);
+     #[cfg(target_env = "ohos")]
+-    if elapsed >= 1_000_000_000 && matches!(&made, Ok(Ok(_))) {
+-        creation.mark_expensive();
++    if matches!(&made, Ok(Ok(_))) {
++        if large.is_some() {
++            creation.large_created(elapsed);
++        } else if elapsed >= 1_000_000_000 {
++            creation.mark_expensive();
++        }
+     }
+     drop(creation);
+     // Exclude waiting to acquire the cache. Never emit entry names, shader
+@@ -1858,7 +1866,7 @@
+     #[cfg(target_env = "ohos")]
+     {
+         let ok = matches!(&made, Ok(Ok(_)));
+-        if elapsed >= 50_000_000 || !ok {
++        if elapsed >= 50_000_000 || large.is_some() || !ok {
+             log::info!(target: "reims_vgpu::pipeline",
+                 "create graphics={} words={} fragment={} elapsed_us={} ok={}",
+                 u8::from(call == "vkCreateGraphicsPipelines"), sizes.0, sizes.1,

@@ -1,0 +1,19 @@
+--- a/crates/reims-vgpu-vulkan/src/os/home.rs
++++ b/crates/reims-vgpu-vulkan/src/os/home.rs
+@@ -6,6 +6,16 @@
+ 
+ /// `.cache` under `HOME`; `None` where `HOME` is not set.
+ pub(super) fn cache_directory() -> Option<PathBuf> {
++    // Harmony app processes need not have HOME. Use the private directory
++    // supplied by the native GPU host, without changing HOME for ArkUI.
++    #[cfg(target_env = "ohos")]
++    if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
++        let root = PathBuf::from(path);
++        if root.is_absolute() {
++            return Some(root.join(".cache"));
++        }
++    }
++
+     in_home(std::env::var_os("HOME"))
+ }
+ 

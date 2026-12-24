@@ -22,16 +22,22 @@
 #include <utility>
 
 #include "hostlink.h"
+#include "mac_link.h"
+#include "mac_audio.h"
 #include "fsevents_device.h"
 #include "setup_disk.h"
 #include "audit_device.h"
 #include "iokit.h"
 #include "darwin.h"
 #include "loader.h"
+#include "mac_inherited_text.h"
 #include "isa_compat.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "mac_pipe.h"
+#include "mac_stat.h"
+#include "mac_volume_flags.h"
 #include "host_memory.h"
 #include "image_cdhash.h"
 #include "system_jobs.h"
@@ -42,7 +48,12 @@
 #include "proc.h"
 #include "trap.h"
 #include "vm.h"
+#include "mac_reuse.h"
+#include "commpage.h"
 #include "gen/trap_names.inc"
+#include "mac_pty.h"
+#include "mac_dns.h"
+#include "mac_reclaim.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
@@ -52,7 +63,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a);
 Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
-void net_fd_closed(int fd);
+Sys net_connection_info(int fd, uint64_t addr);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
@@ -71,11 +82,7 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 
 
 // Guest path of an open directory fd (for *at calls): the host path minus the root.
-bool fd_guest_path(int fd, char* out) {
-  if (const char* job_path = system_jobs::guest_path(fd)) {
-    strcpy(out, job_path);
-    return true;
-  }
+bool fd_physical_guest_path(int fd, char* out) {
   char proc[64], host[path::kMax];
   snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
   ssize_t n = readlink(proc, host, sizeof host - 1);
@@ -86,6 +93,14 @@ bool fd_guest_path(int fd, char* out) {
   if (strncmp(host, path::root(), rl) != 0) return false;
   strcpy(out, host[rl] ? host + rl : "/");
   return true;
+}
+
+bool fd_guest_path(int fd, char* out) {
+  if (const char* job_path = system_jobs::guest_path(fd)) {
+    strcpy(out, job_path);
+    return true;
+  }
+  return fd_physical_guest_path(fd, out);
 }
 
 // devfs disk nodes. A disk IOKit publishes has a block node (/dev/disk0s1) and a raw one
@@ -142,14 +157,14 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
 }
 
 // Resolves (dirfd, path) to a host path.
-int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out) {
+int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out, struct stat* final_stat = nullptr) {
   const char* gpth = gstr(p);
   if (!gpth) return d::EFAULT_;
   if (gpth[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(gpth, follow, host_out);
+    return path::resolve(gpth, follow, host_out, nullptr, nullptr, final_stat);
   char base[path::kMax];
   if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
-  return path::resolve(gpth, follow, host_out, nullptr, base);
+  return path::resolve(gpth, follow, host_out, nullptr, base, final_stat);
 }
 
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
@@ -159,6 +174,13 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!follow && !(dflags & d::O_SYMLINK_) && path::virtual_link(host_path))
     return Sys::fail(d::ELOOP_);
   int lflags = d::open_flags_to_linux(dflags);
+  // iDroid f227a0b. O_SYMLINK also opens ordinary files. O_PATH would
+  // reject fgetxattr and reads. Keep O_NOFOLLOW across a concurrent rename,
+  // and do not expose the regular file used to store a virtual link.
+  if ((dflags & d::O_SYMLINK_) && !path::virtual_link(host_path)) {
+    struct stat st{};
+    if (!lstat(host_path, &st) && S_ISREG(st.st_mode)) lflags &= ~O_PATH;
+  }
   if ((lflags & O_TRUNC) && is_log_file(-1, host_path)) {
     logf("ikernel: pid %d (%s) opens the kernel log with O_TRUNC (%s): not truncated", proc::self_pid(),
          g_exe_path, host_path);
@@ -173,9 +195,34 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (disk_node(host_path, &raw, &rdev, image)) {
     if (setup_disk::enabled() && rdev == setup_disk::device)
       return host(setup_disk::open_image(lflags));
+    // Never resolve the virtual whole device to a sibling image.
+    if (loader::macos_profile() && rdev == 0x01000000 &&
+        (!strcmp(host_path, "/dev/disk0") || !strcmp(host_path, "/dev/rdisk0")))
+      return Sys::fail(d::ENXIO_);
     int fd = open(image, (lflags & O_ACCMODE) | O_CLOEXEC);
     ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
+  }
+  if (loader::macos_profile() && !strncmp(host_path, "/dev/", 5)) {
+    if (!strcmp(host_path, "/dev/ptmx")) return host(macpty::open_master(lflags));
+    // Shell process substitutions (/dev/fd/N) duplicate the indicated
+    // open pipe in this guest. Never open a host /dev/fd path.
+    if (has_terminal() && !strncmp(host_path, "/dev/fd/", 8)) {
+      const char* number = host_path+8;
+      if (!*number) return Sys::fail(d::ENOENT_);
+      int source = 0;
+      for (; *number; ++number) {
+        if (*number < '0' || *number > '9' || source > 1023) return Sys::fail(d::EBADF_);
+        source = source * 10 + (*number - '0');
+      }
+      struct stat pipe_stat;
+      if (source >= 1024 || source == kLogFd || macpty::reserved(source) ||
+          fstat(source, &pipe_stat) || !S_ISFIFO(pipe_stat.st_mode))
+        return Sys::fail(d::EBADF_);
+      return host(macpipe::remember(kevent::duplicate_fd(source, 0, lflags & O_CLOEXEC ? F_DUPFD_CLOEXEC : F_DUPFD)));
+    }
+    if (!strcmp(host_path, "/dev/tty") || !strncmp(host_path, "/dev/ttys", 9))
+      return host(macpty::open_slave(host_path, lflags));
   }
   // No serial console is attached. Never forward a guest console open to
   // the host console, or let writes accumulate in the metadata inode.
@@ -185,6 +232,12 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(audit_device::open_device(lflags));
   if (loader::macos_profile() && !strcmp(host_path, "/dev/fsevents"))
     return host(fsevents::open_device());
+#ifdef __OHOS__
+  if (loader::macos_profile() && !strcmp(host_path, hostlink::kAudioDevice)) {
+    if (mac_audio::output < 0) return Sys::fail(d::ENXIO_);
+    return host(mac_audio::open_output(lflags & O_CLOEXEC));
+  }
+#endif
   if (!strcmp(host_path, hostlink::kAudioDevice)) return host(hostlink::audio_open(lflags & O_CLOEXEC));
   if ((creating || (lflags & (O_ACCMODE | O_TRUNC))) && readonly_volume(host_path)) {
     struct stat st;
@@ -208,9 +261,15 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   return host(fd);
 }
 
-Sys do_stat(const char* host_path, bool follow, uint64_t out) {
+Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* final_stat) {
   struct stat st;
-  int r = follow ? stat(host_path, &st) : path::lstat(host_path, &st);
+  if (macpty::device(host_path, st)) {
+    d::stat_from_linux(st, gp<d::stat64_>(out));
+    return Sys::ok();
+  }
+  int r = 0;
+  if (final_stat->st_mode) st = *final_stat;
+  else r = follow ? stat(host_path, &st) : path::lstat(host_path, &st);
   bool raw;
   uint32_t rdev;
   if (r != 0 && errno == ENOENT && disk_node(host_path, &raw, &rdev, nullptr)) {
@@ -219,10 +278,14 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
     return Sys::ok();
   }
   if (r != 0) return Sys::fail(d::err(errno));
-  d::apply_guest_mode(st, host_path, -1, follow);
+  system_jobs::project_stat(host_path, st);
+  const auto flags = d::apply_stat_attributes(st, host_path, follow);
+  mac_volume::project_times(host_path, st);
   d::stat_from_linux(st, gp<d::stat64_>(out));
-  gp<d::stat64_>(out)->flags = d::get_guest_flags(host_path, -1, follow);
-  if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
+  gp<d::stat64_>(out)->flags = flags;
+  auto* result = gp<d::stat64_>(out);
+  if (int32_t dev = volume_dev(host_path, st.st_ino, S_ISDIR(st.st_mode) ? &result->ino : nullptr); dev >= 0)
+    result->dev = dev;
   return Sys::ok();
 }
 
@@ -249,7 +312,9 @@ Sys do_mmap(const uint64_t* a) {
   bool shared = (flags & d::MAP_SHARED_) || (anon && (flags & d::MAP_JIT_));
   int lflags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE);
   if (anon) lflags |= MAP_ANONYMOUS;
-  if (flags & d::MAP_NORESERVE_) lflags |= MAP_NORESERVE;
+  if ((flags & d::MAP_NORESERVE_) || (anon && !shared && prot == PROT_NONE)) lflags |= MAP_NORESERVE;
+  if (prot & PROT_EXEC) vm::note_may_execute(addr, len);
+  vm::retire_purgable(addr, len);
   memobj::on_unmap(addr, len);
   // Code dyld maps from a file (an app's own frameworks and dylibs: everything not in the shared
   // cache or the executable, which the loader rewrites) gets the loader's rewrite too: its inline
@@ -258,22 +323,36 @@ Sys do_mmap(const uint64_t* a) {
   // Sasquatch: SIGSEGV at 0x860). Mapped writable for the rewrite, which copies only the pages it
   // changes, then given the asked protection; only the file's own bytes are scanned.
   const bool code = !anon && !(flags & d::MAP_SHARED_) && (prot & PROT_EXEC);
-  uint64_t code_bytes = 0;
+  uint64_t code_bytes = 0, available = 0;
   if (code) {
     struct stat st;
     if (off >= 0 && fstat(fd, &st) == 0 && st.st_size > off) {
-      const uint64_t available = static_cast<uint64_t>(st.st_size - off);
+      available = static_cast<uint64_t>(st.st_size - off);
       code_bytes = available < len ? available : len;
     }
   }
   void* r;
 #if defined(__OHOS__)
+  inherited_text::Key candidate{};
+  const bool library = code && code_bytes==len && prot==(PROT_READ|PROT_EXEC) &&
+      len>=inherited_text::minimum && off>=0 && loader::tracks_application_images() &&
+      mac_abi::installed_application(g_exe_path) && inherited_text::identify(fd,off,len,candidate);
   if (code && code_bytes && (off % sysconf(_SC_PAGESIZE)) == 0)
-    r = loader::copy_executable(addr, len, fd, off, code_bytes);
-  else
+  {
+    size_t same=0;
+    r = library ? inherited_text::slot.take(reinterpret_cast<void*>(addr),fd,candidate,
+                                           inherited_text::now(),same) : MAP_FAILED;
+    if (r==MAP_FAILED) r = loader::copy_executable(addr, len, fd, off, code_bytes);
+    else {
+      proc::note_cow_text_kib(same>>10);
+      ILOG(kLoad,"macOS library pages pid=%d stage=3 sizeKiB=%u sameKiB=%u",
+           proc::self_pid(),unsigned(len>>10),unsigned(same>>10));
+    }
+    if (r != MAP_FAILED && !(prot & PROT_WRITE)) loader::select_library_abi(r, code_bytes, fd, off, available);
+  } else
 #endif
-    r = mmap(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
-             anon ? -1 : fd, anon ? 0 : off);
+    r = reuse::map(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
+             anon ? -1 : fd, anon ? 0 : off, anon && !shared);
   if (r == MAP_FAILED) {
     int e = errno;
     ILOG(kMissing, "mmap failure fd %d len %#llx prot %#x flags %#x off %#llx: host errno %d",
@@ -284,13 +363,30 @@ Sys do_mmap(const uint64_t* a) {
   if (code) {
     loader::rewrite_tpidrro(addr, code_bytes & ~3ull);
     __builtin___clear_cache(static_cast<char*>(r), static_cast<char*>(r) + len);
-    if (mprotect(r, len, prot) != 0) {
+    if (reuse::protect(r, len, prot) != 0) {
       const int error = errno;
       vm::release(addr, len);
       return Sys::fail(d::err(error));
     }
   }
-  vm::mark(addr, len, true);
+  vm::mark(addr, len, true, prot);
+#if defined(__OHOS__)
+  if (library) {
+    const auto section=mac_abi::executable_text(r,len,addr);
+    const bool valid=section.header && section.image.matches(section.image.arch,false);
+    if (valid) inherited_text::slot.remember(r,candidate);
+    ILOG(kLoad,"macOS library pages pid=%d stage=%d sizeKiB=%u sameKiB=0",
+         proc::self_pid(),int(valid),unsigned(len>>10));
+  }
+#endif
+  if (loader::tracks_application_images()) {
+    if (flags & d::MAP_FIXED_) loader::forget_application_text(addr, len);
+    if (code && (prot & PROT_READ) && !(prot & PROT_WRITE))
+      loader::track_application_text(addr, code_bytes);
+    if (loader::arm64_application() && !anon && !shared && (flags & d::MAP_FIXED_) && off >= 0 &&
+        (prot == (PROT_READ | PROT_WRITE) || (code && prot == (PROT_READ | PROT_EXEC))))
+      loader::track_cf_mapping(addr, code ? code_bytes : len, fd, off, code);
+  }
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);
   return Sys::ok(addr);
@@ -316,6 +412,9 @@ int fcntl_flags_from_linux(int l) {
   int r = l & 3;
   if (l & O_NONBLOCK) r |= d::O_NONBLOCK_;
   if (l & O_APPEND) r |= d::O_APPEND_;
+  // O_SYNC on Linux includes the O_DSYNC bit.
+  if ((l & O_SYNC) == O_SYNC) r |= d::O_SYNC_;
+  else if (l & O_DSYNC) r |= d::O_DSYNC_;
   return r;
 }
 
@@ -324,29 +423,39 @@ Sys do_fcntl(const uint64_t* a) {
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
-    case 0: return host(fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return host(fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 0: return host(kevent::duplicate_fd(fd, static_cast<int>(arg), F_DUPFD));
+    case 67: return host(macpipe::remember(kevent::duplicate_fd(fd, static_cast<int>(arg), F_DUPFD_CLOEXEC)));
     case 1: return host(fcntl(fd, F_GETFD));
-    case 2: return host(fcntl(fd, F_SETFD, static_cast<int>(arg)));
+    case 2: return host(macpipe::set_flags(fd, static_cast<int>(arg)));
     case 3: {
       int r = fcntl(fd, F_GETFL);
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
     }
-    case 4: return host(fcntl(fd, F_SETFL, d::open_flags_to_linux(static_cast<int>(arg)) & (O_NONBLOCK | O_APPEND)));
+    case 4: return host(kevent::set_status_flags(fd, d::open_flags_to_linux(static_cast<int>(arg)) & (O_NONBLOCK | O_APPEND)));
     case 50:    // F_GETPATH
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
-      if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
-      strncpy(gp<char>(arg), guest, 1024);
+      if (!macpty::get_path(fd, guest) && !fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
+      if (!arg) return Sys::fail(d::EFAULT_);
+      // dyld, realpath and bundle discovery use the merged namespace.
+      // Keep fd_guest_path physical for relative lookups in the kernel.
+      char mounted[path::kMax];
+      const char* result = cmd == 50 ? mounted_guest_path(path::logical_guest_path(guest), mounted) : guest;
+      const size_t size = strlen(result) + 1;
+      if (size > 1024) return Sys::fail(d::ENAMETOOLONG_);
+      memcpy(gp<char>(arg), result, size);
       return Sys::ok();
     }
     case 48:   // F_NOCACHE
     case 44:   // F_RDADVISE
     case 45:   // F_RDAHEAD
-    case 51:   // F_FULLFSYNC
-    case 85:   // F_BARRIERFSYNC
     case 101:  // F_SPECULATIVE_READ
       return Sys::ok();
+    case 51:   // F_FULLFSYNC
+    case 85:   // F_BARRIERFSYNC
+      // The strongest per-file primitive exposed by the OHOS filesystem.
+      // Propagate errors. No direct control over the storage controller.
+      return loader::macos_profile() ? host(fsync(fd)) : Sys::ok();
     case 59:   // F_ADDSIGS
     case 61:   // F_ADDFILESIGS
     case 97:   // F_ADDFILESIGS_RETURN (dyld: code signature registered; nothing to check)
@@ -429,9 +538,30 @@ Sys do_getdirentries64(const uint64_t* a) {
 #if defined(__OHOS__)
   char descriptor[64];
   snprintf(descriptor, sizeof descriptor, "/proc/self/fd/%d", fd);
+  char parent[path::kMax];
+  bool checked_parent = false, have_parent = false;
 #endif
   while (true) {
     off_t pos = lseek(fd, 0, SEEK_CUR);
+    // Darwin devname_r walks /dev and stats its character devices. Advertise
+    // the controlling endpoint only in this session's devfs directory.
+    if (!pos && macpty::controlling >= 0 && cap >= 128) {
+      char dir[path::kMax];
+      if (fd_guest_path(fd, dir) && !strcmp(dir, "/dev")) {
+        auto& e = macpty::slots[macpty::controlling];
+        if (e.state) {
+          uint64_t ino = e.slave;
+          uint16_t rec = 32, len = 7;
+          memset(out, 0, rec);
+          memcpy(out, &ino, 8);
+          memcpy(out + 16, &rec, 2);
+          memcpy(out + 18, &len, 2);
+          out[20] = DT_CHR;
+          memcpy(out + 21, e.name + 5, len);
+          used = rec;
+        }
+      }
+    }
     long n = syscall(SYS_getdents64, fd, buf, sizeof buf < cap ? sizeof buf : cap);
     if (n < 0) return Sys::fail(d::err(errno));
     if (n == 0) break;
@@ -448,6 +578,22 @@ Sys do_getdirentries64(const uint64_t* a) {
       }
       uint8_t* r = out + used;
       uint64_t ino = e->d_ino, seek = static_cast<uint64_t>(e->d_off);
+#if defined(__OHOS__)
+      if ((e->d_type == DT_DIR || e->d_type == DT_UNKNOWN) && path::firmlink_name(e->d_name)) {
+        if (!checked_parent) {
+          // getdents64 already proved this is a directory.
+          have_parent = fd_physical_guest_path(fd, parent);
+          checked_parent = true;
+        }
+        if (have_parent) {
+          char guest[path::kMax], target[path::kMax];
+          const int len = snprintf(guest, sizeof guest, "%s/%s", !strcmp(parent, "/") ? "" : parent, e->d_name);
+          struct stat mapped;
+          if (len > 0 && static_cast<size_t>(len) < sizeof guest && path::firmlink_entry(guest, target, &mapped))
+            ino = mapped.st_ino;
+        }
+      }
+#endif
       uint16_t reclen = static_cast<uint16_t>(rec), nl = static_cast<uint16_t>(namlen);
       memcpy(r, &ino, 8);
       memcpy(r + 8, &seek, 8);
@@ -840,15 +986,41 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 }  // namespace
 
+bool has_terminal() { return macpty::controlling >= 0; }
+bool reserved_endpoint(int fd) {
+  return fd==kLogFd || loader::cache_descriptor(fd) || system_jobs::is_backing_fd(fd) ||
+         setup_disk::reserved(fd) || macpty::reserved(fd);
+}
+bool terminal_input(int fd) { return macpty::input_for(fd) != nullptr; }
+
+// The owner has opened the slave, but the first child has not acquired
+// a controlling terminal yet. This is scheduling state, not a tty binding.
+bool launching_terminal() {
+  if (!macpty::enabled) return false;
+  shm::Hold hold(macpty::table);
+  const auto owner = getpid();
+  for (auto& e : macpty::slots) {
+    if (!e.state || e.owner != owner || e.pending >= 0) continue;
+    shm::Hold guard(e.state->lock);
+    if (!e.state->session) return true;
+  }
+  return false;
+}
 void reset_sync_after_fork() {
+  macpty::after_fork();
+  macdns::after_fork();
+  reclaim::lock.clear(std::memory_order_release);
   memobj::reset_lock_after_fork();
-  for (auto& w : g_ulock_waiters) w = {0, 0};
+  vm::reset_protection_lock();
+  // No other guest thread can see these process-local tables after fork/exec.
+  // Avoid dirtying inherited pages for the common case of empty tables.
+  for (auto& w : g_ulock_waiters) if (w.n || w.addr) w = {0, 0};
   g_ulock_waiters_lock.store(0);
   for (auto& g : g_mutex_grants) {
-    g.addr.store(0);
-    g.grants.store(0);
+    if (g.addr.load(std::memory_order_relaxed)) g.addr.store(0, std::memory_order_relaxed);
+    if (g.grants.load(std::memory_order_relaxed)) g.grants.store(0, std::memory_order_relaxed);
   }
-  for (auto& q : g_rw_queues) q = RwQueue{};
+  for (auto& q : g_rw_queues) if (q.addr) q = RwQueue{};
   g_rw_lock.store(0);
 }
 
@@ -993,6 +1165,40 @@ Sys responsibility(uint32_t call, uint64_t addr) {
   return Sys::ok();
 }
 
+// File provenance reads on a directory-backed volume. Consult the same
+// guest xattr namespace as getxattr. Do not infer absence from a denied
+// read, a missing path, an unsupported filesystem, or an empty record.
+static int file_record_status(ssize_t size, int error) {
+  if (size >= 0) return d::ENOTSUP_;  // no decoder for populated records yet
+  return error == ENODATA ? d::ENOATTR_ : d::err(error);
+}
+
+static Sys quarantine_file(uint32_t call, uint64_t addr) {
+  uint64_t target = 0;
+  if (!vm::range_in_guest(addr, sizeof target) ||
+      copy_local(&target, gp<const void>(addr), sizeof target) != sizeof target)
+    return Sys::fail(d::EFAULT_);
+  constexpr const char* attr = "user.com.apple.quarantine";
+  ssize_t bytes;
+  if (call == 82) {
+    if (target > INT32_MAX || int(target) == kLogFd || volume_dev(int(target)) < 0)
+      return Sys::fail(d::EBADF_);
+    bytes = fgetxattr(int(target), attr, nullptr, 0);
+  } else {
+    char guest[path::kMax], host_path[path::kMax];
+    if (!target || !vm::range_in_guest(target, sizeof guest)) return Sys::fail(d::EFAULT_);
+    const auto n = copy_local(guest, gp<const void>(target), sizeof guest);
+    if (n <= 0) return Sys::fail(d::EFAULT_);
+    if (!memchr(guest, 0, n))
+      return Sys::fail(n == sizeof guest ? d::ENAMETOOLONG_ : d::EFAULT_);
+    if (!guest[0]) return Sys::fail(d::ENOENT_);
+    if (int e = path::resolve(guest, true, host_path)) return Sys::fail(e);
+    if (volume_dev(host_path) < 0) return Sys::fail(d::ENOTSUP_);
+    bytes = lgetxattr(host_path, attr, nullptr, 0);
+  }
+  return Sys::fail(file_record_status(bytes, errno));
+}
+
 Sys quarantine_self(uint32_t call, uint64_t addr) {
   if (call == 87) {
     struct {
@@ -1069,7 +1275,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       (!strcmp(macos_sample_program, "loginwindow") ||
        !strcmp(macos_sample_program, "SetupAssistantSpringboard") ||
        !strcmp(macos_sample_program, "Setup Assistant"));
-  if (login_trace && n == B_exit) {
+  if ((login_trace || (macos_sample_program && strstr(g_exe_path, "/ExtensionKit/Extensions/"))) && n == B_exit) {
     // Code addresses only. Do not read past an unmapped frame record.
     logf("macOS login exit %s pid %d session %u status %d lr %#llx",
          macos_sample_program, proc::self_pid(), proc::audit_info().session,
@@ -1085,7 +1291,196 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
   }
 #endif
+#if defined(__OHOS__) && !defined(NDEBUG)
+  // Keep process-local syscall names and errno only. Distinguish the
+  // local datagram and directory interfaces without logging payloads.
+  static std::atomic<unsigned> cursor, recent[16];
+  const bool sample_fs = macos_sample_program && macos_sample_program[0] == 'K' &&
+      !strcmp(macos_sample_program, "KernelEventAgent") && proc::self_pid() < 180;
+  // Keep this separate from the desktop sampler. Only early service
+  // instances in a debug session can emit one summary per failed exit.
+  static std::atomic<unsigned> failures, errors[16];
+  const bool pane = macos_sample_program && strstr(g_exe_path, "/ExtensionKit/Extensions/");
+  const bool sample_url = (pane || (macos_url_service && proc::self_pid()<420)) &&
+      log_on(Log::kLoad) && loader::macos_profile();
+  if (sample_url && n == B_exit && a[0]) {
+    const auto dump = [pane](const char* label, unsigned count, const std::atomic<unsigned>* ring) {
+      char list[768]{};
+      size_t pos = 0;
+      for (unsigned j = count > 16 ? count - 16 : 0; j < count; ++j) {
+        const auto record = ring[j % 16].load(std::memory_order_relaxed);
+        const unsigned code = record >> 16;
+        static constexpr const char* names[] = {
+          "socket_local_dgram", "container_path", "directory_issue", "directory_consume", "directory_release"};
+        const char* name = code >= 0xfff0 && code < 0xfff5 ? names[code - 0xfff0] : bsd_name(code);
+        const int len = snprintf(list + pos, sizeof list - pos, " %s=%u", name, record & 65535);
+        if (len < 0 || size_t(len) >= sizeof list - pos) break;
+        pos += size_t(len);
+      }
+      logf("macOS %s %s pid %d %s %u%s", pane ? "settings pane" : "URL service",
+           pane ? macos_sample_program : macos_url_service, proc::self_pid(), label, count, list);
+    };
+    dump("calls", cursor.load(std::memory_order_relaxed), recent);
+    dump("errors", failures.load(std::memory_order_relaxed), errors);
+  }
+  if (sample_fs && n == B_exit && a[0]) {
+    unsigned count = cursor.load(std::memory_order_relaxed);
+    for (auto j = count > 16 ? count - 16 : 0; j < count; ++j) {
+      unsigned record = recent[j % 16].load(std::memory_order_relaxed);
+      ILOG(kLoad, "macOS fs event service call %u %s errno %u", j, bsd_name(record >> 16), record & 65535);
+    }
+  }
+#endif
   Sys r = bsd_call(c, n, a);
+#if defined(__OHOS__) && !defined(NDEBUG)
+  // Opt-in settings initialization diagnostics. Emit only fixed categories
+  // and operation results. Never log raw paths, policy data or file contents.
+  if (macos_settings_io) {
+    const auto note = [&] {
+      const bool service = macos_settings_io[0]=='c' || macos_settings_io[0]=='s';
+      static std::atomic<unsigned> remaining;
+      if (service && n==B___mac_syscall && (a[1]==4 || a[1]==51))
+        remaining.store(130,std::memory_order_relaxed);
+      const bool recent=service && remaining.load(std::memory_order_relaxed)>0;
+      unsigned op=0;
+      const char* scope="-";
+      switch(n) {
+        case B___mac_syscall: case B_csops: case B_csops_audittoken:
+          op=unsigned(a[1]);
+          if (service && n==B___mac_syscall && op==4) {
+            char policy[8]{};
+            uint64_t fields[4]{};
+            if (a[0] && a[2] && vm::range_in_guest(a[0],sizeof policy) &&
+                vm::range_in_guest(a[2],sizeof fields) &&
+                copy_local(policy,gp<const void>(a[0]),sizeof policy)==ssize_t(sizeof policy) &&
+                !memcmp(policy,"Sandbox",sizeof policy) &&
+                copy_local(fields,gp<const void>(a[2]),sizeof fields)==ssize_t(sizeof fields)) {
+              scope="no-path";
+              if (!r.err && fields[2] && fields[3]) {
+                char path[320]{};
+                const auto length=std::min<uint64_t>(fields[3],sizeof path-1);
+                if (vm::range_in_guest(fields[2],length) &&
+                    copy_local(path,gp<const void>(fields[2]),length)>0)
+                  scope=strstr(path,"/Library/Containers/") ? "app-path" :
+                        strstr(path,"/Library/Group Containers/") ? "group-path" :
+                        strstr(path,"/var/containers/") ? "system-path" :
+                        !strcmp(path,"/Users/mine-test") ? "user-path" :
+                        path[0] ? "other-path" : "empty-path";
+              }
+              static std::atomic<unsigned> lookups;
+              if (lookups.fetch_add(1,std::memory_order_relaxed)<512)
+                logf("macOS settings lookup %s target %d scope %s errno %d",
+                     macos_settings_io,int(fields[0]),scope,r.err);
+            } else scope="other-policy";
+          }
+          if (service && n==B___mac_syscall && op==5) {
+            uint64_t fields[7]{};
+            char path[320]{};
+            if (a[2] && vm::range_in_guest(a[2],sizeof fields) &&
+                copy_local(fields,gp<const void>(a[2]),sizeof fields)==ssize_t(sizeof fields) &&
+                !fields[1] && fields[2] && vm::range_in_guest(fields[2],sizeof path) &&
+                copy_local(path,gp<const void>(fields[2]),sizeof path-1)>0) {
+              scope=strstr(path,"/Library/Group Containers/") ? "group-ref" :
+                    strstr(path,"/Library/Containers/") ? "app-ref" :
+                    strstr(path,"/Library/Daemon Containers/") ? "daemon-ref" :
+                    strstr(path,"/var/folders/") ? "temp-ref" : "other-ref";
+              static std::atomic<unsigned> refs;
+              if (refs.fetch_add(1,std::memory_order_relaxed)<256)
+                logf("macOS settings ref %s target %d scope %s flags %#x errno %d",
+                     macos_settings_io,int(fields[5]),scope,unsigned(fields[3]),r.err);
+            }
+          }
+          break;
+        case B_close: case B_close_nocancel: case B_guarded_close_np:
+          if (!recent) return;
+          scope=int(a[0])<0 ? "negative" : "descriptor";
+          op=unsigned(a[0]);
+          break;
+        case B_persona:
+          op=unsigned(a[0]);
+          break;
+        case B_mkdir: case B_mkdirat: case B_renameat: case B_rename:
+        case B_getattrlist: case B_statfs64: case B_access: case B_readlink:
+        case B_listxattr: case B_getxattr: case B_setxattr: case B_unlink:
+        case B_openat: case B_openat_nocancel:
+        case B_stat64: case B_lstat64: case B_open: case B_open_nocancel:
+        case B_fstatat64: case B_fstatat: {
+          const bool relative=n==B_openat || n==B_openat_nocancel || n==B_fstatat64 ||
+                              n==B_fstatat || n==B_mkdirat || n==B_renameat;
+          const bool create=n==B_mkdir || n==B_mkdirat || n==B_renameat;
+          if (!create && !relative && !recent) return;
+          if (!r.err && (n==B_open || n==B_openat || n==B_open_nocancel || n==B_openat_nocancel))
+            op=unsigned(r.v0);
+          const auto addr=a[relative ? 1 : 0];
+          char path[320]{};
+          if (!addr || !vm::range_in_guest(addr,sizeof path)) return;
+          const auto got=copy_local(path,gp<const void>(addr),sizeof path-1);
+          if (got<=0) return;
+          scope=!strcmp(path,"/Users") ? "users" :
+                !strcmp(path,"/Users/mine-test") ? "home" :
+                !strcmp(path,"/Users/mine-test/Library") ? "library" :
+                !strcmp(path,"/Users/mine-test/Library/Containers") ? "containers-root" :
+                !strcmp(path,"/Users/mine-test/Library/Group Containers") ? "groups-root" :
+                strstr(path,"/Library/Containers/") ? "app-data" :
+                strstr(path,"/Library/Group Containers/") ? "group-data" :
+                strstr(path,"/Library/Daemon Containers/") ? "daemon-data" :
+                strstr(path,"GeneralSettings") ? "General" :
+                strstr(path,"DisplaysExt") ? "Display" :
+                strstr(path,"AboutExtension") ? "About" :
+                strstr(path,"/var/folders/") ? "temp" :
+                strstr(path,"/var/db/") ? "db" :
+                strstr(path,"/System/Library/") ? "system" :
+                strstr(path,"/Library/Preferences/") ? "preferences" :
+                strstr(path,"/Library/Caches/") ? "caches" :
+                strstr(path,"/Library/Application Support") ? "application-support" :
+                strstr(path,"/Library/ContainerManager") ? "manager-home" :
+                strstr(path,"/Library/Daemon Containers") ? "daemons-root" :
+                strstr(path,"/Library/") ? "other-library" :
+                strstr(path,"/Users/") ? "other-user" :
+                strstr(path,"/var/") ? "var" :
+                strstr(path,"/private/") ? "private" :
+                strstr(path,".plist") ? "plist" : *path=='/' ? "absolute" : "relative";
+          break;
+        }
+        case B_connect: case B_socket: case B_shm_open:
+          if (service && !r.err) return;
+          break;
+        default:
+          if (!recent || (!r.err && n!=B_getattrlistbulk && n!=B_fgetattrlist &&
+              n!=B_fstat64 && n!=B_fstatfs64 && n!=B_getdirentries64 && n!=B_fcntl &&
+              n!=B_getfsstat64 && n!=B_fsgetpath && n!=B_proc_info)) return;
+      }
+      if (recent) {
+        auto left=remaining.load(std::memory_order_relaxed);
+        while (left && !remaining.compare_exchange_weak(left,left-1,std::memory_order_relaxed)) {}
+      }
+      static std::atomic<unsigned> reports;
+      const auto order=reports.fetch_add(1,std::memory_order_relaxed);
+      if (order<80 || (service && order<12000))
+        logf("macOS settings IO %s pid %d sample %u %s op %u scope %s errno %d",
+             macos_settings_io,proc::self_pid(),order,bsd_name(n),op,scope,r.err);
+    };
+    const int saved=errno;
+    note();
+    errno=saved;
+  }
+  if (sample_fs || sample_url) {
+    unsigned code = unsigned(n);
+    if (sample_url && n == B_socket && a[0] == 1 && a[1] == 2 && !a[2])
+      code = 0xfff0;
+    if (sample_url && n == B___mac_syscall && a[1] >= 4 && a[1] <= 7) {
+      char policy[8]{};
+      if (vm::range_in_guest(a[0], sizeof policy) &&
+          copy_local(policy, gp<const void>(a[0]), sizeof policy) == sizeof policy &&
+          !memcmp(policy, "Sandbox", sizeof policy))
+        code = 0xfff1 + unsigned(a[1]) - 4;
+    }
+    const unsigned record = (code << 16) | (unsigned(r.err) & 65535);
+    recent[cursor.fetch_add(1, std::memory_order_relaxed) % 16].store(record, std::memory_order_relaxed);
+    if (sample_url && r.err)
+      errors[failures.fetch_add(1, std::memory_order_relaxed) % 16].store(record, std::memory_order_relaxed);
+  }
+#endif
 #if defined(__OHOS__) && !defined(NDEBUG)
   if (login_trace && (n == B_setuid || n == B_setlogin || n == B_setgroups ||
       n == B_setgid || n == B_initgroups || n == B_setauid || n == B_setaudit_addr ||
@@ -1160,9 +1555,9 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
-      ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+      ssize_t r = macpty::read_bytes(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+        r = macpty::read_bytes(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       return host(r);
     }
     case B_write: case B_write_nocancel: {
@@ -1212,12 +1607,12 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
     case B_readv: case B_readv_nocancel: {
       auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
-      ssize_t r = readv(static_cast<int>(a[0]), iov, cnt);
+      ssize_t r = macpty::read_vectors(static_cast<int>(a[0]), iov, cnt);
       if (r < 0 && errno == EFAULT && cnt > 0 && cnt <= 1024) {
         bool hit = false;
         for (int i = 0; i < cnt; ++i)
           hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len);
-        if (hit) r = readv(static_cast<int>(a[0]), iov, cnt);
+        if (hit) r = macpty::read_vectors(static_cast<int>(a[0]), iov, cnt);
       }
       return host(r);
     }
@@ -1295,12 +1690,8 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
-      if (fd == kLogFd || loader::cache_descriptor(fd) || system_jobs::is_backing_fd(fd) || setup_disk::reserved(fd)) return Sys::fail(d::EBADF_);
-      if (fd >= 0) {
-        kevent::fd_closed(fd);
-        net_fd_closed(fd);
-      }
-      return host(close(fd));
+      if (reserved_endpoint(fd)) return Sys::fail(d::EBADF_);
+      return host(kevent::close_fd(fd));
     }
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
@@ -1318,7 +1709,7 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       } else if (!a[3]) {
         new_flags = a[5] ? (*gp<int>(a[5]) & FD_CLOEXEC) : 0;
       }
-      if (new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0) return Sys::fail(d::err(errno));
+      if (new_flags != old_flags && macpipe::set_flags(fd,new_flags)<0) return Sys::fail(d::err(errno));
       if (a[5]) *gp<int>(a[5]) = old_flags;
       return Sys::ok();
     }
@@ -1330,20 +1721,20 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
     case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return host(dup(static_cast<int>(a[0])));
+    case B_dup: return host(kevent::duplicate_fd(static_cast<int>(a[0]), 0, F_DUPFD));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]);
-      if (to == kLogFd || loader::cache_descriptor(to) || loader::cache_descriptor(from) || system_jobs::is_backing_fd(to)) return Sys::fail(d::EBADF_);
-      if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
-        kevent::fd_closed(to);
-        net_fd_closed(to);
-      }
-      return host(dup2(from, to));
+      if (to == kLogFd || macpty::reserved(to) || loader::cache_descriptor(to) || loader::cache_descriptor(from) || system_jobs::is_backing_fd(to)) return Sys::fail(d::EBADF_);
+      return host(kevent::duplicate_fd(from, to, -1));
     }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);
       struct stat st;
       if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
+      if (macpty::device(nullptr, st)) {
+        d::stat_from_linux(st, gp<d::stat64_>(a[1]));
+        return Sys::ok();
+      }
       // Resolve the fd's host path once: reused for disk detection, immutable-system
       // xattr skipping, default_owner, and volume_dev (instead of three readlinks).
       char hp_buf[path::kMax];
@@ -1365,11 +1756,15 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       }
       d::apply_guest_mode(st, hp, fd);
       path::link_stat(fd, &st);
+      const auto file_flags = d::get_guest_flags(hp, fd, true, st);
+      mac_volume::project_times(hp, st);
       d::stat_from_linux(st, gp<d::stat64_>(a[1]));
-      gp<d::stat64_>(a[1])->flags = d::get_guest_flags(hp, fd);
+      gp<d::stat64_>(a[1])->flags = file_flags;
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
-        int32_t dev = hp ? volume_dev(hp) : volume_dev(fd);
-        if (dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
+        auto* result = gp<d::stat64_>(a[1]);
+        auto* dir_ino = S_ISDIR(st.st_mode) ? &result->ino : nullptr;
+        int32_t dev = hp ? volume_dev(hp, st.st_ino, dir_ino) : volume_dev(fd, st.st_ino, dir_ino);
+        if (dev >= 0) result->dev = dev;
       }
       return Sys::ok();
     }
@@ -1378,8 +1773,9 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       // file's ACL. No file here has one: its size comes back 0.
       char hp[path::kMax];
       bool follow = n == B_stat64 || n == B_stat64_extended;
-      if (int e = path::resolve(gstr(a[0]), follow, hp)) return Sys::fail(e);
-      Sys r = do_stat(hp, follow, a[1]);
+      struct stat final_stat;
+      if (int e = path::resolve(gstr(a[0]), follow, hp, nullptr, nullptr, &final_stat)) return Sys::fail(e);
+      Sys r = do_stat(hp, follow, a[1], &final_stat);
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) memset(gp<void>(a[3]), 0, 8);
       return r;
     }
@@ -1392,8 +1788,9 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
     case B_fstatat64: {
       char hp[path::kMax];
       bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
-      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp)) return Sys::fail(e);
-      return do_stat(hp, follow, a[2]);
+      struct stat final_stat;
+      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp, &final_stat)) return Sys::fail(e);
+      return do_stat(hp, follow, a[2], &final_stat);
     }
     case B_access: case B_faccessat: {
       char hp[path::kMax];
@@ -1452,6 +1849,52 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       if (loader::macos_profile() && (fsevents::ioctl(static_cast<int>(a[0]), a[1], a[2], &result) ||
           audit_device::ioctl(static_cast<int>(a[0]), a[1], a[2], &result)))
         return result;
+      if (macpty::control(int(a[0]), uint32_t(a[1]), a[2], &result)) return result;
+      if (loader::macos_profile() && uint32_t(a[1]) == 0xc0407398u)
+        return net_connection_info(int(a[0]), a[2]);
+      if (loader::macos_profile() && maclink::media_query(uint32_t(a[1]))) {
+        maclink::MediaRequest req;
+        if (!a[2] || !vm::range_in_guest(a[2], sizeof req) ||
+            copy_local(&req, gp<const void>(a[2]), sizeof req) != sizeof req)
+          return Sys::fail(d::EFAULT_);
+        const bool copy_list = req.count > 0 && req.list;
+        const int error = maclink::read_media(int(a[0]), req);
+        if (error) return Sys::fail(d::err(error));
+        if (copy_list) {
+          const uint64_t list = req.list;
+          if (!vm::range_in_guest(list, sizeof req.current) ||
+              copy_local(gp<void>(list), &req.current, sizeof req.current) != sizeof req.current)
+            return Sys::fail(d::EFAULT_);
+        }
+        if (copy_local(gp<void>(a[2]), &req, sizeof req) != sizeof req) return Sys::fail(d::EFAULT_);
+        return Sys::ok();
+      }
+      if (loader::macos_profile() && maclink::interface_query(uint32_t(a[1]))) {
+        maclink::InterfaceRequest req;
+        if (!a[2] || !vm::range_in_guest(a[2], sizeof req) ||
+            copy_local(&req, gp<const void>(a[2]), sizeof req) != sizeof req)
+          return Sys::fail(d::EFAULT_);
+        const int error = maclink::read_interface(int(a[0]), uint32_t(a[1]), req);
+        if (error) return Sys::fail(d::err(error));
+        if (copy_local(gp<void>(a[2]), &req, sizeof req) != sizeof req) return Sys::fail(d::EFAULT_);
+        return Sys::ok();
+      }
+      // Darwin FIODTYPE is a device class enum, not st_mode. dd asks
+      // both its input and output descriptors before the first transfer.
+      if (loader::macos_profile() && uint32_t(a[1]) == 0x4004667au) {
+        const int fd = static_cast<int>(a[0]);
+        struct stat st;
+        if (fstat(fd, &st) < 0) return Sys::fail(d::err(errno));
+        int32_t type;
+        char tty[path::kMax];
+        if (macpty::get_path(fd, tty) || (S_ISCHR(st.st_mode) && isatty(fd))) type = 3; // D_TTY
+        else if (S_ISBLK(st.st_mode) || (S_ISREG(st.st_mode) && fd_is_disk(fd, &st))) type = 2; // D_DISK
+        else if (S_ISCHR(st.st_mode)) type = 0; // e.g. zero and null
+        else return Sys::fail(d::ENOTTY_);
+        if (!vm::range_in_guest(a[2], sizeof type)) return Sys::fail(d::EFAULT_);
+        if (copy_local(gp<void>(a[2]), &type, sizeof type) != sizeof type) return Sys::fail(d::EFAULT_);
+        return Sys::ok();
+      }
       // isatty(): TIOCGETA. Answer "not a tty" except for real terminals.
       if (static_cast<uint32_t>(a[1]) == 0x40487413u)
         return isatty(static_cast<int>(a[0])) ? Sys::ok() : Sys::fail(d::ENOTTY_);
@@ -1461,20 +1904,28 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       switch (static_cast<uint32_t>(a[1])) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
           return Sys::ok();
-        case 0xc0644e03u:  // CTLIOCGINFO (struct ctl_info: id, name[96]): any name has id 1
-          if (a[2]) { uint32_t id = 1; memcpy(gp<void>(a[2]), &id, 4); }
+        case 0xc0644e03u: {  // CTLIOCGINFO (struct ctl_info: id, name[96])
+          if (!a[2] || !vm::range_in_guest(a[2], 100)) return Sys::fail(d::EFAULT_);
+          // The desktop has no source-address selection control provider.
+          // A connected but unread socket would never answer the query.
+          if (loader::macos_profile() &&
+              !memcmp(gp<char>(a[2]+4), "com.apple.netsrc", sizeof("com.apple.netsrc")))
+            return Sys::fail(d::ENOENT_);
+          uint32_t id = 1;
+          memcpy(gp<void>(a[2]), &id, 4);
           return Sys::ok();
+        }
         case 0x8004667eu: {  // FIONBIO
           int fd = static_cast<int>(a[0]), on = 0;
           memcpy(&on, gp<void>(a[2]), 4);
           int fl = fcntl(fd, F_GETFL);
           if (fl < 0) return Sys::fail(d::err(errno));
-          return host(fcntl(fd, F_SETFL, on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
+          return host(kevent::set_status_flags(fd, on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
         }
         case 0x4004667fu:  // FIONREAD
           return host(ioctl(static_cast<int>(a[0]), 0x541B, gp<void>(a[2])));
         case 0x20006601u:  // FIOCLEX
-          return host(fcntl(static_cast<int>(a[0]), F_SETFD, FD_CLOEXEC));
+          return host(macpipe::set_flags(static_cast<int>(a[0]), FD_CLOEXEC));
         case 0x20006602u:  // FIONCLEX
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, 0));
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
@@ -1540,6 +1991,11 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok();
     }
     case B_mprotect: {
+      if (loader::macos_profile()) {
+        const int kr = vm::mach_protect(a[0], a[1], false, linux_prot(a[2]));
+        if (!kr) return Sys::ok();
+        return Sys::fail(kr == 2 ? d::EACCES_ : d::EINVAL_);
+      }
       uint64_t addr = vm::round_down(a[0]), len = vm::round_up(a[0] + a[1] - addr);
       if (!vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
       int prot = linux_prot(a[2]);
@@ -1548,8 +2004,8 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
         return Sys::fail(d::EACCES_);
 #endif
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
-      memobj::on_protect(addr, len, prot);
-      return host(mprotect(reinterpret_cast<void*>(addr), len, prot));
+      if (prot == PROT_READ && loader::arm64_application()) loader::bind_cfstrings(addr, len);
+      return host(memobj::apply_protection(addr, len, prot));
     }
     case B_mincore: {
       // mincore(addr, len, vec): a byte per (16 KiB) page: MINCORE_INCORE (1) when the page
@@ -1589,14 +2045,35 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
         if (!vm::range_in_guest(lo, a[1])) return Sys::fail(d::EINVAL_);
         memobj::prepare_write(lo, a[1]);
         uint64_t plo = (lo + 4095) & ~4095ull, phi = hi & ~4095ull;
+        // WebKit decommits protected allocations. DONTNEED can succeed
+        // without granting access to the page. Use fault-aware copies for
+        // the backing check, partial pages and explicit zero fallback.
+        auto clear = [](uint64_t start, uint64_t end) {
+          static constexpr uint8_t zero[4096]{};
+          while (start < end) {
+            const auto n = end - start < sizeof zero ? end - start : sizeof zero;
+            if (copy_local(reinterpret_cast<void*>(start), zero, n) != static_cast<ssize_t>(n))
+              return false;
+            start += n;
+          }
+          return true;
+        };
         if (plo < phi) {
-          if (madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED) != 0 ||
-              *reinterpret_cast<volatile uint8_t*>(plo) != 0)
-            memset(reinterpret_cast<void*>(plo), 0, phi - plo);
-          memset(reinterpret_cast<void*>(lo), 0, plo - lo);
-          memset(reinterpret_cast<void*>(phi), 0, hi - phi);
-        } else {
-          memset(reinterpret_cast<void*>(lo), 0, a[1]);
+          void* first = reinterpret_cast<void*>(plo);
+          bool dropped = madvise(first, phi - plo, MADV_DONTNEED) == 0;
+          uint8_t sample = 0;
+          if (dropped && copy_local(&sample, first, 1) != 1) {
+            // Private anonymous pages are already zero on next use. Never
+            // change permissions just to probe a discarded allocation.
+            int prot = 0;
+            bool backed = true;
+            if (memobj::protection_info(plo, phi - plo, &prot, &backed) || backed)
+              return Sys::fail(d::EFAULT_);
+          }
+          if (((!dropped || sample) && !clear(plo, phi)) ||
+              !clear(lo, plo) || !clear(phi, hi)) return Sys::fail(d::EFAULT_);
+        } else if (!clear(lo, hi)) {
+          return Sys::fail(d::EFAULT_);
         }
       }
       // MADV_FREE (5), MADV_FREE_REUSABLE (7): the contents are not needed any more (how
@@ -1604,14 +2081,75 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       // are dropped when memory is short, and a write before that keeps them. It takes
       // private anonymous memory only, which is the only kind this is safe for.
       if ((a[2] == 5 || a[2] == 7) && a[1] && vm::range_in_guest(a[0], a[1])) {
-        uint64_t plo = (a[0] + 4095) & ~4095ull, phi = (a[0] + a[1]) & ~4095ull;
-        if (plo < phi) madvise(reinterpret_cast<void*>(plo), phi - plo, 8 /*MADV_FREE*/);
+        const long granule = sysconf(_SC_PAGESIZE);
+        if (granule < 4096 || (granule & (granule - 1))) return Sys::ok();
+        const uint64_t mask = granule - 1;
+        const uint64_t plo = (a[0] + mask) & ~mask, phi = (a[0] + a[1]) & ~mask;
+        if (plo < phi) {
+          auto* start=reinterpret_cast<void*>(plo);
+          const auto bytes=phi-plo;
+          // The allocator owns the range until the call returns. Never
+          // enqueue a later discard against an address it could have reused.
+          const auto version=vm::protection_version();
+          const bool accepted=!madvise(start,bytes,MADV_FREE);
+#ifndef NDEBUG
+          const int reason=accepted ? 0 : errno;
+          if (reuse::enabled && !accepted && a[2]==7 && bytes>=vm::kPage && bytes<=1024*1024 &&
+              (reason==EINVAL || reason==ENOSYS || reason==EOPNOTSUPP) && loader::macos_profile()) {
+            // Only completed anonymous allocations are eligible, even when
+            // the host reports EINVAL on every lazy-free request.
+            static std::atomic<unsigned> calls[2]{};
+            const unsigned n=calls[bytes>=65536].fetch_add(1,std::memory_order_relaxed)+1;
+            const bool sample=n && !(n&(n-1)) && (n==1 || n>=64);
+            timespec t0{};
+            if (sample) clock_gettime(CLOCK_MONOTONIC,&t0);
+            auto resident=[&]() -> int {
+              unsigned char pages[256];
+              if (::mincore(start,bytes,pages)) return -1;
+              int total=0;
+              for (size_t i=0;i<bytes/granule;++i) total+=pages[i]&1;
+              return total;
+            };
+            int before=-1,after=-1,error=0;
+            bool owned=false;
+            const bool dropped=reuse::discard(plo,bytes,[&]() {
+              owned=true;
+              if (sample) before=resident();
+              if (madvise(start,bytes,MADV_DONTNEED)) { error=errno; return false; }
+              if (sample) after=resident();
+              return true;
+            });
+            if (sample) {
+              timespec t1{};
+              clock_gettime(CLOCK_MONOTONIC,&t1);
+              const auto us=(t1.tv_sec-t0.tv_sec)*1000000LL+(t1.tv_nsec-t0.tv_nsec)/1000;
+              logf("macOS tracked reusable pid=%d call=%u pages=%zu freeErr=%d owned=%d dropped=%d err=%d before=%d after=%d us=%lld",
+                   getpid(),n,static_cast<size_t>(bytes/granule),reason,owned,dropped,error,before,after,us);
+            }
+            return Sys::ok();
+          }
+#endif
+          if (accepted && bytes>=65536 && loader::macos_profile() &&
+              version==vm::protection_version())
+            madvise(start,bytes,MADV_DONTNEED);
+        }
       }
       return Sys::ok();
     }
     case B_minherit: return Sys::ok();
     case B_mlock: case B_munlock: return Sys::ok();
-    case B_msync: return host(msync(reinterpret_cast<void*>(a[0]), a[1], MS_SYNC));
+    case B_msync: case B_msync_nocancel: {
+      // Darwin MS_SYNC is 0x10. Passing that value through would change
+      // the requested semantics on Linux, where MS_SYNC is 0x04.
+      int flags = MS_SYNC;
+      if (loader::macos_profile()) {
+        if ((a[2] & 0x11) == 0x11) return Sys::fail(d::EINVAL_);
+        if (a[2] & 1) flags = MS_ASYNC;
+        if (a[2] & 2) flags |= MS_INVALIDATE;
+      }
+      if (!vm::range_in_guest(a[0], a[1])) return Sys::fail(d::ENOMEM_);
+      return host(msync(reinterpret_cast<void*>(a[0]), a[1], flags));
+    }
 
     case B_getpid: return Sys::ok(static_cast<uint64_t>(proc::self_pid()));
     case B_identitysvc: return proc::identity_service(static_cast<uint32_t>(a[0]));
@@ -1637,11 +2175,7 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
         memcpy(gp<uint8_t>(a[0]), v, 16);
       }
       if (a[2]) {
-        uint64_t t;
-        asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-        uint64_t off;
-        memcpy(&off, gp<uint8_t>(vm::kCommpage + 0x88), 8);
-        t += off;
+        const uint64_t t = commpage::absolute_time();
         memcpy(gp<uint8_t>(a[2]), &t, 8);
       }
       return Sys::ok(0, 0);
@@ -1694,6 +2228,9 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       return Sys::fail(d::ENOSYS_);
     case B_kill: return proc::kill(c, a);
     case B___pthread_kill:
+      // A joinable pthread can outlive the kernel thread it represents.
+      if (static_cast<int>(a[1]) == 0)
+        return thread_port_live(static_cast<uint32_t>(a[0])) ? Sys::ok() : Sys::fail(d::ESRCH_);
       ILOG(kMissing, "%s(%llu, %llu)", bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1]);
       return Sys::ok();
 
@@ -1708,6 +2245,7 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       const char* policy = gstr(a[0]);
       uint32_t call = static_cast<uint32_t>(a[1]);
       if (loader::macos_profile() && policy && strcmp(policy, "Quarantine") == 0) {
+        if (call == 80 || call == 82) return quarantine_file(call, a[2]);
         if (call == 84 || call == 87) return quarantine_self(call, a[2]);
         if (call == 180 || call == 181 || call == 185) return responsibility(call, a[2]);
       }
@@ -1877,6 +2415,9 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
           ns = nsec > INT64_MAX - s ? INT64_MAX : s + nsec;
         }
       }
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+      if (ns>=1000000000ll) ipc::watch_service_sleep();
+#endif
       if (cond) {
         uint64_t kr = ipc::semaphore_wait(cond, ns);
         if (kr == 49) return Sys::fail(d::ETIMEDOUT_);
@@ -1927,17 +2468,33 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       proc::on_exit(6);
       _exit(134);
     }
+    case B_fsgetpath_ext:
     case B_fsgetpath: {
-      // fsgetpath(buf, size, fsid_t*, objid)
+      // XNU fsgetpath_extended. Our mount table already uses the real
+      // volume ID for Data entries reached through a firmlink.
+      const uint32_t options = n == B_fsgetpath_ext ? uint32_t(a[4]) : 0;
+      constexpr uint32_t no_firmlink = 0x80, real_fsid = 0x200;
+      if (options & ~(no_firmlink | real_fsid)) return Sys::fail(d::EINVAL_);
+      if (!a[1] || a[1] > 8192) return Sys::fail(d::EINVAL_);
+      if (!a[0] || !a[2]) return Sys::fail(d::EFAULT_);
       uint32_t fsid[2];
       memcpy(fsid, gp<uint8_t>(a[2]), 8);
       const char* known = loader::known_path(fsid[0], a[3]);
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).
       if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]));
+      char recent[path::kMax];
+      if (!known && recent_file_path(fsid[0], a[3], recent)) known = recent;
       if (!known) {
         ILOG(kMissing, "fsgetpath dev %#x ino %llu", fsid[0], (unsigned long long)a[3]);
         return Sys::fail(d::ENOENT_);
+      }
+      char physical[path::kMax];
+      if (options & no_firmlink) {
+        if (!path::physical_guest_path(known, physical)) return Sys::fail(d::ENAMETOOLONG_);
+        known = physical;
+      } else {
+        known = mounted_guest_path(path::logical_guest_path(known), physical);
       }
       size_t len = strlen(known) + 1;
       if (len > a[1]) return Sys::fail(d::ENOSPC_);

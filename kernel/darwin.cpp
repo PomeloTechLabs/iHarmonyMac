@@ -12,6 +12,8 @@
 
 #include "loader.h"
 #include "path.h"
+#include "mac_stat.h"
+#include "mac_volume_flags.h"
 
 namespace idroid::darwin {
 
@@ -80,7 +82,8 @@ int open_flags_to_linux(int d) {
   if (d & O_EXCL_) l |= O_EXCL;
   if (d & O_NOCTTY_) l |= O_NOCTTY;
   if (d & O_DIRECTORY_) l |= O_DIRECTORY;
-  if (d & O_DSYNC_) l |= O_DSYNC;
+  if (d & O_SYNC_) l |= O_SYNC;
+  else if (d & O_DSYNC_) l |= O_DSYNC;
   if (d & O_CLOEXEC_) l |= O_CLOEXEC;
   if (d & O_SYMLINK_) l |= O_PATH | O_NOFOLLOW;
   return l;
@@ -115,6 +118,7 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
   if (S_ISLNK(st.st_mode)) return 0;  // symlink modes do not matter on Linux
+  macstat::StatMutation mutation;
   uint32_t perms = mode & 07777;
   uint32_t host_perms = perms | (S_ISDIR(st.st_mode) ? 0700 : 0600);
   r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
@@ -160,7 +164,9 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
-  if (flags == 0) {
+  macstat::StatMutation mutation;
+  // Preserve an explicit chflags nohidden even when the firmware default is hidden.
+  if (flags == 0 && !mac_volume::metadata.flags(host_path, fd, st)) {
     if (fd >= 0) fremovexattr(fd, kFlagsAttr);
     else if (follow) removexattr(host_path, kFlagsAttr);
     else lremovexattr(host_path, kFlagsAttr);
@@ -173,12 +179,13 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   return 0;
 }
 
-uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
+uint32_t get_guest_flags(const char* host_path, int fd, bool follow, const struct ::stat& st) {
   if (host_path && is_immutable_system_path(host_path)) return 0;
   uint32_t flags = 0;
   ssize_t n = fd >= 0 ? fgetxattr(fd, kFlagsAttr, &flags, 4)
                       : (follow ? getxattr(host_path, kFlagsAttr, &flags, 4)
                                 : lgetxattr(host_path, kFlagsAttr, &flags, 4));
+  if (n < 0 && errno == ENODATA) return mac_volume::metadata.flags(host_path, fd, st);
   return n == 4 ? flags : 0;
 }
 
@@ -198,6 +205,7 @@ uint32_t default_owner(const char* host_path, int fd) {
 }
 
 void set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
+  macstat::StatMutation mutation;
   uint32_t v[2] = {uid, gid};
   uint32_t def = default_owner(host_path, fd);
   if (uid == def && gid == def) {
@@ -210,6 +218,44 @@ void set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool f
   if (fd >= 0) fsetxattr(fd, kOwnerAttr, v, 8, 0);
   else if (follow) setxattr(host_path, kOwnerAttr, v, 8, 0);
   else lsetxattr(host_path, kOwnerAttr, v, 8, 0);
+}
+
+// Read the three Darwin attributes once for a complete pathname stat. Keep
+// descriptor queries and partial getattrlist requests on their original paths.
+uint32_t apply_stat_attributes(struct ::stat& st, const char* host_path, bool follow) {
+  if (!macstat::table || !host_path || path::console_node(host_path) ||
+      is_immutable_system_path(host_path) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
+    apply_guest_mode(st, host_path, -1, follow);
+    return get_guest_flags(host_path, -1, follow, st);
+  }
+  const auto def = default_owner(host_path, -1);
+  auto value = macstat::lookup(st, def, [&](bool& valid) {
+    bool absent = false;
+    auto get = [&](const char* name, void* data, size_t size) {
+      ssize_t n = follow ? getxattr(host_path, name, data, size)
+                         : lgetxattr(host_path, name, data, size);
+      if (n == static_cast<ssize_t>(size)) return true;
+      absent = n < 0 && errno == ENODATA;
+      if (!absent) valid = false;
+      return false;
+    };
+    macstat::Attributes attrs{def, def, static_cast<uint32_t>(st.st_mode), 0};
+    uint32_t owner[2], flags;
+    uint16_t perms;
+    if (get(kOwnerAttr, owner, sizeof owner)) {
+      attrs.uid = owner[0];
+      attrs.gid = owner[1];
+    }
+    if (get(kModeAttr, &perms, sizeof perms))
+      attrs.mode = (st.st_mode & S_IFMT) | (perms & 07777);
+    if (get(kFlagsAttr, &flags, sizeof flags)) attrs.flags = flags;
+    else if (absent) attrs.flags = mac_volume::metadata.flags(host_path, -1, st);
+    return attrs;
+  });
+  st.st_uid = value.uid;
+  st.st_gid = value.gid;
+  st.st_mode = value.mode;
+  return value.flags;
 }
 
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,

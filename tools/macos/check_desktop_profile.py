@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only Pro S check before a macOS Finder boot. No account database reads."""
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -11,13 +12,17 @@ import struct
 import subprocess
 
 from pack_full_volume import NATIVE_SYSTEM_TOOLS, BT_AUDIO_HAL, PREBOOT
-from prepare_boot import DATA_VOLUME, METAL_PLUGIN
-from prepare_finder_account import DATABASE, UID, USER
+from prepare_boot import DATA_VOLUME, METAL_BUNDLE
+from prepare_finder_account import DATABASE, UID, USER, login_name
 
 BASE = "data/storage/el2/base/haps/entry/files"
 ROOT = f"{BASE}/macos-full-import"
 TEST = f"{BASE}/macos-test-profile"
+PREVIEW = f"{BASE}/macos-preview-profile"
+LAB = f"{BASE}/macos-lab-profile"
+QA = f"{BASE}/macos-qa-profile"
 PKG = "com.pomelotech.iharmony.probe"
+NATIVE_GPU = f"data/storage/el1/bundle/entry/resources/resfile/arm64e/{Path(METAL_BUNDLE).name}"
 
 
 def restore_hash(path):
@@ -43,7 +48,33 @@ def select_data(record, active, inactive):
     return active == ids[1]
 
 
-def verify(target, expected):
+@dataclass(frozen=True)
+class FinderData:
+    profile: str
+    path: str
+    active: bool
+    inode: int
+    setup_inode: int
+
+
+def finder_data(shell):
+    """Mirror finder_profile_dir and validate the selected pair before reading preferences."""
+    profiles = {"qa": QA, "lab": LAB, "preview": PREVIEW, "test": TEST}
+    selection = shell(" || ".join(
+        f"{{ test -f {path}/.selected && test ! -L {path}/.selected && echo {key}; }}"
+        for key, path in profiles.items() if key != "test") + " || echo test")
+    if selection not in profiles:
+        raise ValueError("cannot determine selected Finder profile")
+    profile = profiles[selection]
+    paths = [f"{folder}/{DATA_VOLUME}" for folder in (ROOT, profile)]
+    ids = [int(shell(f"stat -c %i {path}")) for path in paths]
+    active = select_data(shell(f"cat {profile}/volume-inodes"), *ids)
+    index = 0 if active else 1
+    return FinderData(profile, paths[index], active, ids[index], ids[1-index])
+
+
+def verify(target, expected, login_user=None):
+    name = USER if login_user is None else login_name(login_user)
     if set(expected) != NATIVE_SYSTEM_TOOLS or not all(
             re.fullmatch("[0-9a-f]{64}", sha) for sha in expected.values()):
         raise ValueError("regenerate the restore manifest with the current packer")
@@ -53,9 +84,6 @@ def verify(target, expected):
         return subprocess.check_output([*hdc, "shell", "-b", PKG, cmd], timeout=25,
                                        encoding="utf-8", errors="replace").strip()
 
-    def inode(path):
-        return int(shell("stat -c %i " + shlex.quote(path)))
-
     def exists(path, test="-f"):
         if test == "-x":
             # Harmony mounts application data noexec. iKernel maps the image
@@ -64,18 +92,21 @@ def verify(target, expected):
             return bool(re.fullmatch("[0-7]{3,4}", mode) and int(mode, 8) & 0o100)
         return shell(f"test {test} {shlex.quote(path)} && echo yes") == "yes"
 
-    active, inactive = [f"{prefix}/{DATA_VOLUME}" for prefix in (ROOT, TEST)]
-    pair = (inode(active), inode(inactive))
-    is_active = select_data(shell(f"cat {TEST}/volume-inodes"), *pair)
-    finder = active if is_active else inactive
-    print("Finder Data", "active" if is_active else "inactive", "inode", pair[0 if is_active else 1])
+    volume = finder_data(shell)
+    finder = volume.path
+    print(volume.profile, "active" if volume.active else "inactive", "inode", volume.inode)
     errors = []
     for path, kind in [
         (f"{finder}/private/var/db/.AppleSetupDone", "-f"),
-        (f"{finder}/{DATABASE.as_posix()}/users/{USER}.plist", "-f"),
+        (f"{finder}/{DATABASE.as_posix()}/users/{name}.plist", "-f"),
         (f"{finder}/Users/{USER}/.skipbuddy", "-f"),
         (f"{finder}/Users/{USER}/Library/Preferences/com.apple.SetupAssistant.plist", "-f"),
-        (f"{finder}/{METAL_PLUGIN}", "-s"),
+        # Data provides the discovery directory. The native desktop loads
+        # its read-only driver from entry's resfile, even for older Data volumes.
+        (f"{finder}/{METAL_BUNDLE}", "-d"),
+        (f"{NATIVE_GPU}/Contents/Info.plist", "-s"),
+        (f"{NATIVE_GPU}/Contents/MacOS/reims-graphics", "-s"),
+        (f"{NATIVE_GPU}/Contents/Resources/wire-version-3", "-f"),
         (f"{ROOT}/{PREBOOT}/OS/System/Library/dyld/dyld_shared_cache_arm64e", "-s"),
         (f"{ROOT}/sbin/launchd", "-x"),
     ]:
@@ -92,7 +123,9 @@ def verify(target, expected):
         subprocess.run([*hdc, "file", "recv", "-b", PKG, prefs, str(dest)],
                        stdout=subprocess.DEVNULL, check=True, timeout=15)
         login = plistlib.loads(dest.read_bytes())
-        if login.get("autoLoginUser") != USER or login.get("autoLoginUserUID") != UID:
+        if name != USER and exists(f"{finder}/{DATABASE.as_posix()}/users/{USER}.plist"):
+            errors.append("old test record is still present")
+        if login.get("autoLoginUser") != name or login.get("autoLoginUserUID") != UID:
             errors.append("test login preferences differ from the requested UID")
     finally:
         dest.unlink(missing_ok=True)
@@ -113,7 +146,7 @@ def verify(target, expected):
         else:
             errors.append(f"restore slice mismatch or non-executable {name}")
     print(f"Restore tools matched {matches}/{len(expected)}")
-    if pair != (inode(active), inode(inactive)):
+    if volume != finder_data(shell):
         errors.append("Data moved during check")
     for message in errors:
         print("FAIL", message)
@@ -123,6 +156,7 @@ def verify(target, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--login-user", type=login_name, help="expect the named Finder test login")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--restore", type=Path, help="generate manifest from restore root")
     source.add_argument("--target", help="verify the installed profile on this HDC target")
@@ -132,7 +166,7 @@ def main():
                   for name in sorted(NATIVE_SYSTEM_TOOLS)}
         args.manifest.write_text(json.dumps(hashes, indent=2) + "\n", encoding="utf-8")
         return 0
-    return verify(args.target, json.loads(args.manifest.read_text(encoding="utf-8")))
+    return verify(args.target, json.loads(args.manifest.read_text(encoding="utf-8")), args.login_user)
 
 
 if __name__ == "__main__":

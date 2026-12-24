@@ -1,0 +1,117 @@
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -318,10 +318,61 @@
+     #[cfg(target_env = "ohos")]
+     movie: Mutex<CursorPass<P>>,
+     #[cfg(target_env = "ohos")]
+-    desktop: Mutex<Option<(u64, P::Texture)>>,
++    desktop: Mutex<Option<DesktopSnapshot<P::Texture>>>,
+     /// For the tests: every colour takes the pass, with no table.
+     #[cfg(test)]
+     tables_off: AtomicBool,
++}
++
++// Only the private BGRA desktop copy is eligible. The cache lock serializes
++// new uses. Every command that reads or writes it carries a completion,
++// including draws that update just the movie. A dropped or failed command
++// cannot make its texture writable again. No host-side wait for the GPU.
++#[cfg(target_env = "ohos")]
++struct DesktopSnapshot<T> {
++    generation: u64,
++    size: (u64, u64),
++    base: T,
++    pending: Arc<AtomicU64>,
++}
++
++#[cfg(target_env = "ohos")]
++impl<T> DesktopSnapshot<T> {
++    fn new(generation: u64, size: (u64, u64), base: T) -> Self {
++        Self { generation, size, base, pending: Arc::default() }
++    }
++
++    fn begin(&self) -> impl FnOnce(bool) + Send + 'static {
++        let count = self.pending.clone();
++        count.fetch_add(1, Ordering::Relaxed);
++        move |success| {
++            if success {
++                count.fetch_sub(1, Ordering::Release);
++            }
++        }
++    }
++
++    fn recycle(mut self, generation: u64, size: (u64, u64)) -> Option<Self> {
++        if self.size != size || self.pending.load(Ordering::Acquire) != 0 {
++            return None;
++        }
++        self.generation = generation;
++        Some(self)
++    }
++}
++
++#[cfg(target_env = "ohos")]
++fn note_snapshot(reused: bool, size: (u64, u64)) {
++    static UPDATES: AtomicU64 = AtomicU64::new(0);
++    static REUSED: AtomicU64 = AtomicU64::new(0);
++    if reused {
++        REUSED.fetch_add(1, Ordering::Relaxed);
++    }
++    let updates = UPDATES.fetch_add(1, Ordering::Relaxed) + 1;
++    if updates == 1 || updates.is_multiple_of(128) {
++        let hits = REUSED.load(Ordering::Relaxed);
++        log::info!("OHOS desktop snapshot {size:?} updates {updates} reused {hits}");
++    }
+ }
+ 
+ /// An encoder a draw holds open, ended by [`Open::end`]. One a death in the draw unwinds past
+@@ -1278,27 +1329,41 @@
+             {
+                 let mut cached = self.desktop.lock();
+                 let size = (u64::from(frame.mode[0]), u64::from(frame.mode[1]));
+-                let (commands, hold) = if let Some((generation, base)) = cached.as_ref()
+-                    && *generation == frame.generation
++                let (commands, hold) = if let Some(snapshot) = cached.as_ref()
++                    && snapshot.generation == frame.generation && snapshot.size == size
+                 {
+                     let (_, _, hold) = self.presented.shown()?;
+-                    (self.encode_converted(base, texture, region, recorded)?, Some(hold))
++                    (self.encode_converted(&snapshot.base, texture, region, recorded)?, Some(hold))
+                 } else {
+                     if !frame.fresh {
+                         return None;
+                     }
+-                    let base = self.platform.own_texture(&self.device, &TextureDesc {
+-                        pixel_format: 80, width: size.0, height: size.1, usage: 5,
+-                        ..TextureDesc::default()
+-                    })?;
++                    let spare = cached.take().and_then(|s| s.recycle(frame.generation, size));
++                    let reused = spare.is_some();
++                    let snapshot = match spare {
++                        Some(s) => s,
++                        None => DesktopSnapshot::new(frame.generation, size,
++                            self.platform.own_texture(&self.device, &TextureDesc {
++                                pixel_format: 80, width: size.0, height: size.1, usage: 5,
++                                ..TextureDesc::default()
++                            })?),
++                    };
+                     let full = PixelRect { x: 0, y: 0, width: size.0, height: size.1 };
+-                    let (commands, hold) = self.encode_base(&base, full, recorded)?;
+-                    self.convert_into(&commands, &base, texture, region, recorded)?;
++                    let (commands, hold) = self.encode_base(&snapshot.base, full, recorded)?;
++                    self.convert_into(&commands, &snapshot.base, texture, region, recorded)?;
+                     if recorded.recorded() && hold.is_some() {
+-                        *cached = Some((frame.generation, base));
++                        *cached = Some(snapshot);
++                        note_snapshot(reused, size);
+                     }
+                     (commands, hold)
+                 };
++                if let Some(snapshot) = cached.as_ref() {
++                    let complete = snapshot.begin();
++                    no_catch(commands.add_completed_handler(
++                        OnFault::Die,
++                        Box::new(move |info| complete(info.status == CommandBufferStatus::COMPLETED)),
++                    ));
++                }
+                 drop(cached);
+                 if let Some(placed) = cursor::video_placement(
+                     region, (texture.width(), texture.height()), frame.mode, frame.rect,

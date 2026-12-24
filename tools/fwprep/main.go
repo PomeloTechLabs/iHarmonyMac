@@ -30,6 +30,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "install-macos":
+		err = runRestoreCLI(os.Args[2:])
 	case "install":
 		err = install(os.Args[2:])
 	case "ls":

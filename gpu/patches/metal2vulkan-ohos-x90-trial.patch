@@ -1,0 +1,37 @@
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3021,7 +3021,33 @@
++            // A driver fault never reaches the ordinary completion log.
++            // Emit only bounded numeric state, never shader content or handles.
++            #[cfg(target_env = "ohos")]
++            let seq = {
++                use std::sync::atomic::{AtomicUsize, Ordering};
++                static NEXT: AtomicUsize = AtomicUsize::new(1);
++                let seq = NEXT.fetch_add(1, Ordering::Relaxed);
++                let noopt = option_env!("MINE_TEST_X90_NOOPT") == Some("1")
++                    && !core.dynamic_state && pass.is_some();
++                if noopt {
++                    info.flags |= vk::PipelineCreateFlags::DISABLE_OPTIMIZATION;
++                }
++                if seq <= 1024 {
++                    log::info!(target: "reims_vgpu::pipeline",
++                        "x90 begin seq={} noopt={} words={} fragment={} topology={} samples={} colors={} inputs={}",
++                        seq, u8::from(noopt), sizes.0, sizes.1, topology.as_raw(),
++                        fixed.samples.as_raw(), fixed.colors.len(), u8::from(reads_inputs));
++                }
++                seq
++            };
+             // SAFETY: the modules, the layout and the cache are the device's; each module holds
+             // its constants fixed; the formats are the attachments' the translator maps for the
+             // device, for the features device creation enabled.
+-            unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
++            let result = unsafe { core.device.create_graphics_pipelines(cache, &[info], None) };
++            #[cfg(target_env = "ohos")]
++            if seq <= 1024 {
++                log::info!(target: "reims_vgpu::pipeline",
++                    "x90 end seq={} ok={}", seq, u8::from(result.is_ok()));
++            }
++            result
+         });
+         if made.is_err() {
+             eprintln!("metal2vulkan: pipeline not made: {}", described());

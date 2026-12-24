@@ -26,7 +26,7 @@ struct Registration {
 extern Registration g_reg;
 
 // Starts a host thread that enters guest code with these registers.
-void spawn(const GuestRegs& r, uint32_t thread_port);
+int spawn(const GuestRegs& r, uint32_t thread_port);
 
 trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a);
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a);
@@ -42,5 +42,7 @@ void kill_others();
 void kevent_request(bool manager);
 // A workloop has events or a thread request: make sure a thread will serve it.
 void workloop_request(uint64_t id, int32_t qos);
+// Last sustained cooperative handoff by this process, in monotonic nanoseconds.
+uint64_t cooperative_service_activity();
 
 }  // namespace idroid::threads

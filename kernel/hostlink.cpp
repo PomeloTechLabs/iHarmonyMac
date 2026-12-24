@@ -2,6 +2,7 @@
 
 #include "signals.h"
 #include "hostlink.h"
+#include "mac_text.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -29,6 +30,7 @@ int g_refresh_hz = 60;
 namespace {
 
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
+constexpr uint32_t kBgraMagic = 0x47424449;  // 'IDBG': BGRA baseline, IDRW inherits the order
 constexpr uint32_t kRowsMagic = 0x57524449;  // 'IDRW': y, row count, sequence
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
@@ -39,6 +41,9 @@ constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+// Under g_lock. Direct clients only need wakeups on a mode or power change.
+unsigned g_frame_waiters = 0;
+bool g_last_native = false;
 uint32_t g_changes = 0;  // changed() calls (under g_lock)
 uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (under g_lock)
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
@@ -48,7 +53,9 @@ bool g_power = true;
 struct PanelClient {
   int fd;
   bool gone = false;  // its connection ended (under g_lock)
+  bool bgra = false;
   bool rows = false;  // accepts changed rows relative to its last picture
+  bool native_notifications = false;
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
 };
 std::atomic<InputSink> g_sink{nullptr};
@@ -95,10 +102,39 @@ void* touch_main(void* arg) {
     } else if (magic == kPointerMagic) {
       in.kind = Input::kPointer;
       in.a = w[0];
+      in.b = w[1];
       memcpy(&in.x, &w[2], 4);
       memcpy(&in.y, &w[3], 4);
     } else if (magic == kTimeMagic) {
       memcpy(&at, &w[0], 8);
+      continue;
+    } else if (magic == 0x54584449) { // IDXT, committed UTF-16LE
+      unsigned char bytes[8192];
+      if (!w[0] || w[0] > sizeof bytes || (w[0] & 1)) break;
+      size_t got = 0;
+      while (got < w[0]) {
+        auto n = recv(fd, bytes + got, w[0] - got, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += n;
+      }
+      if (got != w[0]) break;
+      const bool accepted = mactext::submit(bytes, w[0]);
+      ILOG(kLoad, "macOS PTY input method handoff %d", int(accepted));
+      memset(bytes, 0, got);
+      if (auto sink = g_sink.load(); accepted && sink) {
+        in.kind = Input::kKey;
+        auto press = [&](unsigned key, bool down) {
+          in.b = down;
+          in.a = (7u << 16) | key;
+          sink(in);
+        };
+        press(227, true);
+        press(25, true);
+        press(25, false);
+        press(227, false);
+        usleep(60000);
+      }
       continue;
     } else if (magic == kKeyMagic) {
       in.kind = Input::kKey;
@@ -107,7 +143,9 @@ void* touch_main(void* arg) {
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
-      client->rows = w[1] == kRowsMagic;
+      client->native_notifications = w[0] == 2;
+      client->bgra = w[1] == kBgraMagic;
+      client->rows = client->bgra || w[1] == kRowsMagic;
       pthread_mutex_unlock(&g_lock);
       continue;
     } else {
@@ -132,8 +170,8 @@ uint64_t now_ms() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
 }
 
-// Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
-uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height, uint64_t* locked_at) {
+// Reads the picture into `out` in the client's requested pixel order. Returns a hash of it, or 0 if there is none.
+uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height, uint64_t* locked_at, bool bgra, bool compare_rows) {
   auto lock = g_scanout_lock.load();
   auto unlock = g_scanout_unlock.load();
   Picture p;
@@ -159,10 +197,12 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height, uint
       uint8x16_t v1 = vld1q_u8(s + 16);
       uint8x16_t v2 = vld1q_u8(s + 32);
       uint8x16_t v3 = vld1q_u8(s + 48);
-      vst1q_u8(d, vorrq_u8(vqtbl1q_u8(v0, kSwiz), kAlpha));
-      vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, kSwiz), kAlpha));
-      vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, kSwiz), kAlpha));
-      vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, kSwiz), kAlpha));
+      vst1q_u8(d, vorrq_u8(bgra ? v0 : vqtbl1q_u8(v0, kSwiz), kAlpha));
+      vst1q_u8(d + 16, vorrq_u8(bgra ? v1 : vqtbl1q_u8(v1, kSwiz), kAlpha));
+      vst1q_u8(d + 32, vorrq_u8(bgra ? v2 : vqtbl1q_u8(v2, kSwiz), kAlpha));
+      vst1q_u8(d + 48, vorrq_u8(bgra ? v3 : vqtbl1q_u8(v3, kSwiz), kAlpha));
+      // IDRW already compares the exact bytes. Only legacy clients use the hash.
+      if (compare_rows) continue;
       uint64x2_t q0 = veorq_u64(vreinterpretq_u64_u8(v0), vreinterpretq_u64_u8(v2));
       uint64x2_t q1 = veorq_u64(vreinterpretq_u64_u8(v1), vreinterpretq_u64_u8(v3));
       h0 = (h0 ^ vgetq_lane_u64(q0, 0)) * kPrime;
@@ -174,10 +214,10 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height, uint
     for (; x < p.width; ++x, s += 4, d += 4) {
       uint32_t px;
       memcpy(&px, s, 4);
-      h0 = (h0 ^ px) * kPrime;
-      d[0] = s[2];
+      if (!compare_rows) h0 = (h0 ^ px) * kPrime;
+      d[0] = s[bgra ? 0 : 2];
       d[1] = s[1];
-      d[2] = s[0];
+      d[2] = s[bgra ? 2 : 0];
       d[3] = 0xff;
     }
   }
@@ -205,15 +245,22 @@ void* serve_client(void* arg) {
   uint64_t sent_hash = 0, scanned_at = 0;
   std::vector<uint8_t> previous;
   uint32_t old_w = 0, old_h = 0;
+  bool old_bgra = false;
   uint64_t transmitted = 0;
   uint64_t report_at = 0, scanned = 0, sent = 0, read_ms = 0, convert_ms = 0, send_ms = 0;
   int sent_power = -1;
   unsigned first_retries = 0;
+  bool native = false;
   bool retry_scan = false;
   while (true) {
     uint32_t hdr[4] = {};
     pthread_mutex_lock(&g_lock);
-    while (!client.gone && !retry_scan && g_changes == seen && sent_power == g_power) pthread_cond_wait(&g_cond, &g_lock);
+    while (!client.gone && !retry_scan && g_changes == seen && sent_power == g_power) {
+      const bool needs_frame = !native || !client.native_notifications;
+      if (needs_frame) ++g_frame_waiters;
+      pthread_cond_wait(&g_cond, &g_lock);
+      if (needs_frame) --g_frame_waiters;
+    }
     bool gone = client.gone;
     bool power_changed = !gone && sent_power != g_power;
     if (power_changed) {
@@ -234,18 +281,36 @@ void* serve_client(void* arg) {
     pthread_mutex_lock(&g_lock);
     // Nothing to read for a client that takes none of the host's pictures, where every change
     // since was one of those.
-    const bool skip = !client.host_shown && !retry_scan && g_changes - seen == g_host_changes - seen_host;
+    // If Vulkan already recovered during a slow fallback, the latest
+    // swapchain image supersedes that readback. Keep legacy clients intact.
+    const bool skip = client.native_notifications ? g_last_native :
+        (!client.host_shown && !retry_scan && g_changes - seen == g_host_changes - seen_host);
     retry_scan = false;
+    const bool notify_native = client.native_notifications;
     const bool use_rows = client.rows;
+    const bool bgra = client.bgra;
     seen = g_changes;  // changes from here on are another picture
     seen_host = g_host_changes;
     pthread_mutex_unlock(&g_lock);
-    if (skip) continue;
+    if (skip) {
+      if (notify_native && !native) {
+        hdr[0] = 0x57484449;  // IDHW: use the native window until a new baseline
+        if (!write_all(fd, hdr, sizeof hdr)) break;
+        native = true;
+        // Reset the bounded retry allowance for the next native-to-CPU
+        // transition. A stalled writer may consume the only dirty notice.
+        first_retries = 0;
+        old_w = old_h = 0;
+        sent_hash = 0;
+      }
+      continue;
+    }
+    native = false;
     scanned_at = now_ms();
     uint32_t w = 0, h = 0;
     const bool measure = log_on(Log::kFrames);
     uint64_t locked_at = 0;
-    uint64_t hash = scan(&out, &w, &h, measure ? &locked_at : nullptr);
+    uint64_t hash = scan(&out, &w, &h, measure ? &locked_at : nullptr, bgra, use_rows);
     if (!hash) {
       // A late GPU fence may leave the first and only dirty notification consumed.
       // Retry boundedly only when a framebuffer has actually been installed.
@@ -259,11 +324,11 @@ void* serve_client(void* arg) {
       continue;
     }
     const uint64_t converted_at = measure ? now_ms() : 0;
-    // Compare the actual RGBA rows, including on a hash collision. New clients,
+    // Compare the actual pixel rows, including on a hash collision. New clients,
     // resolution changes and legacy capture tools always receive a full frame.
     uint32_t top = 0, end = h;
     const size_t stride = static_cast<size_t>(w) * 4;
-    if (use_rows && old_w == w && old_h == h && previous.size() == out.size()) {
+    if (use_rows && old_bgra == bgra && old_w == w && old_h == h && previous.size() == out.size()) {
       auto same = [&](uint32_t row) {
         return memcmp(previous.data() + row * stride, out.data() + row * stride, stride) == 0;
       };
@@ -274,7 +339,7 @@ void* serve_client(void* arg) {
     if (changed) {
       const bool first = sent_hash == 0;
       sent_hash = hash;
-      hdr[0] = kFrameMagic;
+      hdr[0] = bgra ? kBgraMagic : kFrameMagic;
       hdr[1] = w;
       hdr[2] = h;
       hdr[3] = seen;
@@ -288,6 +353,7 @@ void* serve_client(void* arg) {
       transmitted += bytes;
       if (use_rows) {
         previous.swap(out);
+        old_bgra = bgra;
         old_w = w;
         old_h = h;
       } else {
@@ -516,7 +582,8 @@ void changed(bool shown_by_host) {
   pthread_mutex_lock(&g_lock);
   ++g_changes;
   if (shown_by_host) ++g_host_changes;
-  pthread_cond_broadcast(&g_cond);
+  g_last_native = shown_by_host;
+  if (!shown_by_host || g_frame_waiters) pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_lock);
 }
 

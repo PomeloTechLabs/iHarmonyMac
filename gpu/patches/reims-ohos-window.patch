@@ -1,0 +1,333 @@
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -45,7 +45,9 @@
+ /// The instance's surface extensions a display's window may present over, besides
+ /// `VK_KHR_surface`, each asked for where the loader lists it (`crate::os`'s `wsi`): Wayland's,
+ /// XCB's and Xlib's, so a window opens over whichever the window library picks.
+-#[cfg(not(target_os = "android"))]
++#[cfg(target_env = "ohos")]
++pub(crate) const WINDOW_SURFACE_EXTENSIONS: [&CStr; 1] = [c"VK_OHOS_surface"];
++#[cfg(not(any(target_os = "android", target_env = "ohos")))]
+ pub(crate) const WINDOW_SURFACE_EXTENSIONS: [&CStr; 3] = [
+     ash::khr::wayland_surface::NAME,
+     ash::khr::xcb_surface::NAME,
+--- a/crates/reims-vgpu-vulkan/src/os/wsi.rs
++++ b/crates/reims-vgpu-vulkan/src/os/wsi.rs
+@@ -33,14 +33,14 @@
+ /// consumes itself: FIFO hands the host every image presented, in order, and a draw waits for
+ /// the host to give a buffer back, where MAILBOX has the queue drop an image the host has not
+ /// taken yet for the next one, and keeps one buffer more.
+-pub(crate) const WINDOW_TAKES_MAILBOX: bool = cfg!(not(target_os = "android"));
++pub(crate) const WINDOW_TAKES_MAILBOX: bool = cfg!(not(any(target_os = "android", target_env = "ohos")));
+ 
+ /// How many images a window's swapchain asks for beyond its surface's least
+ /// (`rt_platform/swapchain.rs`'s `make`): one, so that a take of an image does not wait on the
+ /// driver's own use of the least, on every OS but Android, where it asks for none. There the
+ /// least already counts the buffers the window's consumer keeps and one for the application, and
+ /// each image more is a buffer more of the host's window, the size of its display.
+-pub(crate) const WINDOW_SPARE_IMAGES: u32 = if cfg!(target_os = "android") { 0 } else { 1 };
++pub(crate) const WINDOW_SPARE_IMAGES: u32 = if cfg!(any(target_os = "android", target_env = "ohos")) { 0 } else { 1 };
+ 
+ /// The device extensions that give present fences, preferred first, each with the instance
+ /// extension it requires beside `VK_KHR_get_surface_capabilities2`.
+--- a/crates/reims-vgpu-window/src/native.rs
++++ b/crates/reims-vgpu-window/src/native.rs
+@@ -16,12 +16,10 @@
+ //!   ([`set_native_window`]), which a render thread of the library's draws into through a Vulkan
+ //!   swapchain over it; no UI thread, and no input.
+ 
+-#[cfg(target_os = "android")]
++#[cfg(any(target_os = "android", target_env = "ohos"))]
+ mod android;
+ #[cfg(target_env = "ohos")]
+-mod headless;
+-#[cfg(target_env = "ohos")]
+-pub(crate) use headless::{Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped};
++mod ohos;
+ #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+ mod linux;
+ #[cfg(target_os = "macos")]
+@@ -39,9 +37,9 @@
+ #[cfg(target_os = "windows")]
+ use windows::{HOST_OS, compositor_device, window_system};
+ 
+-#[cfg(target_os = "android")]
++#[cfg(any(target_os = "android", target_env = "ohos"))]
+ pub use android::set_native_window;
+-#[cfg(target_os = "android")]
++#[cfg(any(target_os = "android", target_env = "ohos"))]
+ pub(crate) use android::{
+     Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped,
+ };
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -39,7 +39,10 @@
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
++#[cfg(target_os = "android")]
+ use ash::vk;
++#[cfg(target_env = "ohos")]
++use super::ohos::NativeWindow;
+ use reims_vgpu_vulkan::core::platform::os::{Clock as _, MonoTime};
+ use reims_vgpu_vulkan::core::rt::spawn_named;
+ use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
+@@ -48,7 +51,9 @@
+ 
+ use crate::geometry::{self, Insets};
+ use crate::handle::Window;
+-use crate::present::{Presenting, RETRY, VulkanTarget};
++use crate::present::{Presenting, RETRY};
++#[cfg(target_os = "android")]
++use crate::present::VulkanTarget;
+ use crate::screens::HostScreen;
+ use crate::told;
+ 
+@@ -61,6 +66,7 @@
+ 
+ // The NDK's `ANativeWindow` calls (`android/native_window.h`), in `libnativewindow.so` from API
+ // level 26.
++#[cfg(target_os = "android")]
+ #[link(name = "nativewindow")]
+ unsafe extern "C" {
+     /// Takes a reference to `window`.
+@@ -74,14 +80,17 @@
+ }
+ 
+ /// The host's `ANativeWindow`, with a reference of the library's own, let go at its drop.
++#[cfg(target_os = "android")]
+ #[derive(Debug)]
+ struct NativeWindow(NonNull<c_void>);
+ 
+ // SAFETY: an `ANativeWindow` counts its references atomically and serializes its calls itself,
+ // so any thread may make them; the library's are the reads of its size and its release here,
+ // and the Vulkan driver's on the window's render thread.
++#[cfg(target_os = "android")]
+ unsafe impl Send for NativeWindow {}
+ 
++#[cfg(target_os = "android")]
+ impl NativeWindow {
+     /// `window`, with a reference taken (`ANativeWindow_acquire`).
+     ///
+@@ -110,6 +119,7 @@
+     }
+ }
+ 
++#[cfg(target_os = "android")]
+ impl Drop for NativeWindow {
+     fn drop(&mut self) {
+         // SAFETY: the reference this took at its make.
+@@ -117,6 +127,7 @@
+     }
+ }
+ 
++#[cfg(target_os = "android")]
+ impl VulkanTarget for NativeWindow {
+     /// A surface of the window (`vkCreateAndroidSurfaceKHR`, which `get_instance_proc_addr` looks
+     /// up on `instance`): `None` where the instance has no such command (its loader lists no
+--- /dev/null
++++ b/crates/reims-vgpu-window/src/native/ohos.rs
+@@ -0,0 +1,72 @@
++//! OpenHarmony NativeWindow and VK_OHOS_surface for the common mobile renderer.
++use ash::vk;
++use std::{ffi::c_void, ptr::NonNull};
++use crate::present::VulkanTarget;
++
++#[link(name = "native_window")]
++unsafe extern "C" {
++    fn OH_NativeWindow_NativeObjectReference(window: *mut c_void) -> i32;
++    fn OH_NativeWindow_NativeObjectUnreference(window: *mut c_void) -> i32;
++    fn OH_NativeWindow_NativeWindowHandleOpt(window: *mut c_void, operation: i32, ...) -> i32;
++}
++
++#[derive(Debug)]
++pub(super) struct NativeWindow(NonNull<c_void>);
++
++// SAFETY: NativeWindow has atomic references. Only the render thread uses it after transfer.
++unsafe impl Send for NativeWindow {}
++
++impl NativeWindow {
++    pub(super) unsafe fn acquire(window: NonNull<c_void>) -> Self {
++        // SAFETY: the caller holds a live OHNativeWindow until the handoff finishes.
++        let status = unsafe { OH_NativeWindow_NativeObjectReference(window.as_ptr()) };
++        assert_eq!(status, 0, "failed to retain NativeWindow");
++        Self(window)
++    }
++
++    pub(super) fn pixels(&self) -> (u32, u32) {
++        // external_window.h GET_BUFFER_GEOMETRY outputs height before width.
++        let (mut width, mut height) = (0_i32, 0_i32);
++        // SAFETY: both outputs live for this synchronous call on a retained window.
++        let status = unsafe {
++            OH_NativeWindow_NativeWindowHandleOpt(self.0.as_ptr(), 1, &raw mut height, &raw mut width)
++        };
++        if status != 0 { return (0, 0); }
++        (width.try_into().unwrap_or(0), height.try_into().unwrap_or(0))
++    }
++}
++
++impl Drop for NativeWindow {
++    fn drop(&mut self) {
++        // SAFETY: releases exactly our reference after the swapchain is gone.
++        unsafe { OH_NativeWindow_NativeObjectUnreference(self.0.as_ptr()) };
++    }
++}
++
++// vulkan_ohos.h is newer than the vendored ash bindings.
++#[repr(C)]
++struct SurfaceInfo {
++    s_type: i32,
++    next: *const c_void,
++    flags: u32,
++    window: *mut c_void,
++}
++
++impl VulkanTarget for NativeWindow {
++    fn create_surface(&self, lookup: vk::PFN_vkGetInstanceProcAddr, instance: vk::Instance)
++        -> Option<vk::SurfaceKHR> {
++        type Create = unsafe extern "system" fn(vk::Instance, *const SurfaceInfo,
++            *const c_void, *mut vk::SurfaceKHR) -> vk::Result;
++        // SAFETY: lookup belongs to this live instance and the extension was requested.
++        let found = unsafe { lookup(instance, c"vkCreateSurfaceOHOS".as_ptr()) }?;
++        // SAFETY: the ABI of vkCreateSurfaceOHOS is defined in vulkan_ohos.h.
++        let create: Create = unsafe { std::mem::transmute(found) };
++        let info = SurfaceInfo { s_type: 1_000_685_000, next: std::ptr::null(),
++                                 flags: 0, window: self.0.as_ptr() };
++        let mut surface = vk::SurfaceKHR::null();
++        // SAFETY: the native window outlives the surface. No custom allocator is requested.
++        let status = unsafe { create(instance, &raw const info, std::ptr::null(), &raw mut surface) };
++        log::info!("OHOS Vulkan surface {:?}: {status:?}", self.pixels());
++        (status == vk::Result::SUCCESS).then_some(surface)
++    }
++}
+--- a/crates/reims-vgpu-window/src/lib.rs
++++ b/crates/reims-vgpu-window/src/lib.rs
+@@ -86,8 +86,48 @@
+ pub use handle::{DrawnCursor, DrawnOverlay, FrameSink, Glyph, PixelRect, Window};
+ /// On Android, the host's `ANativeWindow` for the window of the next display that opens one
+ /// (`native/android.rs`).
+-#[cfg(target_os = "android")]
++#[cfg(any(target_os = "android", target_env = "ohos"))]
+ pub use native::set_native_window;
++
++#[cfg(target_env = "ohos")]
++mod ohos_present {
++    use std::sync::{Condvar, Mutex};
++    use std::time::Duration;
++
++    static COUNT: Mutex<u64> = Mutex::new(0);
++    static CHANGED: Condvar = Condvar::new();
++
++    pub(super) fn presented() {
++        let mut count = COUNT.lock().unwrap_or_else(|e| e.into_inner());
++        *count = count.wrapping_add(1);
++        CHANGED.notify_all();
++    }
++
++    /// Wait for the single OHOS window to present, or just read its count at timeout zero.
++    pub fn wait_presented(before: u64, timeout_ms: u32) -> u64 {
++        wait_until(before, timeout_ms, || false)
++    }
++
++    // Serialize the notification with the predicate check, even though a
++    // terminal draw never advances COUNT. This prevents a missed wake-up.
++    pub(super) fn wake() {
++        let _count = COUNT.lock().unwrap_or_else(|e| e.into_inner());
++        CHANGED.notify_all();
++    }
++
++    pub(super) fn wait_until(before: u64, timeout_ms: u32, done: impl Fn() -> bool) -> u64 {
++        let count = COUNT.lock().unwrap_or_else(|e| e.into_inner());
++        if timeout_ms == 0 || *count != before {
++            return *count;
++        }
++        let duration = Duration::from_millis(u64::from(timeout_ms));
++        let (count, _) = CHANGED.wait_timeout_while(count, duration, |n| *n == before && !done())
++            .unwrap_or_else(|e| e.into_inner());
++        *count
++    }
++}
++#[cfg(target_env = "ohos")]
++pub use ohos_present::wait_presented;
+ pub use present::{Drawn, Presenter, VulkanTarget, WindowSystem};
+ pub use screens::HostScreen;
+ 
+--- a/crates/reims-vgpu-window/src/present.rs
++++ b/crates/reims-vgpu-window/src/present.rs
+@@ -134,6 +134,9 @@
+     /// The window stays as it is: the sink made no presenter, the presenters ended too many
+     /// times in a row, or the presenter's device is lost ([`Drawn::Lost`]).
+     ended: bool,
++    /// Retry an unencoded frame once, even when the guest has no further dirty updates.
++    #[cfg(target_env = "ohos")]
++    retried_empty: bool,
+     /// The presenters made again since the last frame presented.
+     renewals: Renewals,
+     /// What the host was told of the window, once ([`Told`]).
+@@ -227,6 +230,20 @@
+             return false;
+         };
+         let drawn = presenter.draw(drawable, scale, region, cursor, overlay);
++        #[cfg(target_env = "ohos")]
++        {
++            if drawn == Drawn::Presented {
++                crate::ohos_present::presented();
++            }
++            if drawn == Drawn::Nothing && !self.retried_empty {
++                self.retried_empty = true;
++                log::info!("OHOS panel retry empty draw");
++                return true;
++            }
++            if drawn != Drawn::Retry {
++                self.retried_empty = false;
++            }
++        }
+         if drawn == Drawn::Presented && self.told.is_none() {
+             self.told = Some(Told::Shown);
+             told::shown(self.display);
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -63,6 +63,8 @@
+ /// `rvg_android_set_native_window`.
+ #[cfg(target_os = "android")]
+ pub use reims_vgpu_window::set_native_window as set_android_native_window;
++#[cfg(target_env = "ohos")]
++pub use reims_vgpu_window::{wait_presented, set_native_window as set_ohos_native_window};
+ pub use reims_vgpu_window::{
+     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
+     MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,
+--- a/crates/reims-vgpu-c/src/window.rs
++++ b/crates/reims-vgpu-c/src/window.rs
+@@ -306,6 +306,32 @@
+         beyond: None,
+         motion: None,
+     }
++}
++
++/// Sets the OHOS window for the next device. Pass a live OHNativeWindow or null.
++/// # Safety
++/// The caller must keep its window reference through this call.
++#[cfg(target_env = "ohos")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_ohos_set_native_window(window: *mut c_void) {
++    ffi::export(|| {
++        // SAFETY: the caller holds the window until the library acquires its own reference.
++        unsafe { reims_vgpu::set_ohos_native_window(window) };
++    })
++}
++
++/// Successful swapchain presents for the single window.
++#[cfg(target_env = "ohos")]
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_ohos_presented() -> u64 {
++    reims_vgpu::wait_presented(0, 0)
++}
++
++/// Wait for progress without polling the render thread.
++#[cfg(target_env = "ohos")]
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_ohos_wait_presented(before: u64, timeout_ms: u32) -> u64 {
++    reims_vgpu::wait_presented(before, timeout_ms)
+ }
+ 
+ /// The library's take of the host's `ANativeWindow` (`reims-vgpu-window`'s `native/android.rs`).

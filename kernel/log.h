@@ -28,6 +28,11 @@ uint32_t g_log_full_mask();
 void log_program(const char* base);
 extern const char* macos_identity_observer;
 extern const char* macos_sample_program;
+#if defined(__OHOS__) && !defined(NDEBUG)
+extern const char* macos_url_service;
+extern const char* macos_settings_io;
+extern const char* macos_wait_program;
+#endif
 // The kernel's own log descriptor (a dup of the host stderr at a high number); the guest
 // cannot close or replace it.
 inline constexpr int kLogFd = 1000;

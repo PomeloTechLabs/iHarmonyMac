@@ -173,6 +173,7 @@ type fileJob struct {
 }
 
 type extractor struct {
+	link func(path, target string) error
 	img   *image
 	skip  func(rel string) bool
 	jobs  chan fileJob
@@ -192,6 +193,13 @@ type dirMode struct {
 // permission bits, symbolic links and hard links. skip leaves out paths (relative to
 // `from`) it is true for.
 func extract(img *image, from, dest string, skip func(string) bool, progress func(files, bytes int64)) error {
+	return extractWithLinks(img, from, dest, skip, progress, func(path, target string) error {
+		return os.Symlink(target, path)
+	})
+}
+
+func extractWithLinks(img *image, from, dest string, skip func(string) bool, progress func(files, bytes int64),
+	link func(path, target string) error) error {
 	walker, err := img.reader()
 	if err != nil {
 		return err
@@ -203,7 +211,7 @@ func extract(img *image, from, dest string, skip func(string) bool, progress fun
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return err
 	}
-	e := &extractor{img: img, skip: skip, jobs: make(chan fileJob, 4096), first: map[uint64]string{}}
+	e := &extractor{img: img, link: link, skip: skip, jobs: make(chan fileJob, 4096), first: map[uint64]string{}}
 	node, err := walker.OpenFileID(top.ID)
 	if err != nil {
 		return err
@@ -215,7 +223,7 @@ func extract(img *image, from, dest string, skip func(string) bool, progress fun
 			if err != nil {
 				return err
 			}
-			return os.Symlink(target, name)
+			return link(name, target)
 		}
 		if !node.Mode.IsRegular() {
 			return fmt.Errorf("%s: unsupported file type", from)
@@ -229,8 +237,10 @@ func extract(img *image, from, dest string, skip func(string) bool, progress fun
 		return nil
 	}
 	done := make(chan struct{})
+	reported := make(chan struct{})
 	if progress != nil {
 		go func() {
+			defer close(reported)
 			for {
 				select {
 				case <-done:
@@ -285,6 +295,7 @@ func extract(img *image, from, dest string, skip func(string) bool, progress fun
 	}
 	close(done)
 	if progress != nil {
+		<-reported
 		progress(e.files.Load(), e.bytes.Load())
 	}
 	return failure
@@ -331,7 +342,7 @@ func (e *extractor) dir(r *apfs.Reader, id uint64, dest, rel string, stop <-chan
 				return fmt.Errorf("%s: %w", childRel, err)
 			}
 			os.Remove(path)
-			if err := os.Symlink(target, path); err != nil {
+			if err := e.link(path, target); err != nil {
 				return err
 			}
 		case uint16(types.DT_REG):

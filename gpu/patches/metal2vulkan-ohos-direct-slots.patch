@@ -1,0 +1,451 @@
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -246,6 +246,9 @@
+     // On devices without null descriptors, track sampled and storage elements separately.
+     legacy_samples: Bits,
+     legacy_storage: Bits,
++    // Created on the first direct-slot collision. Only granted, unoccupied texture
++    // elements may be used. Logical grants are never changed by a remap.
++    direct_free: Option<Bits>,
+     owners: [HashMap<u32, Owner>; 2],
+     /// The last owner word given.
+     last: u64,
+@@ -279,12 +282,60 @@
+     assert!(!grants.legacy_bound(new, true));
+ }
+ 
++#[test]
++fn legacy_direct_slots_keep_generations_and_grants_separate() {
++    use ash::vk::Handle;
++    let mut g = Grants::new();
++    let class = IndexClass::Texture;
++    let _grant = g.grant(class, 7, 2).unwrap();
++    let view = vk::ImageView::from_raw(1);
++    let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
++    let (first, old) = g.place_direct(7).unwrap();
++    g.legacy_views(first, Some((view, layout)), None);
++    let (second, new) = g.place_direct(7).unwrap();
++    assert_eq!((first, second), (7, 8));
++    assert!(!old.displaced && !new.displaced);
++    g.legacy_views(second, None, Some(view));
++    assert!(g.legacy_bound((first, old.owner), false));
++    assert!(g.legacy_bound((second, new.owner), true));
++    assert!(!g.legacy_bound((second, new.owner), false));
++    assert!(matches!(g.place_direct(8), Err(Error::Refused(Refusal::IndicesGranted { .. }))));
++    assert!(!g.vacate(class, second, old.owner));
++    let _grant = g.grant(class, 128, 1).unwrap();
++    for invalid in [0, 9, TEXTURES, u32::MAX] {
++        assert!(matches!(g.place_direct(invalid), Err(Error::Refused(Refusal::IndicesNotGranted { .. }))));
++    }
++    let (third, other) = g.place_direct(8).unwrap();
++    assert_eq!(third, 128);
++    assert!(g.vacate(class, first, old.owner));
++    let (reused, later) = g.place_direct(8).unwrap();
++    assert_eq!(reused, first);
++    assert!(!g.legacy_bound((reused, later.owner), false));
++    assert!(!g.vacate(class, reused, old.owner));
++    assert!(g.owns(class, reused, later.owner));
++    assert!(g.owns(class, second, new.owner));
++    assert!(g.owns(class, third, other.owner));
++}
++
++#[test]
++fn legacy_free_map_is_absent_for_identity_placement() {
++    let mut g = Grants::new();
++    let class = IndexClass::Texture;
++    let _grant = g.grant(class, 7, 1).unwrap();
++    let old = g.place(class, 7).unwrap();
++    let new = g.place(class, 7).unwrap();
++    assert!(new.displaced && g.direct_free.is_none());
++    assert!(!g.vacate(class, 7, old.owner));
++    assert!(g.owns(class, 7, new.owner));
++}
++
+ impl Grants {
+     pub(crate) fn new() -> Grants {
+         Grants {
+             granted: [Bits::new(TEXTURES), Bits::new(SAMPLERS)],
+             legacy_samples: Bits::new(TEXTURES),
+             legacy_storage: Bits::new(TEXTURES),
++            direct_free: None,
+             owners: [HashMap::new(), HashMap::new()],
+             last: 0,
+             variants: (SAMPLERS..SAMPLER_ELEMENTS).rev().collect(),
+@@ -311,12 +362,54 @@
+         self.owns(IndexClass::Texture, index, owner) && installed.get(index)
+     }
+ 
++    // No nullDescriptor: the translator rejects heap texture references. Direct
++    // bindings carry a physical element and the guest keeps its logical ID. The
++    // same lock protects selection, installation and GPU-completion retirement.
++    fn place_direct(&mut self, index: u32) -> Result<(u32, Placed), Error> {
++        let class = IndexClass::Texture;
++        let slot = class.slot();
++        if !class.range().contains(&index) || !self.bit(class, index) {
++            return Err(Error::Refused(Refusal::IndicesNotGranted { class, index }));
++        }
++        let physical = if self.owners[slot].contains_key(&index) {
++            let free = self.direct_free.get_or_insert_with(|| {
++                let mut free = Bits(self.granted[slot].0.clone());
++                for &held in self.owners[slot].keys() {
++                    free.clear(held);
++                }
++                free
++            });
++            let Some((at, word)) = free.0.iter().enumerate().find(|&(_, word)| *word != 0) else {
++                return Err(Error::Refused(Refusal::IndicesGranted { class, index }));
++            };
++            (at as u32) * 64 + word.trailing_zeros()
++        } else {
++            index
++        };
++        let placed = self.place(class, physical)?;
++        debug_assert!(!placed.displaced);
++        self.legacy_views(physical, None, None);
++        #[cfg(target_env = "ohos")]
++        if physical != index {
++            use std::sync::atomic::{AtomicU32, Ordering};
++            static SAMPLES: AtomicU32 = AtomicU32::new(16);
++            if SAMPLES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
++                log::info!(target: "reims_vgpu::pipeline",
++                    "direct texture remap guest={index} descriptor={physical}");
++            }
++        }
++        Ok((physical, placed))
++    }
++
+     fn bit(&self, class: IndexClass, index: u32) -> bool {
+         self.granted[class.slot()].get(index)
+     }
+ 
+     fn set(&mut self, class: IndexClass, index: u32) {
+         self.granted[class.slot()].put(index);
++        if let (IndexClass::Texture, Some(free)) = (class, &mut self.direct_free) {
++            free.put(index);
++        }
+     }
+ 
+     /// Places an object at `index` of `class`, where it is granted: the object owns the index
+@@ -329,6 +422,9 @@
+         self.last += 1;
+         let owner = Owner(self.last);
+         let displaced = self.owners[class.slot()].insert(index, owner).is_some();
++        if let (IndexClass::Texture, Some(free)) = (class, &mut self.direct_free) {
++            free.clear(index);
++        }
+         Ok(Placed { owner, displaced })
+     }
+ 
+@@ -343,6 +439,9 @@
+         let owns = self.owns(class, index, owner);
+         if owns {
+             self.owners[class.slot()].remove(&index);
++            if let (IndexClass::Texture, Some(free)) = (class, &mut self.direct_free) {
++                free.put(index);
++            }
+         }
+         owns
+     }
+@@ -553,7 +652,7 @@
+         index: u32,
+         (sampled, storage, plane): (Option<Sampled>, Option<vk::ImageView>, Option<Sampled>),
+         looped: Option<vk::ImageView>,
+-    ) -> Result<Owner, Error> {
++    ) -> Result<(u32, Owner), Error> {
+         // Set 2 before the index, so that a failure to make it places nothing.
+         let planes = match plane {
+             // SAFETY: the caller's contract.
+@@ -561,7 +660,7 @@
+             None => None,
+         };
+         let mut grants = counters.time(Part::TexturePlaceLock, 0, || lock(&self.grants));
+-        let Placed { owner, displaced } = self.place_texture_index(&mut grants, index)?;
++        let (index, Placed { owner, displaced }) = self.place_texture_index(&mut grants, index)?;
+         if !displaced {
+             counters.rise(Gauge::DescriptorSlots);
+         }
+@@ -590,7 +689,7 @@
+                 self.write_texels(device, index, [vk::BufferView::null(); 2]);
+             }
+         }
+-        Ok(owner)
++        Ok((index, owner))
+     }
+ 
+     /// Places a texture buffer at `index` ([`Grants::place`]) and writes its elements before
+@@ -614,9 +713,9 @@
+         counters: &Counters,
+         index: u32,
+         views: [vk::BufferView; 2],
+-    ) -> Result<Owner, Error> {
++    ) -> Result<(u32, Owner), Error> {
+         let mut grants = lock(&self.grants);
+-        let Placed { owner, displaced } = self.place_texture_index(&mut grants, index)?;
++        let (index, Placed { owner, displaced }) = self.place_texture_index(&mut grants, index)?;
+         if !displaced {
+             counters.rise(Gauge::DescriptorSlots);
+         }
+@@ -630,21 +729,14 @@
+                 self.null_plane(device, index);
+             }
+         }
+-        Ok(owner)
+-    }
+-
+-    fn place_texture_index(&self, grants: &mut Grants, index: u32) -> Result<Placed, Error> {
+-        // A checked direct slot keeps its texture alive through GPU completion. Prevent a
+-        // different texture from overwriting that slot while the old texture is still held.
+-        let class = IndexClass::Texture;
+-        if !self.null_descriptors && grants.owners[class.slot()].contains_key(&index) {
+-            return Err(Error::Refused(Refusal::IndicesGranted { class, index }));
+-        }
+-        let placed = grants.place(class, index)?;
+-        if !self.null_descriptors {
+-            grants.legacy_views(index, None, None);
+-        }
+-        Ok(placed)
++        Ok((index, owner))
++    }
++
++    fn place_texture_index(&self, grants: &mut Grants, index: u32) -> Result<(u32, Placed), Error> {
++        if self.null_descriptors {
++            return Ok((index, grants.place(IndexClass::Texture, index)?));
++        }
++        grants.place_direct(index)
+     }
+ 
+     /// Storage slots (including read_write) access the GENERAL image descriptor.
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -257,6 +257,8 @@
+     /// Its index of the [`IndexClass::Texture`](crate::IndexClass::Texture) class and its owner
+     /// word there; `None` for a texture no shader reaches.
+     index: Option<(u32, Owner)>,
++    /// Stable Metal resource number. A checked direct slot can use another physical element.
++    guest_index: u32,
+     word: u32,
+     /// Its resource id in the encoders' hazard sets.
+     id: u32,
+@@ -2054,12 +2056,13 @@
+         });
+         // The texture's elements of set 1, written as it takes its index; a refusal frees the
+         // views as `image` drops.
++        let guest_index = index.unwrap_or(0);
+         let index = match index {
+             Some(index) => {
+                 let sampled = sampled.map(|view| (view, home));
+                 // SAFETY: the texture's views are live; its image is in its home layout whenever
+                 // work uses it, from the upload after each acquire to its present.
+-                let owner = unsafe {
++                let placement = unsafe {
+                     (core.arrays).place_texture(
+                         &core.device,
+                         &core.counters,
+@@ -2068,7 +2071,7 @@
+                         None,
+                     )
+                 }?;
+-                Some((index, owner))
++                Some(placement)
+             }
+             None => None,
+         };
+@@ -2088,6 +2091,7 @@
+             attachment_word: None,
+             unit: plan.unit,
+             index,
++            guest_index,
+             word: plan.word,
+             id: core.ids.take(),
+             heap: None,
+@@ -2524,6 +2528,7 @@
+         let two_plane = index.is_some() && plane.is_some();
+         // The texture's elements of set 1, written as it takes its index; a refusal frees the
+         // image as `image` drops.
++        let guest_index = index.unwrap_or(0);
+         let index = match index {
+             Some(index) => {
+                 let element = sampled.filter(|_| plan.read).map(|view| (view, home));
+@@ -2533,7 +2538,7 @@
+                 // of the next commit going first; a chroma plane is given only where the set
+                 // holds the second-plane array (`Buffer::new_ycbcr_texture`), and a second plane
+                 // is made only there (its format's mapping refuses it elsewhere).
+-                let owner = unsafe {
++                let placement = unsafe {
+                     (core.arrays).place_texture(
+                         &core.device,
+                         &core.counters,
+@@ -2542,7 +2547,7 @@
+                         looped,
+                     )
+                 }?;
+-                Some((index, owner))
++                Some(placement)
+             }
+             None => None,
+         };
+@@ -2578,6 +2583,7 @@
+             attachment_word: plan.attachment_word,
+             unit: plan.unit,
+             index,
++            guest_index,
+             word,
+             id: core.ids.take(),
+             heap: heap_id,
+@@ -6163,6 +6169,7 @@
+         made?;
+         let image = inner.imaged();
+         let shadow = ShadowView::of(image, &plan, index, shape.view_type, range);
++        let guest_index = index.unwrap_or(0);
+         let index = match index {
+             Some(index) => {
+                 let element = (sampled.filter(|_| plan.read)).map(|view| (view, image.home));
+@@ -6170,7 +6177,7 @@
+                 // SAFETY: the view's image views are live; the image, and its second plane, are in
+                 // their home layouts whenever work uses them; a second plane is made only where
+                 // the set holds the second-plane array.
+-                let owner = unsafe {
++                let placement = unsafe {
+                     (core.arrays).place_texture(
+                         &core.device,
+                         &core.counters,
+@@ -6179,7 +6186,7 @@
+                         looped,
+                     )
+                 }?;
+-                Some((index, owner))
++                Some(placement)
+             }
+             None => None,
+         };
+@@ -6220,6 +6227,7 @@
+             attachment_word,
+             unit: plan.unit,
+             index,
++            guest_index,
+             word: plan.word,
+             id: inner.id,
+             heap: inner.heap.clone(),
+@@ -6352,7 +6360,10 @@
+     /// draw whose function uses its slot is [`Refusal::TextureUsageAtSlot`]; nothing refuses its
+     /// ID written into bytes.
+     pub fn gpu_resource_id(&self) -> ResourceId {
+-        TextureObject::gpu_resource_id(self)
++        ResourceId {
++            index: self.inner.guest_index,
++            word: self.inner.word,
++        }
+     }
+ 
+     /// `textureType`, `pixelFormat`, `width` and the rest, as made. A view's `usage` is its base
+@@ -7995,9 +8006,8 @@
+         }
+     }
+ 
+-    /// `gpuResourceID`: its index (0 for a texture made without one) and the translator's
+-    /// `TextureWord` of its pixel format and swizzle.
+-    fn gpu_resource_id(&self) -> ResourceId {
++    /// Physical element used by direct shader bindings, including attachment reads.
++    fn descriptor_id(&self) -> ResourceId {
+         ResourceId {
+             index: self.object().index.map_or(0, |(index, _)| index),
+             word: self.object().word,
+@@ -8964,6 +8974,7 @@
+             usage.contains(TextureUsage::SHADER_READ),
+             usage.contains(TextureUsage::SHADER_WRITE),
+         ];
++        let guest_index = index.unwrap_or(0);
+         let index = match index {
+             Some(index) => {
+                 let views = elements.map(|held| match held {
+@@ -8976,7 +8987,7 @@
+                     (core.arrays).place_texels(&core.device, &core.counters, index, views)
+                 };
+                 match placed {
+-                    Ok(owner) => Some((index, owner)),
++                    Ok(placement) => Some(placement),
+                     Err(error) => {
+                         // SAFETY: no element holds the view, and nothing else has it.
+                         unsafe { core.device.destroy_buffer_view(view, None) };
+@@ -9027,6 +9038,7 @@
+                 block: [1, 1],
+             }),
+             index,
++            guest_index,
+             word: TextureWord::of_texture_buffer(d.pixel_format, d.width, d.usage)
+                 .ok_or(Error::Unsupported(Gap::TextureFormat {
+                     pixel_format: d.pixel_format,
+@@ -9303,6 +9315,7 @@
+         let shadow = ShadowView::of(&image, &plan, index, shape.view_type, whole);
+         // The texture's elements of set 1, written as it takes its index; a refusal frees the
+         // image as `image` drops.
++        let guest_index = index.unwrap_or(0);
+         let index = match index {
+             Some(index) => {
+                 let element = sampled.filter(|_| plan.read).map(|view| (view, home));
+@@ -9310,7 +9323,7 @@
+                 // SAFETY: the texture's views are live; its image is in its home layout whenever
+                 // work uses it: its making's command buffer moves it ahead of that work, or its
+                 // acquire takes it general.
+-                let owner = unsafe {
++                let placement = unsafe {
+                     (core.arrays).place_texture(
+                         &core.device,
+                         &core.counters,
+@@ -9319,7 +9332,7 @@
+                         looped,
+                     )
+                 }?;
+-                Some((index, owner))
++                Some(placement)
+             }
+             None => None,
+         };
+@@ -9339,6 +9352,7 @@
+             attachment_word: None,
+             unit: plan.unit,
+             index,
++            guest_index,
+             word: plan.word,
+             id: core.ids.take(),
+             heap: Some(unit),
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -2114,7 +2114,7 @@
+                 FieldValue::ZeroAddress => bytes[at..at + 8].copy_from_slice(&zero.to_le_bytes()),
+                 FieldValue::TextureId(slot) => {
+                     let id = match textures.get(slot as usize) {
+-                        Some(Some(texture)) => texture.gpu_resource_id().to_bits(),
++                        Some(Some(texture)) => texture.descriptor_id().to_bits(),
+                         _ => 0,
+                     };
+                     bytes[at..at + 8].copy_from_slice(&id.to_le_bytes());
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5489,7 +5489,7 @@
+                         .then(|| in_place.slots.iter().find(|&&(at, _)| at == slot))
+                         .flatten();
+                     if let Some(&(_, color)) = place {
+-                        let mut id = t.gpu_resource_id();
++                        let mut id = t.descriptor_id();
+                         id.index = in_place_word(id.index, color);
+                         return id.to_bits();
+                     }
+@@ -5497,7 +5497,7 @@
+                         || shadow_slots.contains(&(table, slot));
+                     match second {
+                         true => t.second_resource_id().to_bits(),
+-                        false => t.gpu_resource_id().to_bits(),
++                        false => t.descriptor_id().to_bits(),
+                     }
+                 });
+                 bytes[at..at + 8].copy_from_slice(&id.to_le_bytes());
+@@ -5562,7 +5562,7 @@
+                 let index = (pass.colors.get(color as usize))
+                     .and_then(Option::as_ref)
+                     .map_or(0, |target| {
+-                        TextureObject::gpu_resource_id(&target.texture).index
++                        TextureObject::descriptor_id(&target.texture).index
+                     });
+                 bytes[at..at + 4].copy_from_slice(&index.to_le_bytes());
+             }

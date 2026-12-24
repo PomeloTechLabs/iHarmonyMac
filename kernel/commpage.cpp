@@ -8,17 +8,19 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <cstdlib>
 #include <initializer_list>
 #include <ctime>
 
 #include "commpage.h"
 #include "log.h"
 #include "vm.h"
+#include "mac_reuse.h"
 
 namespace idroid::commpage {
 namespace {
 
-uint64_t g_macos_offset;
+mac_clock::Counter counter;
 uint64_t g_macos_boot_usec;
 
 template <typename T>
@@ -76,18 +78,29 @@ uint64_t capabilities(int ncpu) {
 
 uint64_t g_timebase_numer = 1, g_timebase_denom = 1;
 
+uint64_t absolute_time() { return counter.read(cntvct()); }
+uint64_t frequency() { return counter.guest ? counter.guest : cntfrq(); }
+
 uint64_t initialize_macos_boot_clock() {
   struct timespec now{};
   if (clock_gettime(CLOCK_REALTIME, &now) != 0) fatal("cannot read macOS boot time");
   // Absolute time starts at one second to keep zero available as a sentinel.
-  g_macos_offset = cntfrq() - cntvct();
+  const auto hz = cntfrq();
+  counter = {hz - cntvct(), hz, hz};
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+  if (getenv("MINE_TEST_CLOCK_24MHZ")) {
+    counter.guest = mac_clock::audio_hz;
+    ILOG(kLoad, "macOS timebase hardware=%llu guest=%llu", (unsigned long long)hz,
+         (unsigned long long)counter.guest);
+  }
+#endif
   g_macos_boot_usec = static_cast<uint64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000 - 1000000;
   return g_macos_boot_usec;
 }
 
 void install() {
   for (uint64_t addr : {vm::kCommpage, vm::kCommpageRo}) {
-    if (mmap(reinterpret_cast<void*>(addr), vm::kPage, PROT_READ | PROT_WRITE,
+    if (reuse::map(reinterpret_cast<void*>(addr), vm::kPage, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
       fatal("commpage map failed");
     vm::mark(addr, vm::kPage, true);
@@ -118,18 +131,20 @@ void install() {
     put<uint32_t>(p, 0x080, 0xda33d83d);               // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)
     put<uint32_t>(p, 0x084, 0);                        // dev firmware: no
   }
-  // mach_absolute_time() = CNTVCT + offset, in CNTVCT ticks; mach_timebase_info
-  // gives the ratio to nanoseconds. The offset makes absolute time start near zero,
-  // as after a boot.
-  uint64_t f = cntfrq();
+  // Without a boot identity retain the legacy per-process clock.
+  if (!counter.hardware) {
+    const auto hz = cntfrq();
+    counter = {hz - cntvct(), hz, hz};
+  }
+  const uint64_t f = frequency();
   uint64_t a = 1000000000ull, b = f;
   while (b) { uint64_t t = a % b; a = b; b = t; }
   g_timebase_numer = 1000000000ull / a;
   g_timebase_denom = f / a;
-  // One offset for every process (fork inherits it): absolute time is system-wide.
-  static uint64_t s_offset = static_cast<uint64_t>(-static_cast<int64_t>(cntvct())) + f;
-  put<uint64_t>(rw, 0x088, g_macos_boot_usec ? g_macos_offset : s_offset);
-  put<uint8_t>(rw, 0x090, 1);                          // USER_TIMEBASE_SPEC: isb; mrs cntvct
+  // USER_TIMEBASE_NONE selects XNU's kernel time traps. A raw counter
+  // plus a constant offset can only represent the native tick rate.
+  put<uint64_t>(rw, 0x088, counter.converted() ? 0 : counter.offset);
+  put<uint8_t>(rw, 0x090, counter.converted() ? 0 : 1);
   put<uint8_t>(rw, 0x091, 0);                          // no continuous hw clock
   put<uint64_t>(rw, 0x098, 0);                         // continuous == absolute (no sleep)
   uint64_t boot_usec = g_macos_boot_usec;
@@ -140,8 +155,8 @@ void install() {
   }
   put<uint64_t>(rw, 0x0A0, boot_usec);
   put<uint8_t>(rw, 0x0C8, 0);                          // no approximate time
-  mprotect(ro, vm::kPage, PROT_READ);
-  mprotect(rw, vm::kPage, PROT_READ);  // the guest only reads it; the kernel remaps to write
+  reuse::protect(ro, vm::kPage, PROT_READ);
+  reuse::protect(rw, vm::kPage, PROT_READ);  // the guest only reads it; the kernel remaps to write
   ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu",
        (unsigned long long)caps, ncpu, (unsigned long long)mem,
        (unsigned long long)g_timebase_numer, (unsigned long long)g_timebase_denom);

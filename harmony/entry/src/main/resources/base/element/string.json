@@ -2,15 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "Entry module"
+      "value": "旧柚果易通 HarmonyOS 入口模块"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "iHarmony Pro S hardware probe"
+      "value": "旧柚果易通 · 鸿蒙原生 ARM64 桌面兼容环境"
     },
     {
       "name": "EntryAbility_label",
-      "value": "iHarmony Probe"
+      "value": "旧柚果易通"
     }
   ]
 }

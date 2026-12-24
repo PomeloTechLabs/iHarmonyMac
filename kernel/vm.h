@@ -3,6 +3,7 @@
 // The guest's address space: the iOS user range, reserved in the host process at start,
 // at the addresses the guest knows. Guest pages are 16 KiB (iOS); the host may use 4 KiB.
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -10,9 +11,16 @@ namespace idroid::vm {
 
 inline constexpr uint64_t kPage = 0x4000;
 inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
-// WebKit needs a contiguous 32 GiB mmap for Gigacage. The fixed 34–50 GiB
-// reservation splits the address space below the commpages.
-inline constexpr uint64_t kGuestHi = 0x1800000000ull;   // 96 GiB
+// Keep the original window for ordinary allocations. The optional macOS
+// window is reserved before fork, but belongs to a guest only after that
+// process makes a large allocation. The gap is always host address space.
+inline constexpr uint64_t kGuestHi = 0x1800000000ull;  // 96 GiB
+inline constexpr uint64_t kWideSize = 128ull << 30;
+inline uint64_t wide_start = 0;  // immutable after macOS initialization
+inline std::atomic<bool> wide_active{false};
+inline uint64_t wide_base() {
+  return wide_active.load(std::memory_order_acquire) ? wide_start : 0;
+}
 inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
 inline constexpr uint64_t kCommpage = 0xFFFFFC000ull;
 inline constexpr uint64_t kCommpageRo = 0xFFFFF4000ull;
@@ -31,16 +39,21 @@ inline uint64_t round_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }
 inline uint64_t round_down(uint64_t v) { return v & ~(kPage - 1); }
 // macOS's allocator reserves a randomized fixed pointer arena above the iOS user range.
 void enable_macos_heap();
+void trace_reservations(bool enabled);
 extern uint64_t g_heap_start, g_heap_end;
 inline bool in_guest(uint64_t a) {
-  return (a >= kGuestLo && a < kGuestHi) || (a >= g_heap_start && a < g_heap_end);
+  if (a >= kGuestLo && a < kGuestHi) return true;
+  const uint64_t base = wide_base();
+  return (base && a >= base && a - base < kWideSize) || (a >= g_heap_start && a < g_heap_end);
 }
 inline bool range_in_guest(uint64_t a, uint64_t len) {
-  return (a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a) ||
+  if (a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a) return true;
+  const uint64_t base = wide_base();
+  return (base && a >= base && a <= base + kWideSize && len <= base + kWideSize - a) ||
          (g_heap_start != 0 && a >= g_heap_start && a <= g_heap_end && len <= g_heap_end - a);
 }
 
-// Reserves the whole range PROT_NONE. Called once, before anything else maps.
+// Reserves the initial range PROT_NONE before other mappings.
 void reserve_all();
 
 // Drops every guest mapping and starts over (exec).
@@ -58,7 +71,9 @@ bool ro_cache_dirty();
 void clear_ro_cache_dirty();
 
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
-void mark(uint64_t addr, uint64_t len, bool used);
+void mark(uint64_t addr, uint64_t len, bool used, int prot = -1);
+// Before installing a potentially executable replacement outside protect().
+void note_may_execute(uint64_t addr, uint64_t len);
 bool is_free(uint64_t addr, uint64_t len);
 
 // Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
@@ -72,6 +87,14 @@ void release(uint64_t addr, uint64_t len);
 // (ANYWHERE 0x1, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int prot);
 int protect(uint64_t addr, uint64_t size, int prot);
+int mach_protect(uint64_t addr, uint64_t size, bool maximum, int flags);
+int purgable_control(uint64_t addr, int control, int32_t& state);
+void retire_purgable(uint64_t addr, uint64_t len);
+uint64_t protection_version();
+int region_maximum(uint64_t at, uint64_t& lo, uint64_t& hi);
+void entry_maximum(uint64_t addr, uint64_t len, int maximum);
+int inherit_maximum(uint64_t src, uint64_t len, uint64_t dst);
+void reset_protection_lock();
 int deallocate(uint64_t addr, uint64_t size);
 
 // Writes n bytes over executable guest code and leaves the pages readable and executable.

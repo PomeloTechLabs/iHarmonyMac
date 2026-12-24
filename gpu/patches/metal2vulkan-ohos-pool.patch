@@ -1,0 +1,87 @@
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -40,6 +40,47 @@
+ /// allocations are short, and a take longer than one pays its own length
+ /// once: the allocation it makes, a long allocation, serves later takes of that length.
+ const ALLOCATION_LEN: u64 = 16 << 20;
++
++#[cfg(target_env = "ohos")]
++pub(crate) fn compact_pool() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        std::env::var_os("MINE_PANEL_POOL").as_deref() == Some(std::ffi::OsStr::new("compact"))
++    })
++}
++
++#[cfg(not(target_env = "ohos"))]
++pub(crate) fn compact_pool() -> bool {
++    false
++}
++
++// Use a hole in a live allocation before splitting a whole idle unit.
++// Keep the original order within each group. No temporary vector or second
++// walk under the pool lock. Only select from the requested memory class.
++fn packed_fit(
++    allocations: &mut [Allocation],
++    len: u64,
++    align: u64,
++    prefer_live: bool,
++) -> Option<(&mut Allocation, u64)> {
++    let mut idle = None;
++    for allocation in allocations {
++        if !allocation.serves(len) {
++            continue;
++        }
++        if prefer_live && allocation.live == 0 {
++            if idle.is_none() {
++                idle = Some(allocation);
++            }
++        } else if let Some(base) = allocation.free.take(len, align) {
++            return Some((allocation, base));
++        }
++    }
++    // An empty unit has its complete extent free, including offset zero.
++    let allocation = idle?;
++    let base = allocation.free.take(len, align)?;
++    Some((allocation, base))
++}
+ 
+ /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
+ /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
+@@ -1688,12 +1729,10 @@
+         align: u64,
+         texture: bool,
+     ) -> Option<(Carve, Option<u64>, bool, bool)> {
+-        let (allocation, base) = (self.allocations[class.index()].iter_mut())
+-            .filter(|allocation| allocation.serves(len))
+-            .find_map(|allocation| {
+-                let base = allocation.free.take(len, align)?;
+-                Some((allocation, base))
+-            })?;
++        let (allocation, base) = packed_fit(
++            &mut self.allocations[class.index()],
++            len, align, len < ALLOCATION_LEN && compact_pool(),
++        )?;
+         let idle_since = (allocation.live == 0).then_some(allocation.idle_since);
+         allocation.live += 1;
+         allocation.placed += len;
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -182,8 +182,15 @@
+         block.count(core, place.len, false);
+         let standard = |block: &PlaceBlock| block.memory.len == BLOCK_LEN;
+         let empty = |block: &PlaceBlock| block.live == 0 && standard(block);
+-        let surplus = !standard(block) || blocks.iter().filter(|block| empty(block)).count() > 1;
+-        if blocks[index].live == 0 && surplus {
++        // The Private pool already retains one whole unit. Only return an
++        // empty texture block, through the usual release path after the last
++        // place is gone. The pool's own idle age and commit checks still apply.
++        if block.live != 0 {
++            return;
++        }
++        let surplus = crate::memory::compact_pool() || !standard(block)
++            || blocks.iter().filter(|block| empty(block)).count() > 1;
++        if surplus {
+             let emptied = blocks.remove(index);
+             drop(blocks);
+             (core.counters).fall_by(Gauge::TextureBlockHeldBytes, emptied.memory.len);

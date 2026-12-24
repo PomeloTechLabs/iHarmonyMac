@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.mine.desktop.register</string>
+  <key>RunAtLoad</key><true/>
+  <key>ProgramArguments</key><array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>types=pending
+      apps=pending
+      for delay in 5 1 2 3 5 8; do
+        /bin/sleep "$delay" || exit 1
+        if [ "$types" = pending ]; then
+          /bin/launchctl kickstart user/501/dev.mine.desktop.coretypes &amp;&amp; types=ready
+        fi
+        if [ "$apps" = pending ]; then
+          /bin/launchctl kickstart user/501/dev.mine.desktop.applications &amp;&amp; apps=ready
+        fi
+        if [ "$types:$apps" = ready:ready ]; then exit 0; fi
+      done
+      exit 1</string>
+  </array>
+</dict></plist>

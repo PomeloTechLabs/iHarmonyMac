@@ -7,11 +7,13 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <ctime>
 
 #include "commpage.h"
 #include "mig.h"
+#include "host_memory.h"
 #include "iokit.h"
 #include <sys/sysinfo.h>
 
@@ -23,6 +25,7 @@
 #include "threads.h"
 #include "trap.h"
 #include "vm.h"
+#include "mac_reclaim.h"
 #include "gen/trap_names.inc"
 
 namespace idroid::trap {
@@ -33,6 +36,7 @@ using namespace idroid::gen;
 constexpr uint64_t KERN_SUCCESS = 0;
 constexpr uint64_t KERN_INVALID_ARGUMENT = 4;
 constexpr uint64_t KERN_FAILURE = 5;
+constexpr uint64_t KERN_ABORTED = 14;
 constexpr uint64_t KERN_NOT_SUPPORTED = 46;
 
 }  // namespace
@@ -59,49 +63,8 @@ uint64_t vm_allocate(uint64_t addr_ptr, uint64_t size, uint64_t flags, uint64_t 
 }
 
 uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
-  uint64_t options = a[1];
+  const uint64_t options = a[1];
   ipc::MsgArgs m{};
-  uint64_t aux_rcv = 0;
-  if (options & 0x100000000ull) {
-    // MACH64_MSG_VECTOR: a[0] -> mach_msg_vector_t[] {data, rcv_addr, send_size, rcv_size};
-    // [0] is the message, [1] auxiliary data (none is ever produced here).
-    uint32_t nsend = static_cast<uint32_t>(a[2] >> 32), nrcv = static_cast<uint32_t>(a[6]);
-    uint32_t n = nsend > nrcv ? nsend : nrcv;
-    uint64_t v0[3];
-    memcpy(v0, reinterpret_cast<void*>(a[0]), 24);
-    m.buf = v0[0];
-    m.send_size = static_cast<uint32_t>(v0[2]);
-    m.rcv_size = static_cast<uint32_t>(v0[2] >> 32);
-    if (n > 1) {
-      uint64_t v1[3];
-      memcpy(v1, reinterpret_cast<void*>(a[0] + 24), 24);
-      aux_rcv = v1[1] ? v1[1] : v1[0];
-      if (static_cast<uint32_t>(v1[2] >> 32) < 8) aux_rcv = 0;
-    }
-    if (v0[1]) {
-      // A separate receive address: send from data, receive there.
-      m.options = options & ~2ull;
-      m.bits = static_cast<uint32_t>(a[2]);
-      m.remote = static_cast<uint32_t>(a[3]);
-      m.local = static_cast<uint32_t>(a[3] >> 32);
-      m.voucher = static_cast<uint32_t>(a[4]);
-      m.id = static_cast<uint32_t>(a[4] >> 32);
-      m.timeout_ms = a[7];
-      if (options & 1) {
-        uint64_t r = ipc::mach_msg(c, m);
-        if (r) return r;
-      }
-      m.options = options & ~1ull;
-      m.buf = v0[1];
-      m.rcv_name = static_cast<uint32_t>(a[5] >> 32);
-      if (aux_rcv) memset(reinterpret_cast<void*>(aux_rcv), 0, 8);
-      return (options & 2) ? ipc::mach_msg(c, m) : 0;
-    }
-  } else {
-    m.buf = a[0];
-    m.send_size = static_cast<uint32_t>(a[2] >> 32);
-    m.rcv_size = static_cast<uint32_t>(a[6]);
-  }
   m.options = options;
   m.bits = static_cast<uint32_t>(a[2]);
   m.remote = static_cast<uint32_t>(a[3]);
@@ -110,15 +73,83 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
   m.id = static_cast<uint32_t>(a[4] >> 32);
   m.rcv_name = static_cast<uint32_t>(a[5] >> 32);
   m.timeout_ms = a[7];
-  if (aux_rcv) memset(reinterpret_cast<void*>(aux_rcv), 0, 8);  // no auxiliary data
-  return ipc::mach_msg(c, m);
+  if (!(options & 0x100000000ull)) {
+    m.buf = a[0];
+    m.send_size = static_cast<uint32_t>(a[2] >> 32);
+    m.rcv_size = static_cast<uint32_t>(a[6]);
+    return ipc::mach_msg(c, m);
+  }
+
+  // MACH64_MSG_VECTOR. Copy the positional array once, but validate and
+  // use its two directions independently. A valid send is committed even
+  // when the receive arguments turn out to be invalid.
+  struct Vector {
+    uint64_t data, receive;
+    uint32_t send_size, receive_size;
+    uint64_t destination() const { return receive ? receive : data; }
+  } v[2]{};
+  static_assert(sizeof(Vector)==24);
+  constexpr uint32_t send_small=0x10000008, aux_small=0x10000018;
+  constexpr uint32_t receive_data=0x10004008, receive_arguments=0x10004013;
+  const bool send=options&1, receive=options&2;
+  const uint32_t ns=uint32_t(a[2]>>32), nr=uint32_t(a[6]);
+  const uint32_t count=ns>nr ? ns : nr;
+  if (!count) return send ? send_small : receive_arguments;
+  const auto bytes=count*sizeof(Vector);
+  if (count>2 || !vm::range_in_guest(a[0],bytes) ||
+      copy_local(v,reinterpret_cast<const void*>(a[0]),bytes)!=ssize_t(bytes))
+    return send ? uint32_t(ipc::MACH_SEND_INVALID_DATA) : receive_arguments;
+
+  m.buf=v[0].data;
+  m.send_size=v[0].send_size;
+  m.rcv_size=v[0].receive_size;
+  if (send) {
+    if (!ns) return send_small;
+    if (!vm::range_in_guest(m.buf,m.send_size)) return ipc::MACH_SEND_INVALID_DATA;
+    if (m.send_size<24 || (m.send_size&3)) return send_small;
+    if (ns==2 && v[1].send_size) {
+      if (!v[1].data) return ipc::MACH_SEND_INVALID_DATA;
+      if (v[1].send_size<8) return aux_small;
+    }
+  }
+  if (!receive) return ipc::mach_msg(c,m);
+
+  const auto aux=nr==2 ? v[1].destination() : 0;
+  const bool invalid=!nr || (nr==2 && (!aux || v[1].receive_size<8));
+  const bool outside=!vm::range_in_guest(v[0].destination(),m.rcv_size);
+  if (invalid || outside || v[0].receive) {
+    if (send) {
+      m.options=options&~2ull;
+      if (auto r=ipc::mach_msg(c,m)) return r;
+    }
+    if (invalid) return receive_arguments;
+    if (outside) return receive_data;
+    m.options=options&~1ull;
+    m.buf=v[0].destination();
+  }
+  const auto result=ipc::mach_msg(c,m);
+  // No auxiliary payload is produced here. Write the empty EOF header
+  // only on delivery. A failed send or timeout must leave it untouched.
+  if (result || !aux) return result;
+  const uint64_t empty=0;
+  if (!vm::range_in_guest(aux,sizeof empty) ||
+      copy_local(reinterpret_cast<void*>(aux),&empty,sizeof empty)!=sizeof empty)
+    return receive_data;
+  return ipc::MACH_MSG_SUCCESS;
 }
 
 }  // namespace
 
 uint64_t mach(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
-    case M_task_self_trap: return ipc::kTaskName;
+    case M_task_self_trap: {
+      // task_self_trap copies out a send right on every call. In
+      // particular, moving that right in a message must not consume
+      // the name cached by libsystem during initialization.
+      if (!loader::macos_profile()) return ipc::kTaskName;
+      const auto name=ipc::task_port_name(ipc::current_task());
+      return name==UINT32_MAX ? 0 : name;
+    }
     case M_host_self_trap: return ipc::kHostName;
     case M_thread_self_trap: {
       ThreadHost* th = c.th;
@@ -138,14 +169,17 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return n;
     }
     case M__kernelrpc_mach_port_allocate_trap: {
-      uint32_t n = ipc::port_allocate(static_cast<uint32_t>(a[1]));
-      if (!n) return KERN_INVALID_ARGUMENT;
-      put<uint32_t>(a[2], n);
-      return KERN_SUCCESS;
+      int kr = 0;
+      const uint32_t name = ipc::port_allocate(static_cast<uint32_t>(a[1]), &kr);
+      if (kr == 0) put<uint32_t>(a[2], name);
+      return kr;
     }
-    case M__kernelrpc_mach_port_construct_trap:  // (task, options*, context, name*)
-      put<uint32_t>(a[3], ipc::port_construct(a[1], a[2]));
-      return KERN_SUCCESS;
+    case M__kernelrpc_mach_port_construct_trap: { // (task, options*, context, name*)
+      int kr = 0;
+      const uint32_t name = ipc::port_construct(a[1], a[2], &kr);
+      if (kr == 0) put<uint32_t>(a[3], name);
+      return kr;
+    }
     case M__kernelrpc_mach_port_destruct_trap:   // (task, name, srdelta, guard)
       return static_cast<uint64_t>(ipc::port_destruct(static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), a[3]));
     case M__kernelrpc_mach_port_deallocate_trap:
@@ -193,17 +227,50 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return kr;
     }
 
+    case M_mach_vm_reclaim_update_kernel_accounting_trap: {
+      // The accounting trap reports background work for this registration.
+      if (reclaim::desktop()) {
+        uint32_t count=0;
+        static std::atomic<unsigned> samples{};
+        if (reclaim::queued(count) && (count || !samples.fetch_add(1,std::memory_order_relaxed)))
+          ILOG(kLoad,"macOS deferred sample task=%d terminal=%d queued=%u",
+               ipc::current_task(),int(has_terminal()),count);
+      }
+      uint64_t bytes = 0;
+      if (!vm::range_in_guest(a[1], sizeof bytes) || !reclaim::accounting(bytes)) return 4;
+      return copy_local(reinterpret_cast<void*>(a[1]), &bytes, sizeof bytes) == sizeof bytes ? 0 : 1;
+    }
     case M__kernelrpc_mach_vm_allocate_trap:
+      if (loader::macos_profile() && !ipc::is_current_task_port(static_cast<uint32_t>(a[0])))
+        return KERN_INVALID_ARGUMENT;
       return vm_allocate(a[1], a[2], a[3], 0, PROT_READ | PROT_WRITE);
     case M__kernelrpc_mach_vm_map_trap:
       // (target, address*, size, mask, flags, cur_protection)
+      if (loader::macos_profile() && !ipc::is_current_task_port(static_cast<uint32_t>(a[0])))
+        return KERN_INVALID_ARGUMENT;
       return vm_allocate(a[1], a[2], a[4], a[3], host_prot(a[5]));
     case M__kernelrpc_mach_vm_deallocate_trap:
+      if (loader::macos_profile() && !ipc::is_current_task_port(static_cast<uint32_t>(a[0])))
+        return KERN_INVALID_ARGUMENT;
       return static_cast<uint64_t>(vm::deallocate(a[1], a[2]));
     case M__kernelrpc_mach_vm_protect_trap:
-      if (a[3]) return KERN_SUCCESS;  // set_maximum: no maximum protections kept
-      return static_cast<uint64_t>(vm::protect(a[1], a[2], host_prot(a[4])));
+      if (loader::macos_profile() && !ipc::is_current_task_port(static_cast<uint32_t>(a[0])))
+        return KERN_INVALID_ARGUMENT;
+      return static_cast<uint64_t>(vm::mach_protect(a[1], a[2], a[3] != 0, static_cast<int>(a[4])));
     case M__kernelrpc_mach_vm_purgable_control_trap:
+      if (loader::macos_profile()) {
+        if (!ipc::is_current_task_port(static_cast<uint32_t>(a[0]))) return KERN_INVALID_ARGUMENT;
+        auto* p = reinterpret_cast<int32_t*>(a[3]);
+        int32_t state = 0;
+        if (!vm::range_in_guest(a[3], sizeof(state)) ||
+            copy_local(&state, p, sizeof(state)) != sizeof(state)) return 1;
+        // SET can release the entire object. First ensure that the
+        // caller supplied a writable in/out argument.
+        if (!int32_t(a[2]) && copy_local(p, &state, sizeof(state)) != sizeof(state)) return 1;
+        int kr = vm::purgable_control(a[1], int32_t(a[2]), state);
+        if (kr) return kr;
+        return copy_local(p, &state, sizeof(state)) == sizeof(state) ? 0 : 1;
+      }
       if (a[3]) put<int32_t>(a[3], 0);
       return KERN_SUCCESS;
 
@@ -232,13 +299,19 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return KERN_SUCCESS;
     }
     case M_mach_wait_until_trap: {
-      uint64_t now;
-      asm volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
-      now += get<uint64_t>(vm::kCommpage + 0x88);
+      const uint64_t now = commpage::absolute_time();
       if (a[0] > now) {
-        uint64_t ns = (a[0] - now) * commpage::g_timebase_numer / commpage::g_timebase_denom;
+        uint64_t ns = commpage::to_ns(a[0] - now);
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+        if (ns>=1000000000ull) {
+          ipc::watch_service_sleep();
+          const auto current=commpage::absolute_time();
+          if (a[0]<=current) return KERN_SUCCESS;
+          ns=commpage::to_ns(a[0]-current);
+        }
+#endif
         struct timespec ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
-        nanosleep(&ts, nullptr);
+        if (nanosleep(&ts, nullptr) < 0 && errno == EINTR) return KERN_ABORTED;
       }
       return KERN_SUCCESS;
     }

@@ -5,6 +5,7 @@
 // properties in binary and XML form, iterators and user-client connections.
 #pragma once
 #include "mig.h"
+#include <sys/types.h>
 
 namespace idroid::iokit {
 
@@ -20,6 +21,8 @@ bool disk_node(const char* name, bool* raw, uint32_t* rdev);
 uint64_t user_client_trap(const uint64_t* a);
 
 // In a fork's child: the display's swaps are shown by a thread of the parent's.
+pid_t fork_clients(pid_t (*run)());
 void reset_after_fork();
+void reap_clients();
 
 }  // namespace idroid::iokit

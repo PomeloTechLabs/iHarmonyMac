@@ -20,7 +20,8 @@
 //     sees them bunched, and a finger's speed is taken from the times. 0, and a client
 //     that never says: each happened when it arrived;
 //   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
-//   a pointer sample: u32 'IDMP', u32 button mask (left/right/middle), u32 0,
+//   a pointer sample: u32 'IDMP', u32 button mask (left/right/middle),
+//     i16 horizontal and i16 vertical wheel steps in Q8.8 (zero for plain motion),
 //     f32 x, f32 y (0..1 across the panel, origin top left);
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
@@ -47,7 +48,7 @@ extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 struct Input {
   enum Kind : uint32_t { kTouch, kKey, kDisconnected, kPointer } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; pointer: buttons, 0
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; pointer: buttons, wheel axes
   float x, y;     // touch or pointer
   uint64_t time_ns;  // touch: when, on the host's monotonic clock (0: now)
 };

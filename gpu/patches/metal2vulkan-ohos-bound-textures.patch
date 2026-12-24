@@ -1,0 +1,620 @@
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1526,6 +1526,7 @@
+         if legacy && version < VERSION {
+             promoted.read(vulkan13);
+             queried.legacy_dynamic_state2 = dynamic_state2.extended_dynamic_state2 == vk::TRUE;
++            #[cfg(target_env = "ohos")]
+             log::info!(
+                 target: "reims_vgpu::startup",
+                 "legacy synchronization2={} subgroupWidth={}",
+@@ -1604,8 +1605,11 @@
+             && device.legacy_dynamic_state2
+     )) && !(allow_vulkan12 && option_env!("MINE_TEST_GPU_STATIC_STATE") == Some("1"));
+     let calibrated = ash::ext::calibrated_timestamps::NAME;
+-    let required_extension = |name| !allow_vulkan12 ||
+-        (name != calibrated && name != ash::ext::line_rasterization::NAME);
++    let robustness2 = ash::ext::robustness2::NAME;
++    let required_extension = |name| {
++        (!legacy12 || name != robustness2)
++            && (!allow_vulkan12 || (name != calibrated && name != ash::ext::line_rasterization::NAME))
++    };
+     for &extension in DEVICE_EXTENSIONS.iter().filter(|&&name| required_extension(name)) {
+         if !device
+             .extensions
+@@ -1616,6 +1620,7 @@
+         }
+     }
+     let mut reported = device.features;
++    let null_descriptors = listed(robustness2) && reported.robustness2.null_descriptor == vk::TRUE;
+     let render_pass = allow_vulkan12
+         && (reported.vulkan13.dynamic_rendering != vk::TRUE
+             || option_env!("MINE_TEST_GPU_RENDER_PASS") == Some("1"));
+@@ -1633,6 +1638,8 @@
+             *(feature.field)(&mut features) = vk::TRUE;
+         } else if !ohos_optional(feature) && !(render_pass && feature.member == "dynamic_rendering")
+             && !(allow_vulkan12 && feature.member == "bresenham_lines")
++            && !(legacy12 && matches!(feature.member,
++                "null_descriptor" | "robust_image_access" | "robust_image_access2"))
+             && !(legacy12 && matches!(feature.member,
+                 "shader_demote_to_helper_invocation" | "shader_terminate_invocation"
+                 | "shader_zero_initialize_workgroup_memory" | "subgroup_size_control"
+@@ -1732,7 +1739,7 @@
+             *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+         }
+     }
+-    if listed(ash::ext::pipeline_robustness::NAME) && kernel_buffers_fit(device) {
++    if null_descriptors && listed(ash::ext::pipeline_robustness::NAME) && kernel_buffers_fit(device) {
+         for feature in PIPELINE_ROBUSTNESS {
+             *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+         }
+@@ -1742,14 +1749,28 @@
+             *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+         }
+     }
+-    let indirect_commands = if dynamic_state { indirect_commands(device, &mut features) } else { None };
+-    let mesh = MESH_EXTENSIONS.iter().all(|&name| listed(name))
++    let indirect_commands = if dynamic_state && null_descriptors {
++        indirect_commands(device, &mut features)
++    } else {
++        None
++    };
++    let mesh = null_descriptors && MESH_EXTENSIONS.iter().all(|&name| listed(name))
+         && (MESH_STAGES.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if mesh {
+         for feature in MESH_STAGES {
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
++    #[cfg(target_env = "ohos")]
++    log::info!(
++        target: "reims_vgpu::startup",
++        "profile dynamicRendering={} dynamicState={} nullDescriptor={} robustImageAccess={} robustImageAccess2={}",
++        features.vulkan13.dynamic_rendering,
++        u32::from(dynamic_state),
++        features.robustness2.null_descriptor,
++        features.vulkan13.robust_image_access,
++        features.robustness2.robust_image_access2,
++    );
+     let promoted = Promoted::from_enabled(&features.vulkan13);
+     Ok(Capabilities {
+         api_version: device.version,
+@@ -1776,6 +1797,7 @@
+             .iter()
+             .filter(|&&name| {
+                 required_extension(name) || (listed(name) && match name {
++                    n if n == robustness2 => true,
+                     n if n == calibrated =>
+                         TIME_DOMAINS.iter().all(|domain| device.time_domains.contains(domain)),
+                     n if n == ash::ext::line_rasterization::NAME =>
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -726,8 +726,10 @@
+         let mut features = vk::PhysicalDeviceFeatures2::default()
+             .features(core)
+             .push_next(&mut vulkan11)
+-            .push_next(&mut vulkan12)
+-            .push_next(&mut robustness2);
++            .push_next(&mut vulkan12);
++        if enabled(ash::ext::robustness2::NAME) {
++            features = features.push_next(&mut robustness2);
++        }
+         if enabled(ash::ext::line_rasterization::NAME) {
+             features = features.push_next(&mut line_rasterization);
+         }
+@@ -875,7 +877,8 @@
+         // Whether a kernel reaches its buffer arguments through set 0's storage buffers, and
+         // whether the device's limits hold set 2, the second-plane array.
+         let buffers = translator.profile().binds_kernel_buffers();
+-        let planes = translator.profile().second_planes();
++        let null_descriptors = capabilities.features.robustness2.null_descriptor == vk::TRUE;
++        let planes = null_descriptors && translator.profile().second_planes();
+         // A device without the attachment feedback loop reads a colour attachment at the
+         // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
+         let inputs = !capabilities.feedback_loop;
+@@ -1884,7 +1887,12 @@
+     // SAFETY: the device is live.
+     let made = unsafe { Done::new(device) }.and_then(|mut done| {
+         // SAFETY: the device is live, with the floor's features.
+-        let arrays = match unsafe { Arrays::new(device, counters, (buffers, planes, inputs)) } {
++        let arrays = match unsafe { Arrays::new(
++            device,
++            counters,
++            (buffers, planes, inputs),
++            capabilities.features.robustness2.null_descriptor == vk::TRUE,
++        ) } {
+             Ok(arrays) => arrays,
+             Err(error) => {
+                 // SAFETY: the completion objects are unused.
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -217,6 +217,10 @@
+         self.0[(index / 64) as usize] & (1 << (index % 64)) != 0
+     }
+ 
++    fn clear(&mut self, index: u32) {
++        self.0[(index / 64) as usize] &= !(1 << (index % 64));
++    }
++
+     fn put(&mut self, index: u32) {
+         self.0[(index / 64) as usize] |= 1 << (index % 64);
+     }
+@@ -239,6 +243,8 @@
+ /// object holds, each with its one owner: the object placed there last.
+ pub(crate) struct Grants {
+     granted: [Bits; 2],
++    // On devices without null descriptors, tracks which owners installed a sampled view.
++    legacy_samples: Bits,
+     owners: [HashMap<u32, Owner>; 2],
+     /// The last owner word given.
+     last: u64,
+@@ -253,6 +259,7 @@
+     pub(crate) fn new() -> Grants {
+         Grants {
+             granted: [Bits::new(TEXTURES), Bits::new(SAMPLERS)],
++            legacy_samples: Bits::new(TEXTURES),
+             owners: [HashMap::new(), HashMap::new()],
+             last: 0,
+             variants: (SAMPLERS..SAMPLER_ELEMENTS).rev().collect(),
+@@ -335,6 +342,8 @@
+ 
+ /// Set 1, its layouts, its default samplers, and the grants of its indices.
+ pub(crate) struct Arrays {
++    /// Whether unused image and texel-buffer elements can receive null descriptors.
++    pub(crate) null_descriptors: bool,
+     /// Set 0's layout: empty, or, on a device that binds a kernel's buffer arguments
+     /// ([`buffer_bindings`]), the kernel's storage buffers.
+     first: vk::DescriptorSetLayout,
+@@ -378,15 +387,17 @@
+     ///
+     /// `device` is live and was made with the floor's features, `nullDescriptor` and the
+     /// update-after-bind features among them, and with `planes` its limits hold the second-plane
+-    /// array beside set 1's.
++    /// array beside set 1's. Without null descriptors, encoders must validate every image
++    /// slot before recording a draw or dispatch.
+     pub(crate) unsafe fn new(
+         device: &ash::Device,
+         counters: &Counters,
+         (buffers, planes, inputs): (bool, bool, bool),
++        null_descriptors: bool,
+     ) -> Result<Arrays, Error> {
+         let mut made = Made::default();
+         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+-        let arrays = unsafe { made.make(device, counters, (buffers, planes, inputs)) };
++        let arrays = unsafe { made.make(device, counters, (buffers, planes, inputs), null_descriptors) };
+         if arrays.is_err() {
+             // SAFETY: nothing else holds what was made.
+             unsafe { made.destroy(device, counters) };
+@@ -509,9 +520,12 @@
+             None => None,
+         };
+         let mut grants = counters.time(Part::TexturePlaceLock, 0, || lock(&self.grants));
+-        let Placed { owner, displaced } = grants.place(IndexClass::Texture, index)?;
++        let Placed { owner, displaced } = self.place_texture_index(&mut grants, index)?;
+         if !displaced {
+             counters.rise(Gauge::DescriptorSlots);
++        }
++        if !self.null_descriptors && sampled.is_some() {
++            grants.legacy_samples.put(index);
+         }
+         let storage = storage.or(displaced.then(vk::ImageView::null));
+         let second = match looped {
+@@ -561,7 +575,7 @@
+         views: [vk::BufferView; 2],
+     ) -> Result<Owner, Error> {
+         let mut grants = lock(&self.grants);
+-        let Placed { owner, displaced } = grants.place(IndexClass::Texture, index)?;
++        let Placed { owner, displaced } = self.place_texture_index(&mut grants, index)?;
+         if !displaced {
+             counters.rise(Gauge::DescriptorSlots);
+         }
+@@ -578,6 +592,26 @@
+         Ok(owner)
+     }
+ 
++    fn place_texture_index(&self, grants: &mut Grants, index: u32) -> Result<Placed, Error> {
++        // A checked direct slot keeps its texture alive through GPU completion. Prevent a
++        // different texture from overwriting that slot while the old texture is still held.
++        let class = IndexClass::Texture;
++        if !self.null_descriptors && grants.owners[class.slot()].contains_key(&index) {
++            return Err(Error::Refused(Refusal::IndicesGranted { class, index }));
++        }
++        let placed = grants.place(class, index)?;
++        if !self.null_descriptors {
++            grants.legacy_samples.clear(index);
++        }
++        Ok(placed)
++    }
++
++    /// Whether the current owner wrote a real image view for its sampled element.
++    pub(crate) fn legacy_sampled(&self, (index, owner): (u32, Owner)) -> bool {
++        let grants = lock(&self.grants);
++        grants.owns(IndexClass::Texture, index, owner) && grants.legacy_samples.get(index)
++    }
++
+     /// The texture buffer of `owner` goes from `index`: where it still owns the index, the index
+     /// is free and its texel-buffer elements are null again, and the descriptor-slot gauge falls.
+     /// A displaced texture buffer's going touches nothing.
+@@ -609,22 +643,23 @@
+     /// and of the device whenever work uses it.
+     unsafe fn write_texels(&self, device: &ash::Device, index: u32, views: [vk::BufferView; 2]) {
+         let (uniform, storage) = ([views[0]], [views[1]]);
+-        let writes = [
+-            texel_write(
++        let mut writes = Vec::with_capacity(2);
++        if self.null_descriptors || views[0] != vk::BufferView::null() {
++            writes.push(texel_write(
+                 self.set,
+                 UNIFORM_TEXELS_BINDING,
+                 vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                 &uniform,
+-            )
+-            .dst_array_element(index),
+-            texel_write(
++            ).dst_array_element(index));
++        }
++        if self.null_descriptors || views[1] != vk::BufferView::null() {
++            writes.push(texel_write(
+                 self.set,
+                 STORAGE_TEXELS_BINDING,
+                 vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+                 &storage,
+-            )
+-            .dst_array_element(index),
+-        ];
++            ).dst_array_element(index));
++        }
+         // SAFETY: the caller's contract; the bindings are update-after-bind and
+         // update-unused-while-pending, so elements of other owners may be written meanwhile, and
+         // a null buffer view is a null descriptor under `nullDescriptor`.
+@@ -697,7 +732,7 @@
+     ///
+     /// The grants' lock is held by a placement or a vacating of the index.
+     unsafe fn null_plane(&self, device: &ash::Device, index: u32) {
+-        if let Some(set) = self.plane_set() {
++        if let Some(set) = self.plane_set().filter(|_| self.null_descriptors) {
+             // SAFETY: the caller's contract; the set is the device's.
+             unsafe { write_plane(device, set, index, NULL_PLANE) };
+         }
+@@ -728,7 +763,8 @@
+         let sampled = [vk::DescriptorImageInfo::default()
+             .image_view(view)
+             .image_layout(layout)];
+-        let count = 1 + usize::from(storage.is_some());
++        let sampled_write = self.null_descriptors || view != vk::ImageView::null();
++        let storage_write = storage.is_some_and(|view| self.null_descriptors || view != vk::ImageView::null());
+         let storage = [vk::DescriptorImageInfo::default()
+             .image_view(storage.unwrap_or_default())
+             .image_layout(vk::ImageLayout::GENERAL)];
+@@ -755,7 +791,9 @@
+         // SAFETY: the caller's contract; the bindings are update-after-bind and
+         // update-unused-while-pending, so elements of other owners may be written meanwhile, and
+         // a null image view is a null descriptor under `nullDescriptor`.
+-        unsafe { device.update_descriptor_sets(&writes[..count], &[]) };
++        let first = usize::from(!sampled_write);
++        let last = 1 + usize::from(storage_write);
++        unsafe { device.update_descriptor_sets(&writes[first..last], &[]) };
+     }
+ 
+     /// Writes texture `index`'s second element, the sampled-texture array's at `index` plus
+@@ -765,6 +803,9 @@
+     ///
+     /// As [`Arrays::write_texture`]'s, the grants' lock held for the index's owner.
+     unsafe fn write_second(&self, device: &ash::Device, index: u32, (view, layout): Sampled) {
++        if !self.null_descriptors && view == vk::ImageView::null() {
++            return;
++        }
+         let second = [vk::DescriptorImageInfo::default()
+             .image_view(view)
+             .image_layout(layout)];
+@@ -979,10 +1020,11 @@
+         first: u32,
+     ) {
+         let mut grants = lock(&self.grants);
+-        let null = [vk::ImageView::null(); LEVEL_RUN as usize];
+-        // SAFETY: the caller's contract; the lock is held, so no texture is placed at the run
+-        // before its elements are null.
+-        unsafe { self.write_storage(device, first, &null) };
++        if self.null_descriptors {
++            let null = [vk::ImageView::null(); LEVEL_RUN as usize];
++            // SAFETY: the caller's contract; the lock keeps the run from being reused.
++            unsafe { self.write_storage(device, first, &null) };
++        }
+         grants.runs.push(first);
+         counters.fall(Gauge::LevelElements);
+     }
+@@ -1119,6 +1161,7 @@
+         device: &ash::Device,
+         counters: &Counters,
+         (buffers, planes, inputs): (bool, bool, bool),
++        null_descriptors: bool,
+     ) -> Result<Arrays, Error> {
+         let bindings = buffer_bindings();
+         let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(if buffers {
+@@ -1247,8 +1290,9 @@
+         let compare = default(true)?;
+         self.compare = Some(compare);
+         // SAFETY: the set is the device's and no command buffer uses it yet.
+-        unsafe { fill(device, set, plain, compare) };
++        unsafe { fill(device, set, plain, compare, null_descriptors) };
+         Ok(Arrays {
++            null_descriptors,
+             first,
+             layout,
+             pool,
+@@ -1513,7 +1557,22 @@
+     set: vk::DescriptorSet,
+     plain: vk::Sampler,
+     compare: vk::Sampler,
++    null_descriptors: bool,
+ ) {
++    let samplers = |sampler| {
++        vec![vk::DescriptorImageInfo::default().sampler(sampler); SAMPLER_ELEMENTS as usize]
++    };
++    let (plains, compares) = (samplers(plain), samplers(compare));
++    let sampler_writes = [
++        write(set, FIRST_SAMPLER_BINDING, vk::DescriptorType::SAMPLER, &plains),
++        write(set, FIRST_SAMPLER_BINDING + 1, vk::DescriptorType::SAMPLER, &compares),
++        write(set, FIRST_SAMPLER_BINDING + 2, vk::DescriptorType::SAMPLER, &plains),
++    ];
++    // Vulkan always needs live samplers, including for a nil Metal sampler argument.
++    unsafe { device.update_descriptor_sets(&sampler_writes, &[]) };
++    if !null_descriptors {
++        return;
++    }
+     let sampled = vec![
+         vk::DescriptorImageInfo::default()
+             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+@@ -1523,10 +1582,6 @@
+         vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL);
+         (TEXTURES + LEVEL_ELEMENTS) as usize
+     ];
+-    let samplers = |sampler| {
+-        vec![vk::DescriptorImageInfo::default().sampler(sampler); SAMPLER_ELEMENTS as usize]
+-    };
+-    let (plains, compares) = (samplers(plain), samplers(compare));
+     let texels = vec![vk::BufferView::null(); TEXTURES as usize];
+     let writes = [
+         write(
+@@ -1540,24 +1595,6 @@
+             STORAGE_BINDING,
+             vk::DescriptorType::STORAGE_IMAGE,
+             &storage,
+-        ),
+-        write(
+-            set,
+-            FIRST_SAMPLER_BINDING,
+-            vk::DescriptorType::SAMPLER,
+-            &plains,
+-        ),
+-        write(
+-            set,
+-            FIRST_SAMPLER_BINDING + 1,
+-            vk::DescriptorType::SAMPLER,
+-            &compares,
+-        ),
+-        write(
+-            set,
+-            FIRST_SAMPLER_BINDING + 2,
+-            vk::DescriptorType::SAMPLER,
+-            &plains,
+         ),
+         texel_write(
+             set,
+diff --git a/crates/metal2vulkan/src/lower/texture/slot.rs b/crates/metal2vulkan/src/lower/texture/slot.rs
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -306,6 +306,9 @@
+     h: &HeapPlan,
+     shape: ImageShape,
+ ) -> Result<(ImageHandleClass, ImageDecl), Error> {
++    if needs_bound_texture_slots(cx) {
++        return Err(needs(Feature::ArgumentBufferTextures, VkFeature::NullDescriptor));
++    }
+     let storage = h.access == ImageAccess::Storage;
+     let (dim, sym) = match shape.dim {
+         ImageDim::D1 => (Dim::D1, SymDim::D1),
+@@ -1118,6 +1121,11 @@
+     cx.precision.insert(PrecisionNote::RestrictedDepthRange);
+ }
+ 
++// The OHOS runtime validates direct bindings when Vulkan cannot supply null descriptors.
++fn needs_bound_texture_slots(cx: &SelectCx<'_>) -> bool {
++    cfg!(target_env = "ohos") && !cx.profile.descriptors().null_descriptor
++}
++
+ /// Complete the texture family's plan: declare every slot the function reads, writes, or
+ /// queries, or whose faces it fetches, and contribute its descriptors and runtime facts.
+ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+@@ -1133,6 +1141,13 @@
+         let Some(shape) = s.shape.filter(|_| used) else {
+             continue;
+         };
++        if needs_bound_texture_slots(cx)
++            && (shape.dim != ImageDim::D2 || shape.array || shape.ms || shape.depth
++                || s.storage() || s.texel.is_some_and(|texel| texel != TexelClass::Float))
++        {
++            return Err(Unsupported::identity(IdentityCause::TextureState)
++                .into());
++        }
+         let d = match declare_slot(cx, s, shape, &mut facts, &mut push) {
+             Ok(d) => d,
+             Err(needs @ Error::NeedsInput(_)) => {
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -1375,6 +1375,13 @@
+     IndirectCommandBuffers {
+         /// What is not built.
+         kind: IndirectCommandsKind,
++    },
++    /// A direct texture slot that cannot be used on a device without null descriptors.
++    LegacyTextureBinding {
++        /// The shader's stage.
++        stage: Stage,
++        /// The texture argument index.
++        index: u32,
+     },
+     /// A kernel that reads something the compute encoder does not supply yet, `kind` naming what:
+     /// an intersection-function table, a visible-function table an argument buffer holds, a
+@@ -3623,6 +3630,10 @@
+             Gap::IndirectCommandBuffers { kind } => {
+                 write!(f, "indirect command buffers of {kind:?} are not built")
+             }
++            Gap::LegacyTextureBinding { stage, index } => write!(
++                f,
++                "Vulkan without nullDescriptor requires a live 2D sampled float texture at {stage:?} texture slot {index}"
++            ),
+             Gap::KernelInput { kind } => write!(
+                 f,
+                 "the kernel reads an input the compute encoder does not supply yet: {kind:?}"
+diff --git a/crates/metal2vulkan-runtime/src/error/basis.rs b/crates/metal2vulkan-runtime/src/error/basis.rs
+--- a/crates/metal2vulkan-runtime/src/error/basis.rs
++++ b/crates/metal2vulkan-runtime/src/error/basis.rs
+@@ -151,7 +151,7 @@
+     pub fn basis(self) -> RefusalBasis {
+         match self {
+             Gap::IndirectCommandBuffers { .. } => RefusalBasis::Ours,
+-            Gap::KernelInput { .. } => RefusalBasis::Ours,
++            Gap::KernelInput { .. } | Gap::LegacyTextureBinding { .. } => RefusalBasis::Ours,
+             Gap::StageIn { .. } => RefusalBasis::Ours,
+             Gap::ImageblockLength => RefusalBasis::Ours,
+             Gap::PartialSimdgroups { .. } => RefusalBasis::Ours,
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6823,6 +6823,21 @@
+         (image.usage.contains(vk::ImageUsageFlags::SAMPLED)
+             && object.core.arrays.owns_texture((index, owner)))
+         .then_some(index)
++    }
++
++    /// A direct sampled slot can reach this live color image without a null descriptor.
++    fn legacy_sampled_binding(&self) -> bool {
++        let descriptor = self.descriptor();
++        descriptor.texture_type == TextureType::Type2D
++            && metal2vulkan::metal::format::sampled_type(descriptor.pixel_format)
++                == Some(metal2vulkan::pipeline::SampledType::Float)
++            && !self.chroma_pairs()
++            && !self.two_plane()
++            && matches!(
++                self.object().emulation,
++                FormatEmulation::Direct | FormatEmulation::SwizzledView | FormatEmulation::AlphaInRed
++            )
++            && self.object().index.is_some_and(|id| self.object().core.arrays.legacy_sampled(id))
+     }
+ 
+     /// Whether its image takes the depth and stencil attachment usage: the runtime's own draws
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -363,6 +363,7 @@
+         pass: &Pass,
+         declared: &Declarations,
+         srgb: [u128; 2],
++        null_descriptors: bool,
+     ) -> Result<(), Error> {
+         self.vertex.clear();
+         for &(binding, index) in &draws.bindings {
+@@ -382,13 +383,17 @@
+         }
+         // Each texture the functions' slots reach, of the usage their access there asks.
+         for &(table, slot, asked) in &draws.usages {
+-            if let Some(texture) = tables[table].texture(slot) {
+-                let stage = match table {
+-                    VERTEX => Stage::Vertex,
+-                    OBJECT => Stage::Object,
+-                    MESH => Stage::Mesh,
+-                    _ => Stage::Fragment,
+-                };
++            let texture = tables[table].texture(slot);
++            let stage = match table {
++                VERTEX => Stage::Vertex,
++                OBJECT => Stage::Object,
++                MESH => Stage::Mesh,
++                _ => Stage::Fragment,
++            };
++            if !null_descriptors && !texture.is_some_and(|t| t.legacy_sampled_binding()) {
++                return Err(Error::Unsupported(Gap::LegacyTextureBinding { stage, index: slot }));
++            }
++            if let Some(texture) = texture {
+                 check_usage(stage, slot, asked, texture.metal_usage())?;
+             }
+         }
+@@ -3629,7 +3634,10 @@
+         let draws = &compiled.draws;
+         if !self.facts.held {
+             self.facts
+-                .find(draws, &self.tables, &self.pass, &self.declared, self.srgb)?;
++                .find(
++                    draws, &self.tables, &self.pass, &self.declared, self.srgb,
++                    self.core.arrays.null_descriptors,
++                )?;
+             // The Shared memory its bound slots write, once for the facts: the bindings are the
+             // same until they change, which finds the facts again (`crate::coherence`).
+             if self.facts.host {
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1272,7 +1272,16 @@
+             }
+             // Each texture the kernel's slots reach, of the usage its access there asks.
+             for &(slot, asked) in &inner.whole.interface.usages {
+-                if let Some(Some(texture)) = self.textures.get(slot as usize) {
++                let texture = self.textures.get(slot as usize).and_then(Option::as_ref);
++                if !self.core.arrays.null_descriptors
++                    && !texture.is_some_and(|t| t.legacy_sampled_binding())
++                {
++                    return Err(Error::Unsupported(Gap::LegacyTextureBinding {
++                        stage: Stage::Kernel,
++                        index: slot,
++                    }));
++                }
++                if let Some(texture) = texture {
+                     check_usage(Stage::Kernel, slot, asked, texture.metal_usage())?;
+                 }
+             }
+diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+--- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+@@ -274,7 +274,7 @@
+             let planes = core.translator.profile().second_planes();
+             let inputs = !core.feedback_loop;
+             let made = (buffers, planes, inputs);
+-            let second = unsafe { Arrays::new(&core.device, &counters, made) }
++            let second = unsafe { Arrays::new(&core.device, &counters, made, true) }
+                 .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
+             let micros = start.elapsed().as_micros();
+             assert_eq!(counters.gauges().device_samplers, 4, "{name}");
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -205,6 +205,25 @@
+     assert!(!caps.dynamic_state);
+     assert!(!caps.extensions.contains(&ash::ext::extended_dynamic_state2::NAME));
+     assert!(!caps.extensions.contains(&ash::ext::line_rasterization::NAME));
++}
++
++#[test]
++fn vulkan12_without_null_descriptors_keeps_software_image_bounds() {
++    let mut device = at_the_floor();
++    device.version = vk::API_VERSION_1_2;
++    device.extensions.push(ash::khr::synchronization2::NAME.to_owned());
++    device.extensions.retain(|name| name.as_c_str() != ash::ext::robustness2::NAME);
++    device.features.robustness2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
++    device.features.vulkan13.robust_image_access = vk::FALSE;
++
++    let caps = crate::floor::decide_profile(&device, true).unwrap();
++    assert_eq!(caps.features.robustness2.null_descriptor, vk::FALSE);
++    assert_eq!(caps.features.vulkan13.robust_image_access, vk::FALSE);
++    assert!(!caps.extensions.contains(&ash::ext::robustness2::NAME));
++    assert!(caps.indirect_commands.is_none());
++
++    device.version = vk::API_VERSION_1_3;
++    assert!(crate::floor::decide_profile(&device, true).is_err());
+ }
+ 
+ fn with_indirect_commands() -> Queried {

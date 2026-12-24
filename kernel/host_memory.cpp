@@ -13,10 +13,13 @@ namespace idroid {
 
 #if defined(__OHOS__)
 extern "C" size_t idroid_copy_local_bytes(void*, const void*, size_t);
+extern "C" const char idroid_copy_load64[], idroid_copy_store64[];
 extern "C" const char idroid_copy_load[], idroid_copy_store[], idroid_copy_return[];
 
 bool recover_local_copy(mcontext_t& cpu) {
-  if (cpu.pc != reinterpret_cast<uintptr_t>(idroid_copy_load) &&
+  if (cpu.pc != reinterpret_cast<uintptr_t>(idroid_copy_load64) &&
+      cpu.pc != reinterpret_cast<uintptr_t>(idroid_copy_store64) &&
+      cpu.pc != reinterpret_cast<uintptr_t>(idroid_copy_load) &&
       cpu.pc != reinterpret_cast<uintptr_t>(idroid_copy_store))
     return false;
   cpu.pc = reinterpret_cast<uintptr_t>(idroid_copy_return);

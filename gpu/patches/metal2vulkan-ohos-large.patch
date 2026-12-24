@@ -1,0 +1,19 @@
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2641,6 +2641,16 @@
+         if self.bare.is_none() {
+             return Ok(made);
+         }
++        // On OHOS GPUs (Maleoon 935 / Kirin X90), eagerly compiling the other render-pass
++        // layout can add another 19 s for a ~199k-word fragment. Keep the requested
++        // pipeline (including finish_pipeline's main one) and let found() make the
++        // alternate in its normal cell if a draw actually uses it.
++        #[cfg(target_env = "ohos")]
++        if inputs && self.words.is_none() && self.stages.iter().any(|s| {
++            s.stage == vk::ShaderStageFlags::FRAGMENT && s.words >= 192 * 1024
++        }) {
++            return Ok(made);
++        }
+         let (cells, _) = self.cells_of(!inputs);
+         let other = || self.make_twinned(class, raster, !inputs);
+         match self.ahead(cells, (class, raster), other) {

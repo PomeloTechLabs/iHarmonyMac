@@ -1,0 +1,274 @@
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -1142,8 +1142,9 @@
+             continue;
+         };
+         if needs_bound_texture_slots(cx)
+-            && (shape.dim != ImageDim::D2 || shape.array || shape.ms || shape.depth
+-                || s.storage() || s.texel.is_some_and(|texel| texel != TexelClass::Float))
++            && (!matches!(shape.dim, ImageDim::D2 | ImageDim::D3)
++                || shape.ms || shape.depth || s.uses.atomic
++                || s.texel == Some(TexelClass::Uint64))
+         {
+             return Err(Unsupported::identity(IdentityCause::TextureState)
+                 .into());
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -803,7 +803,7 @@
+     pub(crate) textures: Vec<(u32, Access)>,
+     /// Each texture slot the kernel uses, with the usage Metal asks of the texture bound there
+     /// ([`slot_usage`]).
+-    pub(crate) usages: Vec<(u32, TextureUsage)>,
++    pub(crate) usages: Vec<(u32, TextureSlot)>,
+     /// Each texture slot the kernel reads through its storage image (`TextureSlot::storage`, a
+     /// `read_write` slot it reads), which takes no swizzle: a swizzled texture bound there is
+     /// `Gap::SwizzledReadWrite`.
+@@ -1983,7 +1983,7 @@
+                 if buffer.kind == BufferKind::VisibleFunctionTable => {}
+             (Stage::Kernel, SlotClass::Texture, SlotInterface::Texture(texture)) => {
+                 textures.push((slot.index, texture_access(texture.access)));
+-                usages.push((slot.index, slot_usage(texture)));
++                usages.push((slot.index, *texture));
+                 if texture.storage && texture.access.read {
+                     storage_reads.push(slot.index);
+                 }
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -99,7 +99,7 @@
+ use crate::pass::Pass;
+ use crate::pipeline::{
+     access, loaded, lower, made_through_cache, number_samplers, of_the_device,
+-    reads_input_attachments, reads_second_planes, slot_usage, texture_access, translating,
++    reads_input_attachments, reads_second_planes, texture_access, translating,
+     FieldValue, Numbered,
+ };
+ use crate::reaper::{Free, Job};
+@@ -110,7 +110,7 @@
+ use metal2vulkan::cache::{Hash256, VariantKey};
+ use metal2vulkan::device::EnabledCaps;
+ use metal2vulkan::metal::{
+-    BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
++    BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType,
+ };
+ use metal2vulkan::pipeline::{
+     specialize, Axis, BufferKind, CombinedSampler, MeshPipelineDescriptor, NumberedSampler,
+@@ -304,7 +304,7 @@
+     pub(crate) texel_buffers: Vec<(usize, u32)>,
+     /// Each texture slot a function uses, with its function and the usage Metal asks of the
+     /// texture bound there (`crate::pipeline::slot_usage`).
+-    pub(crate) usages: Vec<(usize, u32, TextureUsage)>,
++    pub(crate) usages: Vec<(usize, u32, metal2vulkan::pipeline::TextureSlot)>,
+     /// Each texture slot a function reads through its storage image (`TextureSlot::storage`, a
+     /// `read_write` slot it reads), with its function, which takes no swizzle: a swizzled texture
+     /// bound there is `Gap::SwizzledReadWrite`.
+@@ -1481,7 +1481,7 @@
+             }
+             (SlotClass::Texture, SlotInterface::Texture(texture)) => {
+                 textures.push((at, slot.index, texture_access(texture.access)));
+-                usages.push((at, slot.index, slot_usage(texture)));
++                usages.push((at, slot.index, *texture));
+                 if texture.texture_type == metal2vulkan::metal::TextureType::TextureBuffer {
+                     texel_buffers.push((at, slot.index));
+                 }
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6825,19 +6825,23 @@
+         .then_some(index)
+     }
+ 
+-    /// A direct sampled slot can reach this live color image without a null descriptor.
+-    fn legacy_sampled_binding(&self) -> bool {
++    /// A direct texture slot can reach this live color image without a null descriptor.
++    fn legacy_binding(&self, expected: metal2vulkan::pipeline::TextureSlot) -> bool {
+         let descriptor = self.descriptor();
+-        descriptor.texture_type == TextureType::Type2D
++        matches!(descriptor.texture_type, TextureType::Type2D | TextureType::Type2DArray | TextureType::Type3D)
++            && descriptor.texture_type == expected.texture_type
++            && !expected.depth_compare
+             && metal2vulkan::metal::format::sampled_type(descriptor.pixel_format)
+-                == Some(metal2vulkan::pipeline::SampledType::Float)
++                == Some(expected.sampled_type)
+             && !self.chroma_pairs()
+             && !self.two_plane()
+             && matches!(
+                 self.object().emulation,
+                 FormatEmulation::Direct | FormatEmulation::SwizzledView | FormatEmulation::AlphaInRed
+             )
+-            && self.object().index.is_some_and(|id| self.object().core.arrays.legacy_sampled(id))
++            && self.object().index.is_some_and(|id| {
++                self.object().core.arrays.legacy_bound(id, expected.storage)
++            })
+     }
+ 
+     /// Whether its image takes the depth and stencil attachment usage: the runtime's own draws
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1271,12 +1271,14 @@
+                 }
+             }
+             // Each texture the kernel's slots reach, of the usage its access there asks.
+-            for &(slot, asked) in &inner.whole.interface.usages {
++            for &(slot, expected) in &inner.whole.interface.usages {
++                let asked = crate::pipeline::slot_usage(&expected);
+                 let texture = self.textures.get(slot as usize).and_then(Option::as_ref);
+                 if !self.core.arrays.null_descriptors
+-                    && !texture.is_some_and(|t| t.legacy_sampled_binding())
++                    && !texture.is_some_and(|t| t.legacy_binding(expected))
+                 {
+                     return Err(Error::Unsupported(Gap::LegacyTextureBinding {
++                        bound: texture.is_some(),
+                         stage: Stage::Kernel,
+                         index: slot,
+                     }));
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -382,7 +382,8 @@
+             }
+         }
+         // Each texture the functions' slots reach, of the usage their access there asks.
+-        for &(table, slot, asked) in &draws.usages {
++        for &(table, slot, expected) in &draws.usages {
++            let asked = crate::pipeline::slot_usage(&expected);
+             let texture = tables[table].texture(slot);
+             let stage = match table {
+                 VERTEX => Stage::Vertex,
+@@ -390,8 +391,10 @@
+                 MESH => Stage::Mesh,
+                 _ => Stage::Fragment,
+             };
+-            if !null_descriptors && !texture.is_some_and(|t| t.legacy_sampled_binding()) {
+-                return Err(Error::Unsupported(Gap::LegacyTextureBinding { stage, index: slot }));
++            if !null_descriptors && !texture.is_some_and(|t| t.legacy_binding(expected)) {
++                return Err(Error::Unsupported(Gap::LegacyTextureBinding {
++                    stage, index: slot, bound: texture.is_some(),
++                }));
+             }
+             if let Some(texture) = texture {
+                 check_usage(stage, slot, asked, texture.metal_usage())?;
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -1378,6 +1378,8 @@
+     },
+     /// A direct texture slot that cannot be used on a device without null descriptors.
+     LegacyTextureBinding {
++        /// Whether the encoder received a texture for this slot.
++        bound: bool,
+         /// The shader's stage.
+         stage: Stage,
+         /// The texture argument index.
+@@ -3630,9 +3632,9 @@
+             Gap::IndirectCommandBuffers { kind } => {
+                 write!(f, "indirect command buffers of {kind:?} are not built")
+             }
+-            Gap::LegacyTextureBinding { stage, index } => write!(
+-                f,
+-                "Vulkan without nullDescriptor requires a live 2D sampled float texture at {stage:?} texture slot {index}"
++            Gap::LegacyTextureBinding { stage, index, bound } => write!(
++                f,
++                "Vulkan without nullDescriptor requires a live matching image view at {stage:?} texture slot {index} (bound={bound})"
+             ),
+             Gap::KernelInput { kind } => write!(
+                 f,
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -243,8 +243,9 @@
+ /// object holds, each with its one owner: the object placed there last.
+ pub(crate) struct Grants {
+     granted: [Bits; 2],
+-    // On devices without null descriptors, tracks which owners installed a sampled view.
++    // On devices without null descriptors, track sampled and storage elements separately.
+     legacy_samples: Bits,
++    legacy_storage: Bits,
+     owners: [HashMap<u32, Owner>; 2],
+     /// The last owner word given.
+     last: u64,
+@@ -255,11 +256,35 @@
+     runs: Vec<u32>,
+ }
+ 
++#[test]
++fn legacy_views_require_matching_live_owner_and_view() {
++    use ash::vk::Handle;
++    let mut grants = Grants::new();
++    let class = IndexClass::Texture;
++    let _grant = grants.grant(class, 7, 1).unwrap();
++    let old = (7, grants.place(class, 7).unwrap().owner);
++    let view = vk::ImageView::from_raw(1);
++    let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
++    grants.legacy_views(7, Some((view, layout)), Some(vk::ImageView::null()));
++    assert!(grants.legacy_bound(old, false));
++    assert!(!grants.legacy_bound(old, true));
++    assert!(grants.vacate(class, 7, old.1));
++    assert!(!grants.legacy_bound(old, false));
++    let new = (7, grants.place(class, 7).unwrap().owner);
++    grants.legacy_views(7, Some((vk::ImageView::null(), layout)), Some(view));
++    assert!(!grants.legacy_bound(old, true));
++    assert!(!grants.legacy_bound(new, false));
++    assert!(grants.legacy_bound(new, true));
++    grants.legacy_views(7, None, None);
++    assert!(!grants.legacy_bound(new, true));
++}
++
+ impl Grants {
+     pub(crate) fn new() -> Grants {
+         Grants {
+             granted: [Bits::new(TEXTURES), Bits::new(SAMPLERS)],
+             legacy_samples: Bits::new(TEXTURES),
++            legacy_storage: Bits::new(TEXTURES),
+             owners: [HashMap::new(), HashMap::new()],
+             last: 0,
+             variants: (SAMPLERS..SAMPLER_ELEMENTS).rev().collect(),
+@@ -268,6 +293,22 @@
+                 .rev()
+                 .collect(),
+         }
++    }
++
++    fn legacy_views(&mut self, index: u32, sampled: Option<Sampled>, storage: Option<vk::ImageView>) {
++        self.legacy_samples.clear(index);
++        self.legacy_storage.clear(index);
++        if sampled.is_some_and(|(view, _)| view != vk::ImageView::null()) {
++            self.legacy_samples.put(index);
++        }
++        if storage.is_some_and(|view| view != vk::ImageView::null()) {
++            self.legacy_storage.put(index);
++        }
++    }
++
++    fn legacy_bound(&self, (index, owner): (u32, Owner), storage: bool) -> bool {
++        let installed = if storage { &self.legacy_storage } else { &self.legacy_samples };
++        self.owns(IndexClass::Texture, index, owner) && installed.get(index)
+     }
+ 
+     fn bit(&self, class: IndexClass, index: u32) -> bool {
+@@ -524,8 +565,8 @@
+         if !displaced {
+             counters.rise(Gauge::DescriptorSlots);
+         }
+-        if !self.null_descriptors && sampled.is_some() {
+-            grants.legacy_samples.put(index);
++        if !self.null_descriptors {
++            grants.legacy_views(index, sampled, storage);
+         }
+         let storage = storage.or(displaced.then(vk::ImageView::null));
+         let second = match looped {
+@@ -601,15 +642,14 @@
+         }
+         let placed = grants.place(class, index)?;
+         if !self.null_descriptors {
+-            grants.legacy_samples.clear(index);
++            grants.legacy_views(index, None, None);
+         }
+         Ok(placed)
+     }
+ 
+-    /// Whether the current owner wrote a real image view for its sampled element.
+-    pub(crate) fn legacy_sampled(&self, (index, owner): (u32, Owner)) -> bool {
+-        let grants = lock(&self.grants);
+-        grants.owns(IndexClass::Texture, index, owner) && grants.legacy_samples.get(index)
++    /// Storage slots (including read_write) access the GENERAL image descriptor.
++    pub(crate) fn legacy_bound(&self, id: (u32, Owner), storage: bool) -> bool {
++        lock(&self.grants).legacy_bound(id, storage)
+     }
+ 
+     /// The texture buffer of `owner` goes from `index`: where it still owns the index, the index

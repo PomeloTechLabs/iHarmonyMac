@@ -1,0 +1,28 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+@@ -1227,8 +1227,13 @@
+         } else {
+             FIFO_IMAGES
+         };
++        // The OHOS compositor can retain the last buffer through the next
++        // refresh. Let Vulkan acquire one more drawable, within the actual
++        // surface limit. FIFO still owns presentation and release ordering.
++        let extra = if cfg!(target_env = "ohos") { 1 } else { 0 };
+         let mut count = (caps.min_image_count)
+             .saturating_add(crate::os::WINDOW_SPARE_IMAGES)
++            .saturating_add(extra)
+             .max(wanted);
+         if caps.max_image_count != 0 {
+             count = count.min(caps.max_image_count);
+--- a/crates/reims-vgpu-window/src/present.rs
++++ b/crates/reims-vgpu-window/src/present.rs
+@@ -38,7 +38,8 @@
+ /// waited for one, up to 33 ms, and drawn as soon as the presentation engine gave one back
+ /// (`reims_vgpu_vulkan::swapchain`): where the engine has every image queued or shown, the draws
+ /// follow the screen's pace, not this one.
+-pub(crate) const RETRY: Duration = Duration::from_millis(8);
++pub(crate) const RETRY: Duration =
++    Duration::from_millis(if cfg!(target_env = "ohos") { 2 } else { 8 });
+ 
+ /// How many presenters in a row the render thread makes again after one ends, with no frame
+ /// presented between: past that, the window stays as it is.

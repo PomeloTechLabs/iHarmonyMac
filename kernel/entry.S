@@ -277,10 +277,24 @@ idroid_signal_entry:
     .globl idroid_copy_local_bytes, idroid_copy_load, idroid_copy_store, idroid_copy_return
     .hidden idroid_copy_local_bytes, idroid_copy_load, idroid_copy_store, idroid_copy_return
     .type idroid_copy_local_bytes, %function
-// The synchronous fault handler resumes at idroid_copy_return for the two
-// accesses below. x3 counts the bytes already stored even on a partial copy.
+// Fault recovery returns the completed prefix in x3. Aligned words never
+// cross a page and must be copied intact for shared 64-bit queue indices.
+    .globl idroid_copy_load64, idroid_copy_store64
+    .hidden idroid_copy_load64, idroid_copy_store64
 idroid_copy_local_bytes:
     mov x3, #0
+    orr x4, x0, x1
+    tst x4, #7
+    b.ne 1f
+    and x5, x2, #-8
+    cbz x5, 1f
+idroid_copy_load64:
+    ldr x4, [x1, x3]
+idroid_copy_store64:
+    str x4, [x0, x3]
+    add x3, x3, #8
+    cmp x3, x5
+    b.lo idroid_copy_load64
 1:  cmp x3, x2
     b.hs idroid_copy_return
 idroid_copy_load:

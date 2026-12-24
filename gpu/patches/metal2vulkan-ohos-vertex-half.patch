@@ -1,0 +1,61 @@
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -256,6 +256,8 @@
+     /// The consumer's features enabled.
+     consumer_features: Vec<ConsumerFeature>,
+     shader_int64: bool,
++    #[cfg(target_env = "ohos")]
++    pub(crate) packed_vertex_half: bool,
+     pub(crate) queues: Queues,
+     pub(crate) memory_types: floor::MemoryTypes,
+     /// The flushes and invalidates of Shared memory where its type is not host-coherent: the
+@@ -516,6 +518,9 @@
+ pub struct DeviceOptions {
++    /// Emit packed half-colour conversions for the affected OHOS vertex compiler.
++    #[cfg(target_env = "ohos")]
++    pub packed_vertex_half: bool,
+     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
+     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
+     /// mapping of its own.
+     pub block_mappings: Option<Arc<dyn BlockMappings>>,
+     /// Device extensions the consumer uses beyond the floor's, each enabled where the device
+@@ -1048,6 +1053,8 @@
+             extensions,
+             consumer_features,
+             shader_int64: capabilities.features.core.shader_int64 == vk::TRUE,
++            #[cfg(target_env = "ohos")]
++            packed_vertex_half: options.packed_vertex_half,
+             queues: Queues { runtime, present },
+             memory_types,
+             coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3029,6 +3029,10 @@
+     }
+ }
+ 
++#[cfg(target_env = "ohos")]
++#[path = "ohos_vertex_half.rs"]
++mod vertex_half;
++
+ /// The module of `stage`, its specialization constants fixed at the content's values: the
+ /// descriptor's raster `samples`, `SpecKey::TexelBufferWords` true for the words twin
+ /// (`words`), and a mesh state's object and mesh workgroups (`mesh`): each that many threads in
+@@ -3083,6 +3087,17 @@
+     let flags = vk::PipelineShaderStageCreateFlags::from_raw(stage.stage_flags.as_raw());
+     let kind = vk::ShaderStageFlags::from_raw(stage.stage.as_raw());
++    #[cfg(target_env = "ohos")]
++    let words = if core.packed_vertex_half && kind == vk::ShaderStageFlags::VERTEX
++        && !core.dynamic_state && !core.dynamic_rendering && words.len() <= 8192
++    {
++        if let Some(packed) = vertex_half::lower(&words) {
++            log::info!(target: "reims_vgpu::pipeline",
++                "packed vertex half words={} output={}", words.len(), packed.len());
++            std::borrow::Cow::Owned(packed)
++        } else { words }
++    } else { words };
++
+     let info = vk::ShaderModuleCreateInfo::default().code(&words);
+     // SAFETY: the words are the translator's SPIR-V with its constants fixed, valid where the
+     // translator's are, for the features device creation enabled.
+     let module = unsafe { core.device.create_shader_module(&info, None) }

@@ -1,0 +1,582 @@
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1207,6 +1207,8 @@
+     pub api_version: u32,
+     /// Dynamic rendering is enabled; otherwise ordinary draws use render pass objects.
+     pub dynamic_rendering: bool,
++    /// Cull, depth/stencil tests, topology and counts can be recorded dynamically.
++    pub dynamic_state: bool,
+     /// `shaderFloat16`: `half` arithmetic in 16 bits.
+     pub float16: bool,
+     /// `shaderStorageImageReadWithoutFormat`: storage-image reads without a declared format, on
+@@ -1595,31 +1597,18 @@
+     let mut missing = Vec::new();
+     let listed =
+         |extension: &CStr| (device.extensions.iter()).any(|name| name.as_c_str() == extension);
+-    let needed12 = [
+-        ash::khr::format_feature_flags2::NAME,
+-        ash::ext::extended_dynamic_state::NAME,
+-        ash::ext::extended_dynamic_state2::NAME,
+-    ];
+-    if legacy12 {
+-        for extension in needed12 {
+-            if !listed(extension) { missing.push(Missing::Extension(extension)); }
+-        }
+-        if listed(ash::ext::extended_dynamic_state::NAME) &&
+-            device.features.extended_dynamic_state.extended_dynamic_state != vk::TRUE {
+-            missing.push(Missing::Feature {
+-                structure: "VkPhysicalDeviceExtendedDynamicStateFeaturesEXT",
+-                member: "extendedDynamicState".into(),
+-            });
+-        }
+-        if listed(ash::ext::extended_dynamic_state2::NAME) && !device.legacy_dynamic_state2 {
+-            missing.push(Missing::Feature {
+-                structure: "VkPhysicalDeviceExtendedDynamicState2FeaturesEXT",
+-                member: "extendedDynamicState2".into(),
+-            });
+-        }
+-    }
++    if legacy12 && !listed(ash::khr::format_feature_flags2::NAME) {
++        missing.push(Missing::Extension(ash::khr::format_feature_flags2::NAME));
++    }
++    let dynamic_state = (!legacy12 || (
++        listed(ash::ext::extended_dynamic_state::NAME)
++            && device.features.extended_dynamic_state.extended_dynamic_state == vk::TRUE
++            && listed(ash::ext::extended_dynamic_state2::NAME)
++            && device.legacy_dynamic_state2
++    )) && !(allow_vulkan12 && option_env!("MINE_TEST_GPU_STATIC_STATE") == Some("1"));
+     let calibrated = ash::ext::calibrated_timestamps::NAME;
+-    let required_extension = |name| !cfg!(target_env = "ohos") || name != calibrated;
++    let required_extension = |name| !allow_vulkan12 ||
++        (name != calibrated && name != ash::ext::line_rasterization::NAME);
+     for &extension in DEVICE_EXTENSIONS.iter().filter(|&&name| required_extension(name)) {
+         if !device
+             .extensions
+@@ -1646,6 +1635,7 @@
+         if *(feature.field)(&mut reported) == vk::TRUE {
+             *(feature.field)(&mut features) = vk::TRUE;
+         } else if !ohos_optional(feature) && !(render_pass && feature.member == "dynamic_rendering")
++            && !(allow_vulkan12 && feature.member == "bresenham_lines")
+             && !(legacy12 && matches!(feature.member,
+                 "shader_demote_to_helper_invocation" | "shader_terminate_invocation"
+                 | "shader_zero_initialize_workgroup_memory" | "subgroup_size_control"
+@@ -1755,7 +1745,7 @@
+             *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+         }
+     }
+-    let indirect_commands = indirect_commands(device, &mut features);
++    let indirect_commands = if dynamic_state { indirect_commands(device, &mut features) } else { None };
+     let mesh = MESH_EXTENSIONS.iter().all(|&name| listed(name))
+         && (MESH_STAGES.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if mesh {
+@@ -1767,6 +1757,7 @@
+     Ok(Capabilities {
+         api_version: device.version,
+         dynamic_rendering: features.vulkan13.dynamic_rendering == vk::TRUE,
++        dynamic_state,
+         float16: features.vulkan12.shader_float16 == vk::TRUE,
+         storage_read_without_format: features.core.shader_storage_image_read_without_format
+             == vk::TRUE,
+@@ -1786,9 +1777,15 @@
+         features,
+         extensions: DEVICE_EXTENSIONS
+             .iter()
+-            .filter(|&&name| required_extension(name) || (
+-                listed(name) && TIME_DOMAINS.iter().all(|domain| device.time_domains.contains(domain))
+-            ))
++            .filter(|&&name| {
++                required_extension(name) || (listed(name) && match name {
++                    n if n == calibrated =>
++                        TIME_DOMAINS.iter().all(|domain| device.time_domains.contains(domain)),
++                    n if n == ash::ext::line_rasterization::NAME =>
++                        features.line_rasterization.bresenham_lines == vk::TRUE,
++                    _ => false,
++                })
++            })
+             .chain(
+                 OPTIONAL_EXTENSIONS
+                     .iter()
+@@ -1806,8 +1803,8 @@
+             .chain(MESH_EXTENSIONS.iter().filter(|_| mesh))
+             .copied()
+             .chain(promoted.extensions().filter(|_| legacy12))
+-            .chain([ash::khr::format_feature_flags2::NAME, ash::ext::extended_dynamic_state2::NAME]
+-                .into_iter().filter(|_| legacy12))
++            .chain(legacy12.then_some(ash::khr::format_feature_flags2::NAME))
++            .chain((legacy12 && dynamic_state).then_some(ash::ext::extended_dynamic_state2::NAME))
+             .collect(),
+         queue_family,
+         memory: device.memory,
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -281,6 +281,8 @@
+     /// at the state's make (`crate::render::Draws::reads_textures`).
+     pub(crate) feedback_loop: bool,
+     pub(crate) dynamic_rendering: bool,
++    pub(crate) dynamic_state: bool,
++    pub(crate) bresenham_lines: bool,
+     /// `floor::Capabilities::raster_order`: a pass of the own inputs form takes the
+     /// rasterization-order flag on its subpass, and its pipelines the matching colour-blend flag,
+     /// so a draw's reads answer its own earlier fragments as Metal's do.
+@@ -720,10 +722,15 @@
+             .features(core)
+             .push_next(&mut vulkan11)
+             .push_next(&mut vulkan12)
+-            .push_next(&mut robustness2)
+-            .push_next(&mut line_rasterization);
++            .push_next(&mut robustness2);
++        if enabled(ash::ext::line_rasterization::NAME) {
++            features = features.push_next(&mut line_rasterization);
++        }
+         if legacy12 {
+-            features = promoted.chain(features, enabled).push_next(&mut dynamic_state2);
++            features = promoted.chain(features, enabled);
++            if capabilities.dynamic_state {
++                features = features.push_next(&mut dynamic_state2);
++            }
+         } else {
+             features = features.push_next(&mut vulkan13);
+         }
+@@ -810,7 +817,7 @@
+             .map_err(Error::vulkan("vkCreateDevice"))?;
+         let device = if legacy12 {
+             // SAFETY: the profile has checked and enabled the corresponding extensions.
+-            match unsafe { crate::ohos_vulkan12::load(vk_instance, &device, capabilities.dynamic_rendering) } {
++            match unsafe { crate::ohos_vulkan12::load(vk_instance, &device, capabilities.dynamic_rendering, capabilities.dynamic_state) } {
+                 Ok(loaded) => loaded,
+                 Err(err) => {
+                     unsafe { device.destroy_device(None) };
+@@ -1029,6 +1036,8 @@
+             calibrated,
+             feedback_loop: capabilities.feedback_loop,
+             dynamic_rendering: capabilities.dynamic_rendering,
++            dynamic_state: capabilities.dynamic_state,
++            bresenham_lines: capabilities.features.line_rasterization.bresenham_lines == vk::TRUE,
+             raster_order: capabilities.raster_order,
+             render_passes,
+             fault,
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -194,7 +194,12 @@
+     assert!(crate::floor::decide_profile(&device, true).is_err());
+     device.features.vulkan13.synchronization2 = vk::TRUE;
+     device.legacy_dynamic_state2 = false;
+-    assert!(crate::floor::decide_profile(&device, true).is_err());
++    device.extensions.retain(|name| name.as_c_str() != ash::ext::line_rasterization::NAME);
++    device.features.line_rasterization.bresenham_lines = vk::FALSE;
++    let caps = crate::floor::decide_profile(&device, true).unwrap();
++    assert!(!caps.dynamic_state);
++    assert!(!caps.extensions.contains(&ash::ext::extended_dynamic_state2::NAME));
++    assert!(!caps.extensions.contains(&ash::ext::line_rasterization::NAME));
+ }
+ 
+ fn with_indirect_commands() -> Queried {
+--- a/crates/metal2vulkan-runtime/src/depth_stencil.rs
++++ b/crates/metal2vulkan-runtime/src/depth_stencil.rs
+@@ -23,7 +23,7 @@
+ }
+ 
+ /// A depth/stencil descriptor's tests as Vulkan's dynamic state takes them.
+-#[derive(Clone, Copy, PartialEq, Eq)]
++#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+ pub(crate) struct Tests {
+     /// Whether the depth test runs: it compares by other than `Always` or writes
+     /// (`depth_stencil_state`).
+@@ -39,7 +39,7 @@
+ }
+ 
+ /// One face's stencil state.
+-#[derive(Clone, Copy, PartialEq, Eq)]
++#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+ pub(crate) struct Face {
+     pub(crate) fail: vk::StencilOp,
+     pub(crate) pass: vk::StencilOp,
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -683,6 +683,44 @@
+     /// its dynamic state (`VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT`), which the encoder records
+     /// before the pass's first draw.
+     pub(crate) positions: bool,
++    /// The legacy pipeline key, present only without the extended state commands.
++    pub(crate) baked: Option<BakedState>,
++}
++
++/// Dynamic Metal state that older Vulkan drivers need in a pipeline object.
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++pub(crate) struct BakedState {
++    pub(crate) viewport_count: u32,
++    pub(crate) cull: vk::CullModeFlags,
++    pub(crate) front: vk::FrontFace,
++    pub(crate) depth_bias: bool,
++    pub(crate) restart: bool,
++    pub(crate) tests: crate::depth_stencil::Tests,
++}
++
++impl std::fmt::Debug for BakedState {
++    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        fmt.debug_struct("BakedState")
++            .field("viewport_count", &self.viewport_count)
++            .field("cull", &self.cull.as_raw())
++            .field("front", &self.front.as_raw())
++            .field("depth_bias", &self.depth_bias)
++            .field("restart", &self.restart)
++            .finish_non_exhaustive()
++    }
++}
++
++impl Default for BakedState {
++    fn default() -> Self {
++        Self {
++            viewport_count: 1,
++            cull: vk::CullModeFlags::NONE,
++            front: vk::FrontFace::COUNTER_CLOCKWISE,
++            depth_bias: false,
++            restart: false,
++            tests: crate::depth_stencil::Tests::of(&crate::DepthStencilDescriptor::default()),
++        }
++    }
+ }
+ 
+ /// A render content's `VkPipeline`s of one set of stage modules: its plain modules' or its words
+@@ -718,14 +756,19 @@
+     /// none. The map's lock is held only to find or enter it: a draw that makes one cell's
+     /// `VkPipeline` holds no draw that takes another's, and a draw that takes the same meets the
+     /// make in flight and waits for it ([`Main::pipeline`]).
+-    fn later_cell(&self, class: vk::PrimitiveTopology, raster: Raster) -> Arc<Main> {
++    fn later_cell(&self, class: vk::PrimitiveTopology, raster: Raster) -> Result<Arc<Main>, Error> {
+         let mut later = lock(&self.later);
+         if let Some((.., cell)) = (later.iter()).find(|&&(c, r, _)| (c, r) == (class, raster)) {
+-            return Arc::clone(cell);
++            return Ok(Arc::clone(cell));
++        }
++        // All live commands can still refer to old pipeline handles. Bound the
++        // number kept with this content rather than recycling an in-flight handle.
++        if raster.baked.is_some() && later.len() >= 64 {
++            return Err(Error::Unsupported(Gap::Draw { kind: crate::DrawKind::StaticPipelineVariants }));
+         }
+         let cell = Arc::new(Main::default());
+         later.push((class, raster, Arc::clone(&cell)));
+-        cell
++        Ok(cell)
+     }
+ }
+ 
+@@ -2484,10 +2527,11 @@
+         let class = self.class(topology);
+         let polygons = matches!(class, T::TRIANGLE_LIST | T::PATCH_LIST);
+         let raster = Raster {
+-            clamp: raster.clamp,
+             lines: raster.lines && polygons,
+-            positions: raster.positions,
++            ..raster
+         };
++        let class = if raster.baked.is_some() && !self.draws.patches { topology } else { class };
++
+         let inputs = inputs || self.bare.is_none();
+         let (cells, word_cells) = self.cells_of(inputs);
+         let plain = self.found(cells, (class, raster), || {
+@@ -2567,7 +2611,7 @@
+             _ => FirstUse::Raster,
+         };
+         cells
+-            .later_cell(class, raster)
++            .later_cell(class, raster)?
+             .pipeline(counters, site, make)
+     }
+ 
+@@ -2680,7 +2724,7 @@
+                 cells.primary.make_ahead(make).map(drop)
+             }
+             (class, true) if self.named == Some(class) => cells.named.make_ahead(make).map(drop),
+-            _ => cells.later_cell(class, raster).make_ahead(make).map(drop),
++            _ => cells.later_cell(class, raster)?.make_ahead(make).map(drop),
+         }
+     }
+ 
+@@ -2802,11 +2846,17 @@
+         if !fixed.divisors.is_empty() {
+             vertex_input = vertex_input.push_next(&mut divided);
+         }
+-        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
++        let baked = (!core.dynamic_state).then(|| raster.baked.unwrap_or_default());
++        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
++            .topology(topology)
++            .primitive_restart_enable(baked.is_some_and(|state| state.restart));
+         let tessellation = vk::PipelineTessellationStateCreateInfo::default()
+             .patch_control_points(fixed.patch_control_points);
+         // The draw sets its viewports and scissors with their count (`VIEWPORT_WITH_COUNT`).
+-        let viewport = vk::PipelineViewportStateCreateInfo::default();
++        let mut viewport = vk::PipelineViewportStateCreateInfo::default();
++        if let Some(state) = baked {
++            viewport = viewport.viewport_count(state.viewport_count).scissor_count(state.viewport_count);
++        }
+         // `Clamp` keeps what lies past the near and far planes and clamps its depth to the
+         // viewport's range, as Vulkan's depth clamp does (`depthClamp`, Floor); `Lines` draws each
+         // triangle's edges as lines 1 pixel wide (`fillModeNonSolid`, which the encoder asks of
+@@ -2831,8 +2881,13 @@
+         // `RenderCommandEncoder::LINE_NOTE`.
+         let mut line = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
+             .line_rasterization_mode(vk::LineRasterizationModeEXT::BRESENHAM);
+-        let draws_lines = topology == vk::PrimitiveTopology::LINE_LIST || raster.lines;
+-        if draws_lines && !lines_by_device_rule(fixed) {
++        if let Some(state) = baked {
++            rasterization = rasterization.cull_mode(state.cull).front_face(state.front)
++                .depth_bias_enable(state.depth_bias);
++        }
++        let draws_lines = matches!(topology,
++            vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || raster.lines;
++        if draws_lines && core.bresenham_lines && !lines_by_device_rule(fixed) {
+             rasterization = rasterization.push_next(&mut line);
+         }
+         // The private sample mask, which the translator states (`GraphicsState::sample_mask`)
+@@ -2868,7 +2923,15 @@
+         if raster.positions {
+             multisample = multisample.push_next(&mut locations);
+         }
+-        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
++        let mut depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
++        if let Some(state) = baked {
++            let t = state.tests;
++            let face = |f: crate::depth_stencil::Face| vk::StencilOpState::default()
++                .fail_op(f.fail).pass_op(f.pass).depth_fail_op(f.depth_fail).compare_op(f.compare);
++            depth_stencil = depth_stencil.depth_test_enable(t.depth_test)
++                .depth_write_enable(t.depth_write).depth_compare_op(t.depth_compare)
++                .stencil_test_enable(t.stencil).front(face(t.faces[0])).back(face(t.faces[1]));
++        }
+         let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&fixed.blends);
+         if let Some(op) = fixed.logic_op {
+             blend = blend.logic_op_enable(true).logic_op(op);
+@@ -2897,12 +2960,12 @@
+                         | vk::DynamicState::PRIMITIVE_RESTART_ENABLE
+                 ))
+         };
+-        let states: Vec<vk::DynamicState> = (DYNAMIC.iter().copied().filter(assembled))
+-            .chain(
+-                fixed
+-                    .discard
+-                    .then_some(vk::DynamicState::RASTERIZER_DISCARD_ENABLE),
+-            )
++        use vk::DynamicState as D;
++        const BASE_STATES: &[D] = &[D::VIEWPORT, D::SCISSOR, D::STENCIL_COMPARE_MASK,
++            D::STENCIL_WRITE_MASK, D::STENCIL_REFERENCE, D::DEPTH_BIAS, D::BLEND_CONSTANTS];
++        let states = if baked.is_some() { BASE_STATES } else { &DYNAMIC };
++        let states: Vec<vk::DynamicState> = states.iter().copied().filter(assembled)
++            .chain((baked.is_none() && fixed.discard).then_some(D::RASTERIZER_DISCARD_ENABLE))
+             .chain(
+                 raster
+                     .positions
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3732,7 +3732,28 @@
+         // The content's `VkPipeline` of its pass's form (`crate::render_pass`): a pass of the no
+         // inputs form binds no set 3, its pipeline reading every attachment by the copy form.
+         let own_inputs = self.own_inputs();
+-        let pipeline = compiled.pipeline(topology, self.raster, words, own_inputs)?;
++        let mut raster = self.raster;
++        if !self.core.dynamic_state {
++            if bits.is_some() { return gap(DrawKind::StencilOutput); }
++            let mut tests = self.tests;
++            for face in &mut tests.faces {
++                // Masks and references stay dynamic, so they do not multiply variants.
++                face.compare_mask = 0;
++                face.write_mask = 0;
++            }
++            if !tests.stencil {
++                tests.faces = crate::render::BakedState::default().tests.faces;
++            }
++            raster.baked = Some(crate::render::BakedState {
++                viewport_count: self.viewport_count as u32,
++                cull: self.vulkan_cull(),
++                front: self.vulkan_front(),
++                depth_bias: self.biased_for((!mesh).then_some((topology, restart))),
++                restart: !mesh && restart,
++                tests,
++            });
++        }
++        let pipeline = compiled.pipeline(topology, raster, words, own_inputs)?;
+         let discards = compiled.discards();
+         let writes_memory = draws.writes_memory;
+         let planes = draws.planes;
+@@ -4007,7 +4028,7 @@
+                     .cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                 // A discarding pipeline's one dynamic state of its own, which a bind of any other
+                 // pipeline leaves undefined.
+-                if discards {
++                if discards && core.dynamic_state {
+                     core.device.cmd_set_rasterizer_discard_enable(command, true);
+                 }
+             }
+@@ -4041,7 +4062,7 @@
+                 .map_or(&[][..], |(_, bit_draws)| bit_draws.draws());
+             for at in 0..bit_draws.len().max(1) {
+                 if let (Some(draw), Some((offset, _))) = (bit_draws.get(at), &bits) {
+-                    record_tests(device, command, draw.tests, self.recorded, (true, true));
++                    record_tests(device, command, draw.tests, self.recorded, (true, true), true);
+                     self.recorded = Some(draw.tests);
+                     if at == 0 || bit_draws[at - 1].reference != draw.reference {
+                         record_reference(device, command, draw.reference);
+@@ -4933,6 +4954,29 @@
+             );
+     }
+ 
++    fn vulkan_cull(&self) -> vk::CullModeFlags {
++        match self.cull_mode {
++            CullMode::None => vk::CullModeFlags::NONE,
++            CullMode::Front => vk::CullModeFlags::FRONT,
++            CullMode::Back => vk::CullModeFlags::BACK,
++        }
++    }
++
++    fn vulkan_front(&self) -> vk::FrontFace {
++        match self.winding {
++            Winding::Clockwise => vk::FrontFace::CLOCKWISE,
++            Winding::CounterClockwise => vk::FrontFace::COUNTER_CLOCKWISE,
++        }
++    }
++
++    fn biased_for(&self, primitives: Option<(vk::PrimitiveTopology, bool)>) -> bool {
++        let [constant, slope, _] = self.depth_bias;
++        let triangles = primitives.is_none_or(|(topology, _)| !matches!(topology,
++            vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP |
++            vk::PrimitiveTopology::POINT_LIST));
++        triangles && (constant != 0.0 || slope != 0.0)
++    }
++
+     /// Records the dynamic state that changed since the last draw, and the draw's topology and
+     /// primitive restart (`primitives`) where they changed; the scissor empty where the draw is
+     /// `hidden`, and the encoder's again at the next draw that is not. A mesh draw has no
+@@ -4952,7 +4996,8 @@
+         let command = self.command;
+         let dirty = self.dirty;
+         self.dirty = 0;
+-        // SAFETY: the command buffer records; each state is dynamic in every render pipeline.
++        let dynamic_state = self.core.dynamic_state;
++        // SAFETY: the command buffer records. Only record states enabled on this pipeline family.
+         unsafe {
+             // As many scissors as viewports, as Vulkan's with-count states require.
+             let count = self.viewport_count;
+@@ -4965,7 +5010,11 @@
+                         (at.min_depth, at.max_depth) = (0.0, 1.0);
+                     }
+                 }
+-                device.cmd_set_viewport_with_count(command, &viewports[..count]);
++                if dynamic_state {
++                    device.cmd_set_viewport_with_count(command, &viewports[..count]);
++                } else {
++                    device.cmd_set_viewport(command, 0, &viewports[..count]);
++                }
+             }
+             if dirty & VIEWPORT != 0 || hidden != self.hidden {
+                 let mut scissors = [vk::Rect2D::default(); MAX_VIEWPORTS];
+@@ -4974,29 +5023,22 @@
+                         *scissor = rect(self.drawn_through(at));
+                     }
+                 }
+-                device.cmd_set_scissor_with_count(command, &scissors[..count]);
++                if dynamic_state {
++                    device.cmd_set_scissor_with_count(command, &scissors[..count]);
++                } else {
++                    device.cmd_set_scissor(command, 0, &scissors[..count]);
++                }
+                 self.hidden = hidden;
+             }
+-            if dirty & CULL != 0 {
+-                let mode = match self.cull_mode {
+-                    CullMode::None => vk::CullModeFlags::NONE,
+-                    CullMode::Front => vk::CullModeFlags::FRONT,
+-                    CullMode::Back => vk::CullModeFlags::BACK,
+-                };
+-                device.cmd_set_cull_mode(command, mode);
+-            }
+-            if dirty & FRONT != 0 {
+-                let face = match self.winding {
+-                    Winding::Clockwise => vk::FrontFace::CLOCKWISE,
+-                    Winding::CounterClockwise => vk::FrontFace::COUNTER_CLOCKWISE,
+-                };
+-                device.cmd_set_front_face(command, face);
+-            }
+-            // Of the tests, the fields that differ from the ones last recorded; every field
+-            // before the first draw. A draw whose tests are not dirty copies none of them.
++            if dynamic_state && dirty & CULL != 0 {
++                device.cmd_set_cull_mode(command, self.vulkan_cull());
++            }
++            if dynamic_state && dirty & FRONT != 0 {
++                device.cmd_set_front_face(command, self.vulkan_front());
++            }
+             if dirty & (DEPTH | STENCIL) != 0 {
+                 let parts = (dirty & DEPTH != 0, dirty & STENCIL != 0);
+-                record_tests(device, command, self.tests, self.recorded, parts);
++                record_tests(device, command, self.tests, self.recorded, parts, dynamic_state);
+                 self.recorded = Some(self.tests);
+             }
+             if dirty & REFERENCE != 0 {
+@@ -5007,23 +5049,16 @@
+             }
+             // Metal biases triangles alone, where the bias or the slope scale is not zero.
+             let [constant, slope, clamp] = self.depth_bias;
+-            let triangles = primitives.is_none_or(|(topology, _)| {
+-                !matches!(
+-                    topology,
+-                    vk::PrimitiveTopology::LINE_LIST
+-                        | vk::PrimitiveTopology::LINE_STRIP
+-                        | vk::PrimitiveTopology::POINT_LIST
+-                )
+-            });
+-            let biased = triangles && (constant != 0.0 || slope != 0.0);
++            let biased = self.biased_for(primitives);
+             if dirty & BIAS != 0 {
+                 device.cmd_set_depth_bias(command, constant, clamp, slope);
+             }
+-            if dirty & BIAS != 0 || biased != self.biased {
++            if dynamic_state && (dirty & BIAS != 0 || biased != self.biased) {
+                 device.cmd_set_depth_bias_enable(command, biased);
+                 self.biased = biased;
+             }
+-            if let Some((topology, restart)) = primitives.filter(|&p| self.topology != Some(p)) {
++
++            if let Some((topology, restart)) = primitives.filter(|&p| dynamic_state && self.topology != Some(p)) {
+                 device.cmd_set_primitive_topology(command, topology);
+                 device.cmd_set_primitive_restart_enable(command, restart);
+                 self.topology = Some((topology, restart));
+@@ -5271,11 +5306,12 @@
+     t: Tests,
+     was: Option<Tests>,
+     (depth, stencil): (bool, bool),
++    dynamic_state: bool,
+ ) {
+     let both = [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK];
+     // SAFETY: by the caller.
+     unsafe {
+-        if depth {
++        if dynamic_state && depth {
+             if was.is_none_or(|w| w.depth_test != t.depth_test) {
+                 device.cmd_set_depth_test_enable(command, t.depth_test);
+             }
+@@ -5287,14 +5323,14 @@
+             }
+         }
+         if stencil {
+-            if was.is_none_or(|w| w.stencil != t.stencil) {
++            if dynamic_state && was.is_none_or(|w| w.stencil != t.stencil) {
+                 device.cmd_set_stencil_test_enable(command, t.stencil);
+             }
+             for (at, face) in both.iter().enumerate() {
+                 let f = &t.faces[at];
+                 let old = was.map(|w| w.faces[at]);
+                 let ops = |f: &Face| (f.fail, f.pass, f.depth_fail, f.compare);
+-                if old.is_none_or(|o| ops(&o) != ops(f)) {
++                if dynamic_state && old.is_none_or(|o| ops(&o) != ops(f)) {
+                     device.cmd_set_stencil_op(
+                         command,
+                         *face,
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -2183,6 +2183,8 @@
+ #[non_exhaustive]
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum DrawKind {
++    /// The per-content cap on retained static-state pipelines.
++    StaticPipelineVariants,
+     /// The triangle fill mode `Lines` (`setTriangleFillMode:`) on a device without
+     /// `fillModeNonSolid`, which a pipeline's `polygonMode` `LINE` needs.
+     FillMode,

@@ -18,6 +18,25 @@ inline constexpr uint32_t kMagic = 0x4b4c4749;  // "IGLK"
 inline constexpr uint32_t kScalars = 16;
 inline constexpr uint32_t kStructMax = 64 * 1024;
 
+// A cached IOSurface's state page precedes its pixels in surface RAM.
+// The first word is IOSurfaceGetSeed's, the other lives in our private
+// tail after the on-GPU flag. A reader may observe an open writer but
+// must never see a completed write before its pixels have been stored.
+struct SurfaceSeeds {
+  static constexpr uint32_t kState = 0x4000, kLock = 0xc, kUnlock = kState - 4;
+  uint8_t* state;
+  uint32_t* at(uint32_t offset) const { return reinterpret_cast<uint32_t*>(state + offset); }
+  void reset() const {
+    __atomic_store_n(at(kLock), 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(at(kUnlock), 1u, __ATOMIC_SEQ_CST);
+  }
+  uint32_t started() const { return __atomic_load_n(at(kLock), __ATOMIC_SEQ_CST); }
+  uint32_t finished() const { return __atomic_load_n(at(kUnlock), __ATOMIC_SEQ_CST); }
+  void begin() const { __atomic_add_fetch(at(kLock), 1u, __ATOMIC_SEQ_CST); }
+  void end() const { __atomic_add_fetch(at(kUnlock), 1u, __ATOMIC_SEQ_CST); }
+  void gpu_write() const { begin(); end(); }
+};
+
 enum Op : uint32_t {
   // The device, before any client: the reply's bytes are a device record (kernel/gpu.cpp).
   kHello = 1,

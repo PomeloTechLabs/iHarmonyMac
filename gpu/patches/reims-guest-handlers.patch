@@ -1,0 +1,73 @@
+--- a/src/RgfxCommandObjects.mm
++++ b/src/RgfxCommandObjects.mm
+@@ -49,6 +49,27 @@
+  */
+ 
+ #import "RgfxCommandObjects.h"
++#if defined(__arm64e__)
++@protocol MineMetalHandlerFactory
+++ (void *)mineCopyCommandHandler:(const void *)block;
++@end
++
++// Borrow until the caller ABI has been identified. ARC must not send
++// retain/copy to an unpromoted client stack Block. Only a native Block
++// may escape to the handler arrays. The optional registrar is already
++// loaded for mixed clients and does not need to be loaded for the desktop.
++static MTLCommandBufferHandler rgfxCopyHandler(__unsafe_unretained MTLCommandBufferHandler block)
++{
++	Class<MineMetalHandlerFactory> factory = NSClassFromString(@"MineMetalHandlersV1");
++	if (factory) {
++		void *owned = [factory mineCopyCommandHandler:(__bridge const void *)block];
++		if (owned)
++			return (__bridge_transfer MTLCommandBufferHandler)owned;
++	}
++	return [block copy];
++}
++#endif
++
+ #include "RgfxLogOnce.hpp"
+ #import "RgfxBuffer.h"
+ #import "RgfxComputePipelineState.h"
+@@ -3213,26 +3234,36 @@
+ // (rgfxDeliverCompletion:). A handler added after the commit, before or after the buffer
+ // completes, ends the process with Metal's words, as Metal does on the M3 Max, an AMD 5300M and
+ // an Intel 630: so does presentDrawable: after the commit, which adds a scheduled handler.
+-- (void)addCompletedHandler:(MTLCommandBufferHandler)block
++- (void)addCompletedHandler:(__unsafe_unretained MTLCommandBufferHandler)block
+ {
+ 	if (block == nil)
+ 		return;
++#if defined(__arm64e__)
++	MTLCommandBufferHandler handler = rgfxCopyHandler(block);
++#else
++	MTLCommandBufferHandler handler = [block copy];
++#endif
+ 	std::lock_guard<std::mutex> hold(_handlersLock);
+ 	if (_committed)
+ 		RgfxMetalAssertionFailed("-[_MTLCommandBuffer addCompletedHandler:]",
+ 		                         @"Completed handler provided after commit call");
+-	[_completedHandlers addObject:[block copy]];
+-}
+-
+-- (void)addScheduledHandler:(MTLCommandBufferHandler)block
++	[_completedHandlers addObject:handler];
++}
++
++- (void)addScheduledHandler:(__unsafe_unretained MTLCommandBufferHandler)block
+ {
+ 	if (block == nil)
+ 		return;
++#if defined(__arm64e__)
++	MTLCommandBufferHandler handler = rgfxCopyHandler(block);
++#else
++	MTLCommandBufferHandler handler = [block copy];
++#endif
+ 	std::lock_guard<std::mutex> hold(_handlersLock);
+ 	if (_committed)
+ 		RgfxMetalAssertionFailed("-[_MTLCommandBuffer addScheduledHandler:]",
+ 		                         @"Scheduled handler provided after commit call");
+-	[_scheduledHandlers addObject:[block copy]];
++	[_scheduledHandlers addObject:handler];
+ }
+ 
+ // The command-buffer SPI SkyLight's compositor and VideoToolbox call: commits, then waits until

@@ -1,0 +1,126 @@
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -2854,6 +2854,12 @@
+ }
+ 
+ impl CompleteAnswer {
++    /// Sequence from the control ring. For correlating a present with its host reply.
++    #[cfg(target_env = "ohos")]
++    pub fn panel_sequence(&self) -> u64 {
++        self.seqno
++    }
++
+     /// Posts the `COMPLETE` with `status` onto the control completion ring, waiting for nothing,
+     /// on whichever thread gives it: the platform's that run a command buffer's handlers, where a
+     /// drain's or a display hold's answer is given as the buffer completes, hold up every queue's
+--- a/crates/reims-vgpu/src/graphics/present.rs
++++ b/crates/reims-vgpu/src/graphics/present.rs
+@@ -677,12 +677,25 @@
+ }
+ 
+ /// A present's answer, given once with [`RGFX_STATUS_OK`].
++#[cfg(target_env = "ohos")]
++fn trace_panel_frames() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("MINE_PANEL_FRAMES").as_deref() == Some(std::ffi::OsStr::new("1")))
++}
++
++/// An ordered answer to a display request.
+ pub(crate) trait Answer: Send {
++    #[cfg(target_env = "ohos")]
++    fn panel_sequence(&self) -> u64 { 0 }
++
+     /// Gives the answer.
+     fn answer_ok(self);
+ }
+ 
+ impl Answer for PresentAnswer {
++    #[cfg(target_env = "ohos")]
++    fn panel_sequence(&self) -> u64 { PresentAnswer::panel_sequence(self) }
++
+     fn answer_ok(self) {
+         self.answer(RGFX_STATUS_OK);
+     }
+@@ -719,6 +732,8 @@
+ /// A present shown and not yet answered.
+ struct Owed<A> {
+     answer: A,
++    #[cfg(target_env = "ohos")]
++    picked: Option<MonoTime>,
+     /// Whether a window draw has taken it ([`PresentAnswers::drawn`]), for its timing line.
+     taken_by_draw: bool,
+     /// When it was taken, shown, and the first draw that took it let go of what it held, and how.
+@@ -1253,6 +1268,8 @@
+         state.next += 1;
+         state.owed.push_back(Owed {
+             answer,
++            #[cfg(target_env = "ohos")]
++            picked: None,
+             taken_by_draw: false,
+             taken,
+             shown,
+@@ -1287,7 +1304,11 @@
+     /// took, and, until it hands its [`Drawing`] back to [`Self::let_go`], holds the answer of
+     /// every present shown after the latest one now, whose surface it may read.
+     pub(crate) fn drawn(&self) -> Drawing {
++        #[cfg(target_env = "ohos")]
++        let trace = trace_panel_frames();
+         let mut state = self.state.lock();
++        #[cfg(target_env = "ohos")]
++        let picked = trace.then(|| (self.now)());
+         let end = state.next;
+         let mut first = end;
+         for (owed, number) in state.owed.iter_mut().rev().zip((0..end).rev()) {
+@@ -1295,6 +1316,8 @@
+                 break;
+             }
+             owed.taken_by_draw = true;
++            #[cfg(target_env = "ohos")]
++            { owed.picked = picked; }
+             first = number;
+         }
+         let reads = end.checked_sub(1);
+@@ -1355,6 +1378,8 @@
+ 
+     fn send_ready(&self, swap: Option<u64>) {
+         let at = (self.now)();
++        #[cfg(target_env = "ohos")]
++        let mut frames = trace_panel_frames().then(Vec::new);
+         let timed = log::log_enabled!(target: TIMING, log::Level::Debug);
+         let summed = super::summary::on();
+         let mut timings = Vec::new();
+@@ -1401,6 +1426,10 @@
+                             at,
+                         });
+                     }
++                    #[cfg(target_env = "ohos")]
++                    if let Some(records) = &mut frames {
++                        records.push((owed.answer.panel_sequence(), owed.taken.at, owed.shown, owed.picked, owed.drawn));
++                    }
+                     answers.push(owed.answer);
+                 }
+                 number += 1;
+@@ -1417,6 +1446,23 @@
+             answer.answer_ok();
+         }
+         self.state.lock().delivering = false;
++        // Log after delivery, outside the state lock. A refresh may be
++        // concurrent with a draw, so preserve missing or racing events.
++        #[cfg(target_env = "ohos")]
++        if let Some(records) = frames {
++            let via = if swap.is_some() { "swap" } else { "refresh" };
++            for (seq, taken, shown, picked, released) in records {
++                let us = |t: MonoTime| t.saturating_duration_since(taken).as_micros();
++                let offset = |t: Option<MonoTime>| t.map_or_else(|| "-".into(), |s| us(s).to_string());
++                let how = match released {
++                    Some((_, LetGo::Scheduled)) => "scheduled",
++                    Some((_, LetGo::Finished)) => "finished",
++                    None => "pending",
++                };
++                log::info!("OHOS frame gpu seq={seq} show={} pick={} release={} how={how} answer={} via={via}",
++                    us(shown), offset(picked), offset(released.map(|r| r.0)), us(at));
++            }
++        }
+         #[cfg(not(target_env = "ohos"))]
+         let _ = resumed;
+         #[cfg(target_env = "ohos")]

@@ -12,6 +12,8 @@ typedef struct {
     char team[64];
 } ImageNames;
 int image_identity(int fd, const struct stat *before, uint8_t out[20], ImageNames *names);
+int image_identity_slice(int fd, const struct stat *before, uint64_t base, uint64_t length,
+                         uint8_t out[20], ImageNames *names);
 int image_cdhash(int fd, const struct stat *before, uint8_t out[20]);
 #ifdef __cplusplus
 }

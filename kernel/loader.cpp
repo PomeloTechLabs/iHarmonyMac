@@ -2,7 +2,19 @@
 
 #include "loader.h"
 #include "image_cdhash.h"
+#include "host_memory.h"
 #include "native_cache.h"
+#include "mac_cxx.h"
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+#include "mac_fault_trace.h"
+#endif
+#include "mac_tlv.h"
+#include "mac_cache_data.h"
+#include "mac_pressure.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#include "mac_cfstring.h"
 #include <sys/syscall.h>
 #include "isa_compat.h"
 #include <string>
@@ -21,6 +33,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <alloca.h>
 #include <cerrno>
 #include <cstdio>
@@ -35,6 +48,7 @@
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
+#include "mac_reuse.h"
 
 namespace idroid::loader {
 
@@ -78,6 +92,9 @@ bool g_native_block_abi = false;
 std::string g_native_root;
 std::unordered_map<std::string, std::pair<bool, uint64_t>> g_native_files;
 native_cache::Counts g_slides;
+#if defined(__OHOS__) && !defined(NDEBUG)
+cache_data::CacheSurvey cache_survey;
+#endif
 
 void select_native_input(const char* name, char* host) {
   if (g_native_root.empty()) return;
@@ -102,17 +119,32 @@ int g_nwr_maps = 0;
 // keys and fixed guest addresses. Take a single pristine, sealed snapshot
 // before entering dyld. MAP_PRIVATE gives each exec independent dirty pages.
 int g_pac_snapshot = -1;
+uint64_t g_snapshot_ino = 0;
+unsigned g_snapshot_major = 0, g_snapshot_minor = 0;
 bool restore_snapshot() {
   if (g_pac_snapshot < 0) return false;
   for (int i = 0; i < g_nwr_maps; ++i) {
     const auto& m = g_wr_maps[i];
     void* dst = reinterpret_cast<void*>(m.addr);
-    if (mmap(dst, m.size, int(m.init_prot) & 3, MAP_PRIVATE | MAP_FIXED,
+    if (reuse::map(dst, m.size, int(m.init_prot) & 3, MAP_PRIVATE | MAP_FIXED,
              g_pac_snapshot, off_t(m.snapshot_offset)) != dst)
       fatal("remap PAC snapshot: %s", strerror(errno));
     vm::mark(m.addr, m.size, true);
   }
   return true;
+}
+
+// Only for a freshly truncated memfd. Leave complete all-zero host pages
+// sparse. Never discard a page from a snapshot that is already in use.
+size_t fill_snapshot(uint8_t* dst, const uint8_t* src, size_t len) {
+  static constexpr uint8_t zero[4096]{};
+  size_t skipped=0, i=0;
+  for (;len-i>=sizeof zero;i+=sizeof zero) {
+    if (!memcmp(src+i,zero,sizeof zero)) skipped+=sizeof zero;
+    else memcpy(dst+i,src+i,sizeof zero);
+  }
+  if (len>i) memcpy(dst+i,src+i,len-i);
+  return skipped;
 }
 
 void build_snapshot() {
@@ -136,16 +168,47 @@ void build_snapshot() {
     close(fd);
     return;
   }
+  uint64_t skipped=0;
   for (int i = 0; i < g_nwr_maps; ++i) {
     const auto& m = g_wr_maps[i];
-    memcpy(bytes + m.snapshot_offset, reinterpret_cast<const void*>(m.addr), m.size);
+    skipped+=fill_snapshot(bytes+m.snapshot_offset,reinterpret_cast<const uint8_t*>(m.addr),m.size);
   }
   munmap(bytes, size);
+  ILOG(kLoad,"macOS desktop cache sparse KiB=%llu total KiB=%llu",
+       (unsigned long long)(skipped>>10),(unsigned long long)(size>>10));
   constexpr int add_seals = 1033, all_seals = 15;  // SEAL | SHRINK | GROW | WRITE
-  if (fcntl(fd, add_seals, all_seals) == 0) g_pac_snapshot = fcntl(fd, F_DUPFD_CLOEXEC, 1024);
-  if (g_pac_snapshot < 0) ILOG(kLoad, "native PAC snapshot seal/dup errno %d", errno);
+  int sealed;
+  for (unsigned attempt = 0;; ++attempt) {
+    sealed = fcntl(fd, add_seals, all_seals);
+    if (sealed == 0 || attempt >= 4 || (errno != EBUSY && errno != EINTR)) break;
+    usleep(10000u << attempt);
+  }
+  if (sealed == 0) g_pac_snapshot = fcntl(fd, F_DUPFD_CLOEXEC, 1024);
+  if (g_pac_snapshot < 0) ILOG(kLoad, "native PAC snapshot seal=%d errno=%d", sealed, errno);
   close(fd);
-  if (restore_snapshot()) ILOG(kLoad, "native PAC snapshot sealed %llu bytes", (unsigned long long)size);
+  if (restore_snapshot()) {
+    ILOG(kLoad, "native PAC snapshot sealed %llu bytes", (unsigned long long)size);
+    // Some OHOS devices do not return stat information for a memfd.
+    // Record the kernel's identity for our just-mapped private snapshot
+    // before any guest code runs. Compare subsequent VMAs in the same namespace.
+    g_snapshot_ino = 0;
+    if (FILE* maps = fopen("/proc/self/maps", "r")) {
+      char line[512];
+      while (fgets(line, sizeof line, maps)) {
+        unsigned long long begin, end, offset, ino;
+        unsigned maj, min;
+        char perms[5];
+        if (sscanf(line, "%llx-%llx %4s %llx %x:%x %llu", &begin, &end, perms,
+                   &offset, &maj, &min, &ino) != 7 || begin != g_wr_maps[0].addr ||
+            end - begin < g_wr_maps[0].size || perms[3] != 'p' || offset != 0 || !ino) continue;
+        g_snapshot_ino = ino;
+        g_snapshot_major = maj;
+        g_snapshot_minor = min;
+        break;
+      }
+      fclose(maps);
+    }
+  }
 }
 vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
@@ -190,7 +253,7 @@ bool shared_cache_text(uint64_t address, uint64_t length) {
 }
 
 void* copy_executable(uint64_t addr, size_t rounded, int fd, uint64_t offset, size_t bytes, bool shared) {
-  void* mapping = mmap(reinterpret_cast<void*>(addr), rounded, PROT_READ | PROT_WRITE,
+  void* mapping = reuse::map(reinterpret_cast<void*>(addr), rounded, PROT_READ | PROT_WRITE,
                        (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (mapping == MAP_FAILED) return MAP_FAILED;
   auto* dest = static_cast<uint8_t*>(mapping);
@@ -200,7 +263,7 @@ void* copy_executable(uint64_t addr, size_t rounded, int fd, uint64_t offset, si
     if (count < 0 && errno == EINTR) continue;
     if (count <= 0) {
       const int error = count == 0 ? EIO : errno;
-      munmap(mapping, rounded);
+      reuse::unmap(mapping, rounded);
       errno = error;
       return MAP_FAILED;
     }
@@ -378,6 +441,139 @@ void restore_block_abi(const CacheMapping& cm) {
 }
 #endif
 
+#if defined(__OHOS__)
+struct PendingText {
+  uint64_t addr, size, offset;
+  int file_error;
+};
+// Only anonymous, freshly copied, non-executable segments can be in this list.
+// No guest runs until every segment has completed the RW -> RX transition.
+std::vector<PendingText> pending_text;
+std::vector<uint64_t> cache_images;
+uint64_t file_data_bytes{};
+size_t file_data_spans{};
+bool compact_file_data=false;
+bool long_file_data=false;
+#if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+cache_data::SourcePages input_pages;
+bool release_inputs=false;
+#endif
+
+// Start with the unmodified subcache as a read-only file mapping. Only
+// copy the complement of validated data pages into the normal shared
+// cache builder. This runs once, before the first task or any fixups.
+bool map_cache_data(const CacheMapping& cm, int fd, int file_error) {
+  static_assert(cache_data::page==vm::kPage);
+  constexpr size_t limit=cache_data::max_ranges;
+  const auto threshold=long_file_data ? cache_data::long_minimum : cache_data::minimum;
+  if (cache_images.empty() || cm.size<threshold ||
+      file_data_spans>=limit || cm.max_prot!=5) return false;
+  struct stat st{};
+  if ((fcntl(fd,F_GETFL)&O_ACCMODE)!=O_RDONLY ||
+      fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_size<0 ||
+      cm.file_off>uint64_t(st.st_size) || cm.size>uint64_t(st.st_size)-cm.file_off) return false;
+  auto* target=reinterpret_cast<void*>(cm.addr);
+  auto* view=reuse::map(target,cm.size,PROT_READ,MAP_PRIVATE|MAP_FIXED,fd,cm.file_off);
+  if (view==MAP_FAILED) return false;
+  auto spans=cache_data::plan(cache_images,static_cast<const uint8_t*>(view),
+                              cm.addr,cm.file_off,cm.size,threshold,limit);
+  if (compact_file_data) cache_data::keep_large(spans,file_data_spans);
+  if (spans.empty() || spans.size()>limit-file_data_spans) return false;
+  const size_t before=pending_text.size();
+#if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+  // Stage the input views until the last copy succeeds. A fallback needs
+  // the entire file again. Do not advise any retained file-backed span.
+  std::vector<cache_data::SourcePages::View> inputs(release_inputs ? spans.size()+1 : 0);
+#endif
+  uint64_t cursor=0, bytes=0;
+  for (size_t i=0;i<=spans.size();++i) {
+    const uint64_t end=i==spans.size() ? cm.size : spans[i].begin;
+    if (end>cursor) {
+      const auto len=end-cursor;
+#if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+      if (release_inputs)
+        inputs[pending_text.size()-before].open_file(fd,cm.file_off+cursor,len);
+#endif
+      if (copy_executable(cm.addr+cursor,len,fd,cm.file_off+cursor,len,true)==MAP_FAILED) {
+        pending_text.resize(before);
+        return false; // caller replaces the entire view with the original layout
+      }
+      pending_text.push_back({cm.addr+cursor,len,cm.file_off+cursor,file_error});
+    }
+    if (i<spans.size()) {
+      cursor=spans[i].end;
+      bytes+=cursor-end;
+    }
+  }
+  file_data_spans+=spans.size();
+  file_data_bytes+=bytes;
+#if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+  if (release_inputs)
+    for (size_t i=before;i<pending_text.size();++i) input_pages.finish(inputs[i-before]);
+#endif
+  return true;
+}
+
+struct SparseText {
+  long page{};
+  int error{};
+  size_t skipped{}, checked{}, absent{};
+  uint64_t elapsed{};
+  unsigned runs{};
+};
+
+void finish_cache_text(void* r, size_t size, int prot, int file_error, const char* host_path,
+                       uint64_t addr, uint64_t offset, bool share, SparseText* sparse=nullptr) {
+  __builtin___clear_cache(static_cast<char*>(r), static_cast<char*>(r) + size);
+  if (share && sparse && sparse->page>0 && !sparse->error) {
+    timespec before{},after{};
+    clock_gettime(CLOCK_MONOTONIC,&before);
+    sparse->skipped+=pressure::sparse_zeros(r,size,sparse->page,[&](void* p,size_t n) {
+      if (madvise(p,n,MADV_REMOVE)) { sparse->error=errno; return false; }
+      ++sparse->runs;
+#ifndef NDEBUG
+      // mincore checks residency without touching the contents of a hole.
+      unsigned char vec[256];
+      for (size_t pos=0;pos<n;) {
+        const size_t step=std::min<size_t>(n-pos,sizeof vec*sparse->page);
+        if (mincore(static_cast<uint8_t*>(p)+pos,step,vec)) break;
+        for (size_t i=0;i<step/sparse->page;++i)
+          if (!(vec[i]&1)) sparse->absent+=sparse->page;
+        sparse->checked+=step;
+        pos+=step;
+      }
+#endif
+      return true;
+    });
+    clock_gettime(CLOCK_MONOTONIC,&after);
+    sparse->elapsed+=(after.tv_sec-before.tv_sec)*1000000000ll+after.tv_nsec-before.tv_nsec;
+  }
+  if (reuse::protect(r, size, prot) != 0) {
+    const int protection_error = errno;
+    logf("cache %s at %#llx+%#llx offset %#llx prot %d host page %ld: "
+         "file mmap errno %d, %s RX mprotect errno %d",
+         host_path, (unsigned long long)addr, (unsigned long long)size,
+         (unsigned long long)offset, prot, sysconf(_SC_PAGESIZE),
+         file_error, share ? "shared" : "private", protection_error);
+    // Match the native HSL loader's OHOS execution-memory request.
+    // The host kernel still decides whether the RW-to-RX transition is allowed.
+    constexpr int kRequestJitMemory = 0x6a6974;
+    if (prctl(kRequestJitMemory, 0UL, 0UL, 0UL, 0UL) != 0)
+      fatal("OHOS executable memory request failed: %s", strerror(errno));
+    if (reuse::protect(r, size, prot) != 0)
+      fatal("cannot protect copied shared-cache mapping after OHOS request: %s", strerror(errno));
+    ILOG(kLoad, "shared-cache RX granted after OHOS executable memory request");
+  }
+}
+
+bool pending_cache_page(uint64_t page, size_t len) {
+  for (const auto& t : pending_text) {
+    if (page >= t.addr && t.size >= len && page - t.addr <= t.size - len) return true;
+  }
+  return false;
+}
+#endif
+
 void map_cache_file(const char* host_path, bool first) {
   int fd = open(host_path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) fatal("open %s: %s", host_path, strerror(errno));
@@ -397,32 +593,33 @@ void map_cache_file(const char* host_path, bool first) {
     // __TPRO_CONST and __DATA_CONST start read-only; dyld makes them writable with
     // mprotect when it must. TPRO hardware is not there: dyld is told so (no
     // dyld_hw_tpro in apple[]).
-    void* r = mmap(reinterpret_cast<void*>(cm.addr), cm.size, to_host_prot(cm.init_prot),
+    void* r = reuse::map(reinterpret_cast<void*>(cm.addr), cm.size, to_host_prot(cm.init_prot),
                    MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
 #if defined(__OHOS__)
     if (r == MAP_FAILED && (cm.init_prot & 4)) {
       const int file_error = errno;
       const bool share = g_share_cache_text && !(cm.max_prot & 2);
       const int prot = to_host_prot(cm.init_prot);
-      r = copy_executable(cm.addr, cm.size, fd, cm.file_off, cm.size, share);
+      const bool batch=share && !g_native_root.empty() && prot==(PROT_READ|PROT_EXEC) &&
+                       !((cm.addr|cm.size)&(vm::kPage-1));
+      const bool split=batch && g_macos && !first && !cache_images.empty() &&
+                       map_cache_data(cm,fd,file_error);
+#if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+      cache_data::SourcePages::View source;
+      const bool measure=release_inputs && batch && !split;
+      if (measure) source.open_file(fd,cm.file_off,cm.size);
+#endif
+      r = split ? reinterpret_cast<void*>(cm.addr)
+                : copy_executable(cm.addr, cm.size, fd, cm.file_off, cm.size, share);
       if (r != MAP_FAILED) {
+#if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+        if (measure) input_pages.finish(source);
+#endif
         if (g_native_root.empty()) restore_block_abi(cm);
-        __builtin___clear_cache(static_cast<char*>(r), static_cast<char*>(r) + cm.size);
-        if (mprotect(r, cm.size, prot) != 0) {
-          const int protection_error = errno;
-          logf("cache %s at %#llx+%#llx offset %#llx prot %d host page %ld: "
-               "file mmap errno %d, %s RX mprotect errno %d",
-               host_path, (unsigned long long)cm.addr, (unsigned long long)cm.size,
-               (unsigned long long)cm.file_off, prot, sysconf(_SC_PAGESIZE),
-               file_error, share ? "shared" : "private", protection_error);
-          // Match the native HSL loader's OHOS execution-memory request.
-          // The host kernel still decides whether the RW-to-RX transition is allowed.
-          constexpr int kRequestJitMemory = 0x6a6974;
-          if (prctl(kRequestJitMemory, 0UL, 0UL, 0UL, 0UL) != 0)
-            fatal("OHOS executable memory request failed: %s", strerror(errno));
-          if (mprotect(r, cm.size, prot) != 0)
-            fatal("cannot protect copied shared-cache mapping after OHOS request: %s", strerror(errno));
-          ILOG(kLoad, "shared-cache RX granted after OHOS executable memory request");
+        if (batch) {
+          if (!split) pending_text.push_back({cm.addr, cm.size, cm.file_off, file_error});
+        } else {
+          finish_cache_text(r, cm.size, prot, file_error, host_path, cm.addr, cm.file_off, share);
         }
         if (share) g_shared_cache_text.push_back({cm.addr, cm.addr + cm.size});
         ILOG(kLoad, "%s shared-cache code at %#llx", share ? "shared" : "copied",
@@ -431,6 +628,13 @@ void map_cache_file(const char* host_path, bool first) {
     }
 #endif
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+    // Keep the compact layout by default. A split multiplies the
+    // number of mappings across every process spawned by launchd.
+    if (first && g_macos && !g_native_root.empty() && !cm.file_off && (cm.init_prot&1) &&
+        (compact_file_data || getenv("MINE_TEST_CACHE_DATA")))
+      cache_images=cache_data::images(static_cast<const uint8_t*>(r),cm.size);
+#endif
     if (!g_native_root.empty() && !(cm.init_prot & 4) && (cm.max_prot & 2) &&
         !native_cache::rebase(fd, cm.addr, cm.size, cm.file_off, to_host_prot(cm.init_prot), g_slides))
       fatal("invalid native slide mapping %s index %u", host_path, i);
@@ -487,7 +691,7 @@ void make_dynamic_region(const char* guest_dir) {
   if (!g_cache.dynamic_offset || !g_cache.dynamic_size) return;
   uint64_t addr = g_cache.base + g_cache.dynamic_offset;
   uint64_t len = vm::round_up(g_cache.dynamic_size);
-  if (mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
+  if (reuse::map(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
     fatal("dynamic region: %s", strerror(errno));
   vm::mark(addr, len, true);
@@ -507,7 +711,7 @@ void make_dynamic_region(const char* guest_dir) {
   if (len < cache_off + strlen(g_cache_path) + 1)
     fatal("shared cache dynamic region too small");
   strcpy(reinterpret_cast<char*>(p + cache_off), g_cache_path);
-  mprotect(p, len, PROT_READ);
+  reuse::protect(p, len, PROT_READ);
   register_file(g_cache.dev, g_cache.ino, g_cache_path);
 }
 
@@ -591,7 +795,7 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   uint64_t need = pc_table_off + sites.size() * 8;
   if (need > tramp_len || pc_table_off - 4 >= (1ull << 20)) return false;
 
-  void* mem = mmap(reinterpret_cast<void*>(tramp), tramp_len, PROT_READ | PROT_WRITE,
+  void* mem = reuse::map(reinterpret_cast<void*>(tramp), tramp_len, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (mem == MAP_FAILED) return false;
 
@@ -611,7 +815,7 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
       memcpy(dest + 48, &pc, 8);
     }
     __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + tramp_len);
-    if (mprotect(mem, tramp_len, PROT_READ | PROT_EXEC) != 0) return false;
+    if (reuse::protect(mem, tramp_len, PROT_READ | PROT_EXEC) != 0) return false;
     vm::mark(tramp, tramp_len, true);
     return true;
   }
@@ -639,7 +843,7 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
     tw[1] = 0xF9000000u | ((kOffTmp16 / 8) << 10) | (17u << 5) | 16u;  // str x16, [x17, #TH_TMP16]
     tw[2] = 0xD2800000u | (static_cast<uint32_t>(i) << 5) | 16u;  // movz x16, #i
     if (!encode_b(t_addr + 12, tramp, &tw[3])) {
-      munmap(mem, tramp_len);
+      reuse::unmap(mem, tramp_len);
       return false;
     }
     uint64_t ret_pc = sites[i] + 4;
@@ -647,8 +851,8 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   }
 
   __builtin___clear_cache(reinterpret_cast<char*>(tramp), reinterpret_cast<char*>(tramp + tramp_len));
-  if (mprotect(mem, tramp_len, PROT_READ | PROT_EXEC) != 0) {
-    munmap(mem, tramp_len);
+  if (reuse::protect(mem, tramp_len, PROT_READ | PROT_EXEC) != 0) {
+    reuse::unmap(mem, tramp_len);
     return false;
   }
   vm::mark(tramp, tramp_len, true);
@@ -659,8 +863,24 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
   if (patches.empty()) return;
   std::sort(patches.begin(), patches.end());
   uint8_t page_buf[vm::kPage];
+#if defined(__OHOS__)
+  size_t batched = 0;
+#endif
   for (size_t i = 0; i < patches.size();) {
     uint64_t page = vm::round_down(patches[i].first);
+#if defined(__OHOS__)
+    // Patching individual RX pages can split an otherwise contiguous shared mapping
+    // into thousands of VMAs inherited by every fork. Fill the original RW copy.
+    if (pending_cache_page(page, vm::kPage)) {
+      do {
+        const auto& [address, word] = patches[i++];
+        if (address & 3) fatal("unaligned cache instruction");
+        memcpy(reinterpret_cast<void*>(address), &word, sizeof word);
+      } while (i < patches.size() && vm::round_down(patches[i].first) == page);
+      ++batched;
+      continue;
+    }
+#endif
     memcpy(page_buf, reinterpret_cast<const void*>(page), vm::kPage);
     size_t j = i;
     while (j < patches.size() && vm::round_down(patches[j].first) == page) {
@@ -672,6 +892,10 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
       fatal("fast-svc patch page %#llx: %s", (unsigned long long)page, strerror(errno));
     i = j;
   }
+#if defined(__OHOS__)
+  if (!pending_text.empty())
+    ILOG(kLoad, "macOS boot cost: batched %zu code pages across %zu shared segments", batched, pending_text.size());
+#endif
 }
 
 // Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
@@ -768,7 +992,7 @@ void patch_shared_cache_fast_svc() {
         }
       } else if (g_breakpoint_svc) {
         for (auto site : svc_sites) word_patches.emplace_back(site, kGuestSvcBreak);
-        if (tramp && g_tls_svc) mprotect(reinterpret_cast<void*>(tramp), tramp_len, PROT_NONE);
+        if (tramp && g_tls_svc) reuse::protect(reinterpret_cast<void*>(tramp), tramp_len, PROT_NONE);
         ILOG(kLoad, "fast-svc: no trampoline for %s (%zu sites)", name, svc_sites.size());
       }
     }
@@ -802,6 +1026,53 @@ const char* known_path(uint64_t dev, uint64_t ino) {
 }
 
 bool cache_descriptor(int fd) { return fd >= 0 && fd == g_pac_snapshot; }
+#if defined(__OHOS__) && !defined(NDEBUG)
+void sample_cache_residency() {
+  timespec t{};
+  if (clock_gettime(CLOCK_MONOTONIC,&t)) return;
+  cache_data::CacheSurvey::Result s{};
+  if (!cache_survey.step(uint64_t(t.tv_sec)*1000+t.tv_nsec/1000000,s)) return;
+  auto kib=[](uint64_t n) { return static_cast<unsigned long long>(n>>10); };
+  ILOG(kLoad,"macOS cache residency ms=%llu codeKiB=%llu/%llu dataKiB=%llu/%llu failedKiB=%llu/%llu errors=%u errno=%d",
+       (unsigned long long)s.duration,kib(s.resident[0]),kib(s.bytes[0]),kib(s.resident[1]),kib(s.bytes[1]),
+       kib(s.failed[0]),kib(s.failed[1]),s.errors,s.first_error);
+}
+void* account_cache_view(void*) {
+  cache_data::CacheSurvey::View v{};
+  FILE* file=fopen("/proc/self/smaps","re");
+  const char* reason="open";
+  const bool ok=file && cache_survey.account(file,v,&reason);
+  const int error=file ? ferror(file) : errno;
+  if (file) fclose(file);
+  if (!ok) {
+    ILOG(kLoad,"macOS cache view host=%d unavailable io=%d reason=%s",int(getpid()),error,reason);
+    return nullptr;
+  }
+  auto report=[](const char* name,const cache_data::CacheSurvey::Totals& t) {
+    ILOG(kLoad,"macOS cache view host=%d kind=%s sizeKiB=%llu rssKiB=%llu pssKiB=%llu anonKiB=%llu dirtyKiB=%llu",
+         int(getpid()),name,(unsigned long long)t.size,(unsigned long long)t.rss,
+         (unsigned long long)t.pss,(unsigned long long)t.anon,(unsigned long long)t.dirty);
+  };
+  report("code",v.code);
+  report("data",v.data);
+  report("other",v.other);
+  return nullptr;
+}
+#endif
+// A private mapping of our sealed snapshot already supplies copy-on-write.
+// Check the backing object as well as the range and offset. Paths alone
+// cannot distinguish two memfds bearing the same name.
+bool snapshot_mapping(uint64_t addr, uint64_t bytes, uint64_t offset,
+                      unsigned dev_major, unsigned dev_minor, uint64_t inode) {
+  if (g_pac_snapshot < 0 || !bytes || !inode) return false;
+  for (int i = 0; i < g_nwr_maps; ++i) {
+    const auto& m = g_wr_maps[i];
+    if (addr < m.addr || addr - m.addr >= m.size || bytes > m.size - (addr - m.addr) ||
+        offset != m.snapshot_offset + (addr - m.addr)) continue;
+    return g_snapshot_ino == inode && g_snapshot_major == dev_major && g_snapshot_minor == dev_minor;
+  }
+  return false;
+}
 
 void set_native_cache(const char* root) {
   if (!isa_compat::uses_native_pauth() || isa_compat::uses_rewritten_pauth() || !root || !*root)
@@ -845,12 +1116,361 @@ void configure_macos_cache() {
 
 bool macos_profile() { return g_macos; }
 bool native_block_abi() { return g_native_block_abi; }
+// The arm64e system cache receives plain C callbacks from plain arm64
+// applications. Keep an exec-local list of their file-backed text segments.
+// No locks in the reader, which can run on a signal stack.
+
+// Plain ARM64 uses a C function pointer in the first word of a TLV
+// descriptor. The 26B131 arm64e dyld writes its own typed resolver there.
+// Bind only the documented Mach-O TLV section of a plain main executable,
+// after dyld has installed the exact known resolver. Keep dyld's key,
+// offset, lazy initialization and per-thread lifetime unchanged.
+struct MainTlv {
+  uint64_t address;
+  unsigned count, attempts;
+};
+static thread_local MainTlv pending_tlv;
+
+static void remember_tlv(const uint8_t* c, uint32_t size, uint64_t base,
+                         uint64_t file_size, uint64_t slide) {
+  if (size < 72 || memcmp(c + 8, "__DATA", 7) || (rd<uint32_t>(c+60) & 7) != 3) return;
+  const auto count = rd<uint32_t>(c + 64);
+  if (count > (size - 72) / 80 || !vm::range_in_guest(base, file_size)) return;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto* s = c + 72 + i * 80;
+    if ((rd<uint32_t>(s + 64) & 255) != 0x13 || memcmp(s, "__thread_vars", 14) ||
+        memcmp(s + 16, "__DATA", 7)) continue;
+    uint64_t addr = rd<uint64_t>(s + 32), bytes = rd<uint64_t>(s + 40);
+    if (slide > UINT64_MAX - addr || (addr + slide) < base || ((addr + slide) & 7) ||
+        !bytes || bytes % 24 || bytes > 24 * 1024 || bytes > file_size ||
+        addr + slide - base > file_size - bytes) return;
+    pending_tlv = {addr + slide, unsigned(bytes / 24), 0};
+  }
+}
+
+void bind_main_tlv() {
+#if defined(__OHOS__) && defined(__aarch64__)
+  auto& tlv = pending_tlv;
+  if (!tlv.count) return;
+  constexpr uint64_t resolver = 0x180467b08;  // libdyld in the pinned cache
+  if (++tlv.attempts > 4096 || (tlv.attempts == 1 && !shared_cache_text(resolver, 32))) {
+    ILOG(kLoad, "macOS ARM64 TLV unbound count %u", tlv.count);
+    tlv = {};
+    return;
+  }
+  uint64_t expected = resolver;
+  asm volatile(".arch_extension pauth\n paciza %0" : "+r"(expected));
+  // An unrecognized binding is never used or converted. Check all entries
+  // before publishing the plain ABI, including descriptors late in the list.
+  for (unsigned i = 0; i < tlv.count; ++i) {
+    uint64_t value;
+    auto* slot = reinterpret_cast<void*>(tlv.address + i * 24);
+    if (copy_local(&value, slot, 8) != 8 || (value != expected && value != resolver)) return;
+  }
+  unsigned bound = 0;
+  for (; bound < tlv.count; ++bound) {
+    auto* slot = reinterpret_cast<void*>(tlv.address + bound * 24);
+    if (copy_local(slot, &resolver, 8) != 8) break;
+  }
+  ILOG(kLoad, "macOS ARM64 TLV bound %u of %u descriptors at call %u",
+       bound, tlv.count, tlv.attempts);
+  tlv = {};
+#endif
+}
+
+// dyld has already resolved CFConstantStringClassReference by the time
+// it seals __DATA_CONST. Finish the typed data relocation in the private
+// writable mapping, then allow the original read-only transition to proceed.
+static bool cf_enabled;
+static mac_cfstring::LoadedClasses class_images;
+struct CfMapping {
+  mac_cfstring::Section section;
+  uint64_t offset;
+  dev_t dev;
+  ino_t ino;
+  bool mapped, data_mapped;
+};
+// Keep the empty path independent of the emulated TLS arrays. Most
+// mapping threads have no pending image; dyld usually seals one at a time.
+static thread_local uint64_t cf_active;
+static CfMapping& cf_slot(unsigned index) {
+  if (index < 4) {
+    static thread_local CfMapping first[4];
+    return first[index];
+  }
+  static thread_local CfMapping rest[60];
+  return rest[index-4];
+}
+static bool cf_enqueue(const CfMapping& mapping) {
+  const uint64_t free_slots = ~cf_active;
+  if (!free_slots) return false;
+  const unsigned index = __builtin_ctzll(free_slots);
+  cf_slot(index) = mapping;
+  cf_active |= 1ull << index;
+  return true;
+}
+static void cf_remove(unsigned index) {
+  cf_active &= ~(1ull << index);
+  cf_slot(index) = {};
+}
+static void cf_clear() {
+  while (cf_active) cf_remove(__builtin_ctzll(cf_active));
+}
+void track_cf_mapping(uint64_t addr, uint64_t size, int fd, uint64_t offset, bool text) {
+  if (!cf_enabled || !vm::range_in_guest(addr, size)) return;
+  struct stat st{};
+  if (text) {
+    auto s = mac_cfstring::find(reinterpret_cast<void*>(addr), size, addr);
+    if (s.needs_data() && (!vm::range_in_guest(s.data.address,s.data.size) ||
+        (s.data.address < g_cache.base + g_cache.size && s.data.address+s.data.size > g_cache.base)))
+      s.classes = s.categories = s.literal_data = {};
+    if (!s.present() || !vm::range_in_guest(s.segment, s.size) ||
+        (s.segment < g_cache.base + g_cache.size && s.segment+s.size > g_cache.base) ||
+        (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode)))) return;
+    if (cf_enqueue({s, offset+s.segment-s.image, st.st_dev, st.st_ino, fd < 0, fd < 0})) {
+      ILOG(kLoad, "macOS ARM64 CFString image %#llx entries %llu",
+           (unsigned long long)addr, (unsigned long long)s.count);
+      return;
+    }
+  } else {
+    for (uint64_t bits = cf_active; bits; bits &= bits-1) {
+      auto& m = cf_slot(__builtin_ctzll(bits));
+      const auto& s = m.section;
+      const bool literals = !m.mapped && addr == s.segment && size == s.size && offset == m.offset;
+      const bool data = !m.data_mapped && s.needs_data() && addr == s.data.address &&
+                        size == s.data.size && offset == m.offset+(s.data.address-s.segment);
+      if ((literals || data) && fd >= 0 && !fstat(fd, &st) && st.st_dev == m.dev && st.st_ino == m.ino) {
+        m.mapped |= literals;
+        m.data_mapped |= data;
+      }
+    }
+  }
+}
+
+void bind_cfstrings(uint64_t addr, uint64_t size) {
+#if defined(__OHOS__) && defined(__aarch64__)
+  if (!cf_enabled) return;
+  for (uint64_t bits = cf_active; bits; bits &= bits-1) {
+    const unsigned index = __builtin_ctzll(bits);
+    const auto& m = cf_slot(index);
+    if (!m.mapped || m.section.segment != addr || m.section.size != size) continue;
+    const auto s = m.section;
+    const bool data_mapped = m.data_mapped;
+    const bool definitions = data_mapped && s.has_metadata();
+    cf_remove(index);
+    auto read = [](uint64_t src, void* out, size_t bytes) {
+      return copy_local(out, reinterpret_cast<const void*>(src), bytes) == bytes;
+    };
+    auto bind = [](uint64_t slot, uint64_t type) {
+      // clang arm64e's data relocation for the class of a static object.
+      constexpr uint64_t isa = (27361ull << 34) | (1ull << 50) | (1ull << 51);
+      const auto value = native_cache::sign(type, slot, isa);
+      return copy_local(reinterpret_cast<void*>(slot), &value, sizeof value) == sizeof value;
+    };
+    unsigned bound = 0;
+    for (uint64_t i = 0; i < s.count; ++i) {
+      const auto slot = s.address+32*i;
+      auto* dest = reinterpret_cast<void*>(slot);
+      mac_cfstring::Literal v;
+      if (copy_local(&v, dest, sizeof v) != sizeof v) break;
+      if (!mac_cfstring::matches(s, v, data_mapped)) {
+#if !defined(NDEBUG)
+        // Classify rejected compiler records only. No string contents or
+        // application data reads, including when a pointer is out of range.
+        if (bound+8>i && getenv("MINE_TEST_UI_WAITS")) {
+          const char* region=mac_cfstring::Range{s.image,s.text_size}.contains(v.chars,1) ? "text" :
+                             s.constants.contains(v.chars,1) ? "constants" :
+                             mac_cfstring::Range{s.segment,s.size}.contains(v.chars,1) ? "const-segment" :
+                             s.literal_data.contains(v.chars,1) ? "bytes" :
+                             s.data.contains(v.chars,1) ? "data" : "other";
+          ILOG(kLoad, "macOS ARM64 CFString miss host=%d slot_off=%#llx class=%d flags=%#x upper=%d region=%s",
+               getpid(), (unsigned long long)(slot-s.image), int(v.isa==mac_cfstring::class_reference),
+               unsigned(v.flags),int((v.flags>>32)!=0),region);
+        }
+#endif
+        continue;
+      }
+      if (!bind(slot, mac_cfstring::class_reference)) break;
+      ++bound;
+    }
+    if (definitions || s.conformances.size || s.typerefs.size) {
+      auto relocate = [&](uint64_t slot, uint64_t value, uint64_t discriminator) {
+        uint64_t current;
+        if (!read(slot,&current,8) || current != value) return false;
+        // The old SDK method-list implementation slot is the only instruction
+        // relocation here. All class metadata fields use the data key.
+        const auto word = (discriminator << 34) | (1ull << 50) |
+                          (discriminator ? 1ull << 51 : 0);
+        const auto target = native_cache::sign(value, slot, word);
+        return copy_local(reinterpret_cast<void*>(slot),&target,8) == 8;
+      };
+      if (s.conformances.size || s.typerefs.size) {
+        // Sign imported Swift protocols, IndirectTypeDescriptor, and typeref 0x02 slots.
+        const auto in_cache = [&](uint64_t target) {
+          return shared_cache_text(target,24);
+        };
+        const unsigned count=mac_cfstring::bind_swift_metadata(s,read,in_cache,relocate);
+        ILOG(kLoad,"macOS ARM64 CFString Swift metadata %u at %#llx",count,(unsigned long long)s.image);
+      }
+      if (definitions) {
+      if (s.categories.size) {
+        const auto categories=mac_cfstring::bind_categories(s,read,relocate);
+        ILOG(kLoad,"macOS ARM64 Categories %u of %llu at %#llx",categories,
+             (unsigned long long)(s.categories.size/8),(unsigned long long)s.image);
+      }
+      mac_cfstring::ClassStats diag;
+      const auto count = mac_cfstring::bind_classes(s,read,relocate,diag,&class_images);
+      if (diag.imported) ILOG(kLoad,"macOS ARM64 Classes cross-image %u",diag.imported);
+      for (unsigned i=0;i<diag.recorded;++i) {
+        const auto& r=diag.misses[i];
+        ILOG(kLoad,"macOS ARM64 Classes check index=%u reason=%u swift=%u meta=%u root=%x parent=%x mparent=%x",
+             r.index,r.reason,r.swift,r.meta,r.root,r.parent,r.parent_meta);
+      }
+      if (count != s.classes.size/8)
+        ILOG(kLoad, "macOS ARM64 Classes skipped layout=%u methods=%u pair=%u external=%u pending=%u duplicate=%u read=%u write=%u",
+             diag.layout,diag.methods,diag.pair,diag.external,diag.unresolved,diag.duplicate,diag.unreadable,diag.failed);
+      ILOG(kLoad, "macOS ARM64 Classes %u of %llu at %#llx",count,
+           (unsigned long long)(s.classes.size/8),(unsigned long long)s.image);
+      }
+    }
+    const auto objects = mac_cfstring::bind_objects(s, read, bind);
+    if (objects) ILOG(kLoad, "macOS ARM64 constants %u at %#llx",
+                      objects, (unsigned long long)s.image);
+    ILOG(kLoad, "macOS ARM64 CFString bound %u of %llu at %#llx",
+         bound, (unsigned long long)s.count, (unsigned long long)s.image);
+  }
+#endif
+}
+
+static mac_abi::ImageTable<256> application_images;
+static mac_abi::Execution execution;
+
+bool tracks_application_images() { return execution.track(); }
+void application_images_after_fork() {
+  if (execution.track()) application_images.after_fork();
+  if (cf_enabled) class_images.after_fork();
+}
+void track_application_text(uint64_t start, uint64_t bytes) {
+  if (!execution.track() || bytes < 32 || !vm::range_in_guest(start, bytes)) return;
+  application_images.track(reinterpret_cast<const void*>(start), bytes, start);
+}
+void forget_application_text(uint64_t start, uint64_t bytes) {
+  if (cf_enabled) {
+    class_images.forget(start,bytes);
+    for (uint64_t bits = cf_active; bits; bits &= bits-1) {
+      const unsigned index = __builtin_ctzll(bits);
+      const auto& m = cf_slot(index);
+      const auto& s = m.section;
+      if ((start < s.image+s.text_size && s.image < start+bytes) ||
+          (m.mapped && start < s.segment+s.size && s.segment < start+bytes) ||
+          (m.data_mapped && s.needs_data() && start < s.data.address+s.data.size &&
+           s.data.address < start+bytes)) cf_remove(index);
+    }
+  }
+  if (execution.track()) application_images.forget(start,bytes);
+}
+bool application_text(uint64_t pointer) {
+  if (!execution.plain() || !vm::range_in_guest(pointer, 4)) return false;
+  return application_images.lookup(pointer).image.arch == mac_abi::Architecture::Arm64;
+}
+bool arm64_application() { return execution.plain(); }
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW) && defined(NDEBUG)
+static unsigned classify_fault_addr(uint64_t addr) {
+  if (addr < 0x10000ull) return 0;  // null/near-null
+  if ((addr >> 48) != 0) return 7;  // non-canonical / PAC auth failure
+  if (addr < vm::kGuestLo) return 1;  // low invalid
+  for (int i = 0; i < g_nwr_maps; ++i) {
+    const auto& m = g_wr_maps[i];
+    if (addr >= m.addr && addr - m.addr < m.size) return 3;  // wr_cache (.dylddata)
+  }
+  for (const auto& r : g_shared_cache_text) if (addr >= r.lo && addr < r.hi) return 2;  // ro_cache text
+  for (int i = 0; i < g_nro_ranges; ++i) {
+    if (addr >= g_ro_ranges[i].lo && addr < g_ro_ranges[i].hi) return 2;  // ro_cache data_const
+  }
+  if (application_images.lookup(addr).image.arch != mac_abi::Architecture::Unknown) return 4;  // app_text
+  const uint64_t wide = vm::wide_base();
+  if (wide && addr >= wide && addr - wide < vm::kWideSize) return 6;  // wide window
+  if (vm::in_guest(addr)) return 5;  // guest_other (heap/stack/mmap)
+  return 8;  // host address
+}
+void report_preview_fault(const char* path, int pid, uint64_t pc, uint64_t lr, uint64_t fault_addr,
+                          int sig, int code, bool primary) {
+  if (!g_macos || !path || !g_cache.base || pid<=1) return;
+  const char* slash=strrchr(path,'/');
+  if (!slash) return;
+  const std::string_view leaf(slash+1);
+  if (leaf!="com.apple.WebKit.GPU" && leaf!="com.apple.WebKit.WebContent" &&
+      leaf!="com.apple.WebKit.Networking" && leaf!="WeChat" && leaf!="WeChatAppEx" &&
+      leaf!="WeChatAppEx Helper" && leaf!="WeChatAppEx Helper (GPU)" &&
+      leaf!="WeChatAppEx Helper (Renderer)" && leaf!="WeChatAppEx Helper (Plugin)") return;
+  // Guest code is not read here. System workers can run without application
+  // tracking, so consult the published shared-cache ranges independently.
+  const auto locate=[](uint64_t value) {
+    return fault_trace::site(mac_abi::origin(application_images,g_shared_cache_text,value),value,g_cache.base);
+  };
+  const auto at=locate(pc), from=locate(lr>=4 ? lr-4 : 0);
+  const unsigned addr_class = classify_fault_addr(fault_addr);
+  logf("macOS fault site pid=%d tid=%d signal=%d code=%d text=%u word=%u caller=%u callWord=%u addrClass=%u primary=%u",
+       pid,int(gettid()),sig,code,at.kind,at.word,from.kind,from.word,addr_class,unsigned(primary));
+}
+#endif
+#if defined(__OHOS__) && !defined(NDEBUG)
+void report_fault_abi(int pid, uint64_t pc, uint64_t lr, bool stalled, int sig, int code) {
+  if (!execution.track()) return;
+  const auto source = mac_abi::origin(application_images,g_shared_cache_text,pc);
+  const auto image = source.image;
+  auto abi=[](mac_abi::Architecture arch) {
+    return arch == mac_abi::Architecture::Arm64 ? "arm64" :
+           arch == mac_abi::Architecture::Arm64e ? "arm64e" : "unknown";
+  };
+  // Attribute the calling instruction, not the next instruction (which
+  // could already be outside the image). An unrecognized LR stays unknown.
+  const auto site=lr>=4 ? lr-4 : 0;
+  const auto caller=mac_abi::origin(application_images,g_shared_cache_text,site);
+  if (!stalled && sig) {
+    const auto at=fault_trace::site(source,pc,g_cache.base);
+    const auto from=fault_trace::site(caller,site,g_cache.base);
+    logf("macOS fault site pid=%d tid=%d signal=%d code=%d text=%u word=%u caller=%u callWord=%u",
+         pid,int(gettid()),sig,code,at.kind,at.word,from.kind,from.word);
+  }
+  if (stalled && (pc>>48)) {
+    const auto hint=fault_trace::stalled_hint(application_images,g_shared_cache_text,pc,g_cache.base);
+    const auto from=fault_trace::site(caller,site,g_cache.base);
+    logf("macOS ABI stalled hint pid=%d text=%u word=%u caller=%u callWord=%u",
+         pid,hint.kind,hint.word,from.kind,from.word);
+  }
+  if (caller.image.arch==mac_abi::Architecture::Unknown && lr && !stalled) {
+    const auto hint=fault_trace::caller(application_images,g_shared_cache_text,source.header,lr);
+    if (hint.partial)
+      logf("macOS ABI caller hint pid=%d arch=%s same=%d cache=%d offset=%#llx",
+           pid,abi(hint.arch),int(hint.same_image),int(hint.cache),(unsigned long long)hint.offset);
+  }
+  logf("macOS ABI %s pid=%d plain=%d type=%u text=%s cache=%d high=%d caller=%s caller_type=%u caller_cache=%d caller_base=%#llx caller_off=%#llx pc_base=%#llx pc_off=%#llx",
+       stalled ? "stall" : "fault",pid,int(execution.plain()),image.type,abi(image.arch),
+       int(source.cache),int((pc>>48)!=0),
+       abi(caller.image.arch),caller.image.type,int(caller.cache),
+       (unsigned long long)caller.header,(unsigned long long)(caller.header ? site-caller.header : 0),
+       (unsigned long long)source.header,(unsigned long long)(source.header ? pc-source.header : 0));
+}
+#endif
 
 const char* shared_cache_dir() { return g_boot_cache_dir; }
 
 void map_shared_cache(const char* guest_dir) {
 #if defined(__OHOS__)
   g_shared_cache_text.clear();
+  pending_text.clear();
+  cache_images.clear();
+  file_data_bytes=file_data_spans=0;
+#if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+  input_pages={};
+#ifndef NDEBUG
+  cache_survey.cancel();
+#endif
+  release_inputs=g_macos && getenv("MINE_TEST_CACHE_SOURCE");
+  compact_file_data=g_macos && getenv("MINE_TEST_CACHE_COMPACT");
+  long_file_data=compact_file_data && getenv("MINE_TEST_CACHE_LONG");
+#endif
 #endif
   g_nknown = 0;
   g_cache = SharedCache{};
@@ -895,6 +1515,39 @@ void map_shared_cache(const char* guest_dir) {
   }
   if (!g_macos && gpu::present()) restore_metal_compositor();
   patch_shared_cache_fast_svc();
+#if defined(__OHOS__)
+#ifndef NDEBUG
+  if (release_inputs)
+    ILOG(kLoad,"macOS cache source spans=%u errors=%u rc=%d checkedKiB=%llu warmKiB=%llu copiedKiB=%llu advisedKiB=%llu afterKiB=%llu",
+         input_pages.spans,input_pages.errors,input_pages.last_error,
+         (unsigned long long)(input_pages.checked>>10),(unsigned long long)(input_pages.warm>>10),
+         (unsigned long long)(input_pages.copied>>10),(unsigned long long)(input_pages.advised>>10),
+         (unsigned long long)(input_pages.remaining>>10));
+#endif
+  uint64_t unmapped_ptes = 0;
+  SparseText sparse{};
+  if (g_macos) sparse.page=sysconf(_SC_PAGESIZE);
+  for (const auto& t : pending_text) {
+    auto* base = reinterpret_cast<void*>(t.addr);
+    finish_cache_text(base, t.size, PROT_READ | PROT_EXEC,
+                      t.file_error, "native shared cache", t.addr, t.offset, true,&sparse);
+    // The loader touched every page to build this MAP_SHARED object. Drop
+    // its own PTEs, leaving the actual backing and all mapped addresses
+    // intact. Private copies must never receive this advice.
+    if (madvise(base, t.size, MADV_DONTNEED) == 0) unmapped_ptes += t.size;
+  }
+  if (g_macos) ILOG(kLoad,"macOS shared cache file data KiB=%llu ranges=%zu images=%zu",
+                    (unsigned long long)(file_data_bytes>>10),file_data_spans,cache_images.size());
+  cache_images.clear();
+  if (sparse.page>0)
+    ILOG(kLoad,"macOS shared cache sparse KiB=%llu ranges=%u errno=%d ms=%llu checkedKiB=%llu absentKiB=%llu",
+         (unsigned long long)(sparse.skipped>>10),sparse.runs,sparse.error,
+         (unsigned long long)(sparse.elapsed/1000000),(unsigned long long)(sparse.checked>>10),
+         (unsigned long long)(sparse.absent>>10));
+  if (unmapped_ptes)
+    ILOG(kLoad, "macOS boot cost: detached initial shared text mappings for %llu MiB",
+         (unsigned long long)(unmapped_ptes >> 20));
+#endif
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
@@ -931,6 +1584,22 @@ void map_shared_cache(const char* guest_dir) {
       g_cache_ready = true;
     }
   }
+#if defined(__OHOS__)
+  // A desktop can start 200 services. Rebuilding the writable cache on
+  // every exec would cost hundreds of MiB of private pages per process.
+  if (g_macos && !g_native_root.empty() && getenv("MINE_TEST_VIRTUAL_DISPLAY")) {
+    if (!g_cache_ready || g_pac_snapshot < 0)
+      fatal("macOS desktop cache unavailable ready=%d overflow=%d writable=%d", int(g_cache_ready),
+            int(g_cache_overflow), g_nwr_maps);
+    ILOG(kLoad, "macOS desktop cache shared writable=%d", g_nwr_maps);
+#ifndef NDEBUG
+    if (getenv("MINE_TEST_CACHE_SURVEY") &&
+        !cache_survey.publish(pending_text,g_wr_maps,g_nwr_maps))
+      ILOG(kLoad,"macOS cache residency unavailable");
+#endif
+  }
+  pending_text.clear();
+#endif
   ILOG(kLoad, "shared cache base %#llx size %#llx dyld %#llx entry %#llx (ro %d ranges, wr %d maps/%d files)",
        (unsigned long long)g_cache.base, (unsigned long long)g_cache.size,
        (unsigned long long)g_cache.dyld_mh, (unsigned long long)g_cache.dyld_entry,
@@ -944,7 +1613,8 @@ void reset_and_map_shared_cache(const char* guest_dir) {
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino, g_cache_path);
     if (restore_snapshot()) {
-      ILOG(kLoad, "native PAC snapshot reused %d maps", g_nwr_maps);
+      if (log_on(Log::kMissing) || log_on(Log::kTrap))
+        ILOG(kLoad, "native PAC snapshot reused %d maps", g_nwr_maps);
       return;
     }
     for (int f = 0; f < g_nwr_files; ++f) {
@@ -953,7 +1623,7 @@ void reset_and_map_shared_cache(const char* guest_dir) {
       for (int m = 0; m < g_nwr_maps; ++m) {
         if (g_wr_maps[m].file_idx != f) continue;
         const WrMap& wm = g_wr_maps[m];
-        void* r = mmap(reinterpret_cast<void*>(wm.addr), wm.size, to_host_prot(wm.init_prot),
+        void* r = reuse::map(reinterpret_cast<void*>(wm.addr), wm.size, to_host_prot(wm.init_prot),
                        MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(wm.file_off));
         if (r == MAP_FAILED)
           fatal("remap %s @%#llx: %s", g_wr_files[f], (unsigned long long)wm.addr, strerror(errno));
@@ -976,27 +1646,131 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
-void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+// Scan a cache line at a time. In dyld, record SVC indices during this
+// same pass, then inspect their successors after all TLS edits are done.
+static void scan_text(uint64_t addr, uint64_t len, std::vector<uint64_t>* svc) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
   auto* w = reinterpret_cast<uint32_t*>(addr);
   uint64_t n = len / 4, hits = 0;
-  for (uint64_t i = 0; i < n; ++i) {
-    if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
-      w[i] = 0xAA1203E0u | (w[i] & 31);
-      ++hits;
-    } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
-      w[i] = kMovFromXzr | (w[i] & 31);
-      ++hits;
+  for (uint64_t i = 0; i < n;) {
+    const uint64_t end = i + std::min<uint64_t>(16, n-i);
+#if defined(__aarch64__)
+    if (end-i == 16) {
+      uint32x4_t any = vdupq_n_u32(0);
+      for (int part = 0; part < 16; part += 4) {
+        const auto words = vld1q_u32(w+i+part);
+        const auto tls = vandq_u32(words, vdupq_n_u32(0xffffffc0u));
+        any = vorrq_u32(any, vceqq_u32(tls, vdupq_n_u32(kMrsTpidrEl0)));
+        if (svc) any = vorrq_u32(any, vceqq_u32(words, vdupq_n_u32(kSvcInsn)));
+      }
+      if (!vmaxvq_u32(any)) { i = end; continue; }
+    }
+#endif
+    for (; i < end; ++i) {
+      if (svc && w[i] == kSvcInsn) svc->push_back(i);
+      if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
+        w[i] = 0xAA1203E0u | (w[i] & 31);
+        ++hits;
+      } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
+        w[i] = kMovFromXzr | (w[i] & 31);
+        ++hits;
+      }
     }
   }
   if (hits) {
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+    // Both callers publish the entire code range after all edits, just before RX.
     ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
   }
 }
 
-static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+  scan_text(addr, len, nullptr);
+}
+
+static void select_imports(void* image, size_t bytes, int fd, uint64_t offset, uint64_t length,
+                           bool library, mac_abi::Imports plan) {
+  const bool methods = plan.strings && path::has_objc_runtime();
+  auto deps = mac_tlv::dependencies(image, bytes, fd, offset, length, plan.tlv,
+                                    plan.callbacks, library, methods,
+                                    methods && path::has_notification_runtime(),
+                                    plan.strings && path::has_source_runtime(),
+                                    methods && path::has_monitor_runtime(),
+                                    plan.callbacks && path::has_video_runtime(), false,
+                                    plan.callbacks && path::has_audio_runtime());
+  if (deps.audio) {
+    memcpy(deps.audio, mac_tlv::audio_runtime, sizeof(mac_tlv::audio_runtime));
+    ILOG(kLoad, "macOS ARM64 AudioUnit callback for guest %s", library ? "library" : "program");
+  }
+  if (deps.audio_device) {
+    memcpy(deps.audio_device, mac_tlv::device_runtime, sizeof(mac_tlv::device_runtime));
+    ILOG(kLoad, "macOS ARM64 CoreAudio callback for guest %s", library ? "library" : "program");
+  }
+  if (deps.video) {
+    memcpy(deps.video, mac_tlv::video_runtime, sizeof(mac_tlv::video_runtime));
+    ILOG(kLoad, "macOS ARM64 VideoToolbox callback for guest %s", library ? "library" : "program");
+  }
+  if (deps.monitor) {
+    memcpy(deps.monitor, mac_tlv::path_runtime, sizeof(mac_tlv::path_runtime));
+    ILOG(kLoad, "macOS ARM64 Connection monitor for guest %s at %p", library ? "library" : "program", image);
+  }
+  if (deps.sources) {
+    memcpy(deps.sources, mac_tlv::cf_runtime, sizeof(mac_tlv::cf_runtime));
+    ILOG(kLoad, "macOS ARM64 CF sources for guest %s at %p", library ? "library" : "program", image);
+  }
+  if (deps.system) {
+    memcpy(deps.system, mac_tlv::runtime, sizeof(mac_tlv::runtime));
+    if (library) ILOG(kLoad, "macOS ARM64 callbacks for guest library at %p", image);
+    else ILOG(kLoad, "macOS ARM64 TLV/callback runtime for guest program");
+  }
+  if (deps.notifications) {
+    memcpy(deps.methods, mac_tlv::notice_runtime, sizeof(mac_tlv::notice_runtime));
+    ILOG(kLoad, "macOS ARM64 Center notifications for guest %s at %p", library ? "library" : "program", image);
+  } else if (deps.methods) {
+    memcpy(deps.methods, mac_tlv::method_runtime, sizeof(mac_tlv::method_runtime));
+    ILOG(kLoad, "macOS ARM64 Class methods for guest %s at %p", library ? "library" : "program", image);
+  }
+}
+
+static void select_image_abi(void* image, size_t bytes, int fd, uint64_t offset, uint64_t available,
+                             bool main, const mac_abi::Execution& selected) {
+  const auto plan = selected.plan(mac_abi::identify(image,bytes),main);
+  if ((plan.tlv || plan.callbacks) && path::has_tlv_runtime())
+    select_imports(image, bytes, fd, offset, available, !main, plan);
+  if (plan.native_video && path::has_video_runtime() &&
+      mac_tlv::select_native_video(image, bytes, fd, offset, available))
+    ILOG(kLoad, "macOS ARM64e VideoToolbox defaults for guest program");
+  if (plan.cxx && mac_cxx::select_runtime(image, bytes, main, path::has_cxx_runtime()))
+    ILOG(kLoad, "macOS ARM64 C++ dependency for guest %s", main ? "program" : "library");
+}
+
+void select_library_abi(void* image, size_t bytes, int fd, uint64_t offset, uint64_t available) {
+#if defined(__OHOS__) && !defined(NDEBUG)
+  const auto source = mac_abi::identify(image, bytes);
+  if (getenv("MINE_TEST_UI_WAITS") && execution.plain() &&
+      source.arch != mac_abi::Architecture::Unknown && (source.type == 6 || source.type == 8)) {
+    static std::atomic<unsigned> reports{};
+    if (reports.load(std::memory_order_relaxed) < 256 && reports.fetch_add(1, std::memory_order_relaxed) < 256) {
+      const int saved = errno;
+      char link[48], filename[path::kMax];
+      snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+      const auto count = readlink(link, filename, sizeof filename - 1);
+      if (count > 0 && count < ssize_t(sizeof filename - 1)) {
+        filename[count] = '\0';
+        const char* leaf = strrchr(filename, '/');
+        ILOG(kLoad, "macOS ABI image host=%d base=%p arch=%s file=%.160s", getpid(), image,
+             source.arch == mac_abi::Architecture::Arm64 ? "arm64" : "arm64e", leaf ? leaf + 1 : filename);
+      }
+      errno = saved;
+    }
+  }
+#endif
+  if (execution.adapt_libraries())
+    select_image_abi(image, bytes, fd, offset, available, false, execution);
+}
+
+static int map_macho(const char* guest_path, uint32_t filetype, Image* out,
+                     const mac_arch::Preferences& prefs = {}, mac_abi::Policy policy = {}) {
   char host[path::kMax];
   if (int e = path::resolve(guest_path, true, host)) return e;
   if (filetype == 7 && !path::image_guest_path(host)) select_native_input("dyld", host);
@@ -1005,14 +1779,36 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   struct stat st;
   if (fstat(fd, &st) != 0) { close(fd); return 8; }
   uint8_t hdr[32];
-  if (pread(fd, hdr, 32, 0) != 32 || rd<uint32_t>(hdr) != 0xFEEDFACF ||
+  uint64_t base = 0, length = st.st_size;
+  if (pread(fd, hdr, 32, 0) != 32) { close(fd); return 8; }
+  if (g_macos && filetype == 2) {
+    mac_arch::Slice slice{};
+    if (int e = mac_arch::select_slice(fd, length, prefs, hdr, slice)) { close(fd); return e; }
+    base = slice.base;
+    length = slice.length;
+    if (base) ILOG(kLoad, "macOS universal ARM64 %s offset %llu", guest_path, (unsigned long long)base);
+  }
+  if (rd<uint32_t>(hdr) != 0xFEEDFACF ||
       rd<uint32_t>(hdr + 4) != 0x0100000C || rd<uint32_t>(hdr + 12) != filetype) {
     close(fd);
     return 8;  // ENOEXEC
   }
   uint32_t ncmds = rd<uint32_t>(hdr + 16), sizeofcmds = rd<uint32_t>(hdr + 20);
-  uint8_t* cmds = static_cast<uint8_t*>(alloca(sizeofcmds));
-  if (pread(fd, cmds, sizeofcmds, 32) != static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
+  if (sizeofcmds > length - 32 || sizeofcmds > (1u << 22) || ncmds > sizeofcmds / 8) {
+    close(fd); return 8;
+  }
+  std::vector<uint8_t> buffer(sizeofcmds);
+  uint8_t* cmds = buffer.data();
+  if (pread(fd, cmds, sizeofcmds, base + 32) != static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
+  for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
+    if (off > sizeofcmds - 8) { close(fd); return 8; }
+    uint32_t cmd = rd<uint32_t>(cmds + off), size = rd<uint32_t>(cmds + off + 4);
+    if (size < 8 || size > sizeofcmds - off || (cmd == 0x19 && size < 72) ||
+        (cmd == 5 && size < 280)) { close(fd); return 8; }
+    off += size;
+  }
+  out->execution = g_macos && filetype==2
+      ? mac_abi::Execution(mac_abi::identify(hdr,sizeof hdr),policy) : mac_abi::Execution{};
   uint64_t mh = 0, entry = 0, main_offset = 0;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
@@ -1048,19 +1844,27 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       uint64_t fileoff = rd<uint64_t>(c + 40), filesize = rd<uint64_t>(c + 48);
       uint32_t initprot = rd<uint32_t>(c + 60);
       if (vmsize && vmaddr >= vm::kGuestLo) {
-        if (!vm::range_in_guest(vmaddr, vmsize)) { close(fd); return 8; }
+        if (!vm::range_in_guest(vmaddr, vmsize) || fileoff > length ||
+            filesize > length - fileoff || filesize > vmsize) { close(fd); return 8; }
+        // Use the selected slice for both ARM64_ALL and ARM64_V8.
+        if (out->execution.plain() && !g_native_root.empty())
+          remember_tlv(c, size, vmaddr, filesize, slide);
         uint64_t mapped = 0;
         if (filesize) {
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
+          // A complete data mapping requires no initialization. Keep read-only
+          // segments read-only and avoid redundant mprotect on writable data.
+          // A partial last page still needs a private, writable zero-fill.
+          const bool finalize = (initprot & 4) || (mapped > filesize && !(prot & PROT_WRITE));
           void* r;
 #if defined(__OHOS__)
           if (initprot & 4)
-            r = copy_executable(vmaddr, mapped, fd, fileoff, filesize);
+            r = copy_executable(vmaddr, mapped, fd, base + fileoff, filesize);
           else
 #endif
-            r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
-                     MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(fileoff));
+            r = reuse::map(reinterpret_cast<void*>(vmaddr), mapped, finalize ? prot | PROT_WRITE : prot,
+                     MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(base + fileoff));
           if (r == MAP_FAILED) {
             const int error = errno;
             logf("map %s %s: %s", guest_path, name, strerror(error));
@@ -1069,14 +1873,17 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
-            if ((g_fast_svc || g_breakpoint_svc) && filetype == 7 && dyld_tramp) {
+            if (filetype == 2 && fileoff == 0)
+              select_image_abi(r, filesize, fd, base, length, true, out->execution);
+            const bool scan_svc = (g_fast_svc || g_breakpoint_svc) && filetype == 7 && dyld_tramp;
+            std::vector<uint64_t> candidates;
+            scan_text(vmaddr, filesize, scan_svc ? &candidates : nullptr);
+            if (scan_svc) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);
               uint64_t nw = filesize / 4;
               std::vector<uint64_t> sites;
-              for (uint64_t k = 0; k < nw; ++k) {
-                if (w[k] != kSvcInsn) continue;
+              for (uint64_t k : candidates) {
                 if (g_fast_svc && !g_tls_svc && k + 1 < nw && is_safe_svc_next(w[k + 1]))
                   sites.push_back(vmaddr + k * 4);
                 else if (g_breakpoint_svc)
@@ -1091,8 +1898,6 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                     *reinterpret_cast<uint32_t*>(sites[k]) = b_insn;
                   }
                 }
-                __builtin___clear_cache(reinterpret_cast<char*>(vmaddr),
-                                        reinterpret_cast<char*>(vmaddr + filesize));
                 ILOG(kLoad, "fast-svc: patched %zu svc sites in dyld @%#llx", sites.size(),
                      (unsigned long long)dyld_tramp);
                 dyld_tramp = 0;  // consumed
@@ -1101,16 +1906,16 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           }
           if (initprot & 4)
             __builtin___clear_cache(static_cast<char*>(r), static_cast<char*>(r) + mapped);
-          if (mprotect(r, mapped, prot) != 0) {
+          if (finalize && reuse::protect(r, mapped, prot) != 0) {
             const int error = errno;
             logf("protect %s %s: %s", guest_path, name, strerror(error));
             close(fd);
             return darwin::err(error);
           }
-          if (fileoff == 0) mh = vmaddr;
+          if (fileoff == 0) { mh = vmaddr; out->text_size = (initprot & 4) ? filesize : 0; }
         }
         if (vmsize > mapped) {
-          void* r = mmap(reinterpret_cast<void*>(vmaddr + mapped), vmsize - mapped,
+          void* r = reuse::map(reinterpret_cast<void*>(vmaddr + mapped), vmsize - mapped,
                          to_host_prot(initprot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
         }
@@ -1124,10 +1929,10 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   // Bind the digest to the file descriptor of this exec, not a later
   // lookup of the same pathname. Never publish a hash for modified pages.
   if (mh && filetype == 2 && g_macos)
-    out->has_cdhash = image_identity(fd, &st, out->cdhash, &out->names);
+    out->has_cdhash = image_identity_slice(fd, &st, base, length, out->cdhash, &out->names);
   close(fd);
   if (!mh) return 8;
-  if (!entry && main_offset && main_offset < static_cast<uint64_t>(st.st_size) &&
+  if (!entry && main_offset && main_offset < length &&
       vm::range_in_guest(mh, main_offset + 4))
     entry = mh + main_offset;
   out->mh = mh;
@@ -1139,7 +1944,30 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   return 0;
 }
 
-int map_executable(const char* guest_path, Image* out) { return map_macho(guest_path, 2, out); }
+int map_executable(const char* guest_path, Image* out, mac_abi::Policy policy,
+                   const mac_arch::Preferences& prefs) {
+  execution = {};
+  if (cf_enabled) {
+    class_images.reset();
+    cf_clear();
+  }
+  cf_enabled = false;
+  application_images.reset();
+  pending_tlv = {};
+  const int result = map_macho(guest_path, 2, out, prefs, policy);
+  if (!result) execution = out->execution;
+  if (execution.track()) track_application_text(out->mh, out->text_size);
+#if defined(__OHOS__) && defined(__aarch64__)
+  constexpr uint8_t cache_id[] = {0xc2,0x08,0xf2,0xeb,0x29,0xb0,0x3d,0x9e,
+                                  0xba,0x56,0x45,0xfd,0x90,0xe3,0x7b,0x16};
+  if (execution.adapt_strings() && !g_native_root.empty() &&
+      !memcmp(g_cache.uuid, cache_id, sizeof cache_id) && (getauxval(AT_HWCAP) & HWCAP_PACA)) {
+    cf_enabled = true;
+    track_cf_mapping(out->mh, out->text_size, -1, 0, true);
+  }
+#endif
+  return result;
+}
 int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_path, 7, out); }
 
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
@@ -1150,7 +1978,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   uint64_t lo = kTop - kSize;
   if (!vm::is_free(lo - vm::kPage, kSize + vm::kPage)) fatal("stack range taken");
   vm::mark(lo - vm::kPage, kSize + vm::kPage, true);  // guard page stays PROT_NONE
-  if (mmap(reinterpret_cast<void*>(lo), kSize, PROT_READ | PROT_WRITE,
+  if (reuse::map(reinterpret_cast<void*>(lo), kSize, PROT_READ | PROT_WRITE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
     fatal("stack: %s", strerror(errno));
   *stack_lo = lo;
@@ -1160,7 +1988,8 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   getrandom(rnd, sizeof rnd, 0);
   char apple[12][160];
   int napple = 0;
-  snprintf(apple[napple++], 160, "executable_path=%s", guest_path);
+  // executable_path is variable length. Push it directly onto the guest
+  // stack below, without the 160-byte limit on scalar apple entries.
   snprintf(apple[napple++], 160, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);
   snprintf(apple[napple++], 160, "main_stack=0x%llx,0x%llx,0x%llx,0x%llx",
            (unsigned long long)kTop, (unsigned long long)kSize, (unsigned long long)lo, 0ull);
@@ -1181,7 +2010,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
     snprintf(apple[napple++], 160, "executable_cdhash=%040llx", 0ull);
   }
   snprintf(apple[napple++], 160, "executable_boothash=%040llx", 0ull);
-  snprintf(apple[napple++], 160, "arm64e_abi=os");
+  if (!g_macos || exe.execution.native()) snprintf(apple[napple++], 160, "arm64e_abi=os");
   snprintf(apple[napple++], 160, "th_port=0x%x", main_thread_port);
   snprintf(apple[napple++], 160, "stack_guard=0x%llx", (unsigned long long)(rnd[1] & ~0xFFull));
   snprintf(apple[napple++], 160, "malloc_entropy=0x%llx,0x%llx", (unsigned long long)rnd[2],
@@ -1198,7 +2027,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
     memcpy(reinterpret_cast<void*>(sp), s, n);
     return sp;
   };
-  uint64_t* ptrs = static_cast<uint64_t*>(alloca(sizeof(uint64_t) * (argc + nenv + napple + 8)));
+  uint64_t* ptrs = static_cast<uint64_t*>(alloca(sizeof(uint64_t) * (argc + nenv + napple + 1 + 8)));
   int np = 0;
   ptrs[np++] = exe.mh;
   ptrs[np++] = static_cast<uint64_t>(argc);
@@ -1206,6 +2035,11 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   ptrs[np++] = 0;
   for (int i = 0; i < nenv; ++i) ptrs[np++] = push_str(envp[i]);
   ptrs[np++] = 0;
+  constexpr char prefix[] = "executable_path=";
+  push_str(guest_path);
+  sp -= sizeof(prefix) - 1;
+  memcpy(reinterpret_cast<void*>(sp), prefix, sizeof(prefix) - 1);
+  ptrs[np++] = sp;
   for (int i = 0; i < napple; ++i) ptrs[np++] = push_str(apple[i]);
   ptrs[np++] = 0;
   sp &= ~15ull;

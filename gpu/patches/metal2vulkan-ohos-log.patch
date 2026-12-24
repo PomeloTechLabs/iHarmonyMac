@@ -1,0 +1,12 @@
+--- a/crates/metal2vulkan-runtime/Cargo.toml
++++ b/crates/metal2vulkan-runtime/Cargo.toml
+@@ -31,6 +31,9 @@
+ [target.'cfg(unix)'.dependencies]
+ libc.workspace = true
+ 
++[target.'cfg(target_env = "ohos")'.dependencies]
++log = "0.4"
++
+ # The same on Windows: the performance counter and `GetCurrentThreadId`.
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { workspace = true, features = ["Win32_System_Performance", "Win32_System_Threading"] }

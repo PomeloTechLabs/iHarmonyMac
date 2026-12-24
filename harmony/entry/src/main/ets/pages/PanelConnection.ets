@@ -1,10 +1,12 @@
 import { socket } from '@kit.NetworkKit';
 
 const FRAME = 0x42464449;
+const BGRA_FRAME = 0x47424449; // IDBG. IDRW packets inherit the baseline format.
 const POWER = 0x57504449;
 const TOUCH = 0x43544449;
 const HEADER = 16;
 const ROWS = 0x57524449;
+const NATIVE = 0x57484449;
 const MAX_SIDE = 4096;
 
 // Harmony InputKit key codes -> USB HID Keyboard/Keypad usages.
@@ -13,7 +15,18 @@ export function keyboardUsage(code: number): number {
   if (code >= 2017 && code <= 2042) { return 4 + code - 2017; } // A-Z
   if (code >= 2001 && code <= 2009) { return 30 + code - 2001; } // 1-9
   if (code >= 2090 && code <= 2101) { return 58 + code - 2090; } // F1-F12
+  if (code >= 2104 && code <= 2112) { return 89 + code - 2104; }
   switch (code) {
+    case 2102: return 83;
+    case 2118: return 133;
+    case 2103: return 98; // numpad 0
+    case 2113: return 84;
+    case 2114: return 85;
+    case 2115: return 86;
+    case 2116: return 87;
+    case 2117: return 99;
+    case 2119: return 88;
+    case 2120: return 103;
     case 2000: return 39;
     case 2012: return 82;
     case 2013: return 81;
@@ -62,7 +75,11 @@ export class PanelFrame {
   top: number;
   bottom: number;
 
-  constructor(width: number, height: number, sequence: number, pixels: ArrayBuffer, top: number, count: number) {
+  readonly bgra: boolean;
+
+  constructor(width: number, height: number, sequence: number, pixels: ArrayBuffer, top: number, count: number,
+    bgra: boolean = false) {
+    this.bgra = bgra;
     this.top = top;
     this.bottom = top + count;
     this.width = width;
@@ -74,7 +91,7 @@ export class PanelFrame {
   // A dropped frame and the last front buffer both have rows that may
   // still be missing from the next back buffer.
   include(older: PanelFrame): void {
-    if (this.width !== older.width || this.height !== older.height) {
+    if (this.width !== older.width || this.height !== older.height || this.bgra !== older.bgra) {
       this.top = 0;
       this.bottom = this.height;
     } else {
@@ -94,6 +111,8 @@ export class PanelConnection {
   private offset: number = 0;
   private pixels?: ArrayBuffer;
   private baseline?: ArrayBuffer;
+  private released: boolean = false;
+  private bgra: boolean = false;
   private rowStart: number = 0;
   private rowBytes: number = 0;
   private width: number = 0;
@@ -104,7 +123,10 @@ export class PanelConnection {
   private readonly onFrame: (frame: PanelFrame) => void;
   private readonly onPower: (on: boolean) => void;
 
-  constructor(onFrame: (frame: PanelFrame) => void, onPower: (on: boolean) => void) {
+  private readonly onNative?: () => void;
+
+  constructor(onFrame: (frame: PanelFrame) => void, onPower: (on: boolean) => void, onNative?: () => void) {
+    this.onNative = onNative;
     this.onFrame = onFrame;
     this.onPower = onPower;
   }
@@ -138,10 +160,9 @@ export class PanelConnection {
       await connection.connect({ address: { address: '127.0.0.1', port: 27042, family: 1 }, timeout: 1500 });
       if (this.connection === connection) {
         this.ready = true;
-        // IDNP with a zero first word continues receiving every picture.
-        // Only opt in on macOS. An older host ignores the extension.
+        // Mode 2 requests native window notices and normal BGRA fallback.
         if (AppStorage.get<boolean>('iHarmonyMacOS')) {
-          this.sendPosition(0x504e4449, 0, ROWS, 0, 0);
+          this.sendPosition(0x504e4449, this.onNative ? 2 : 0, BGRA_FRAME, 0, 0);
         }
       }
     } catch (_) {
@@ -157,6 +178,7 @@ export class PanelConnection {
     this.offset = 0;
     this.pixels = undefined;
     this.baseline = undefined;
+    this.released = false;
     this.rowStart = this.rowBytes = 0;
     this.sends = Promise.resolve();
     connection.off('message');
@@ -166,7 +188,13 @@ export class PanelConnection {
     if (this.active) { this.retry = setTimeout(() => { void this.connect(); }, 750); }
   }
 
-  // The panel protocol has 16-byte headers followed by RGBA payloads.
+  // A baseline is reusable only once its PixelMap write has completed.
+  // This also covers concurrent reads while a newer packet is fragmented.
+  releaseFrame(frame: PanelFrame): void {
+    if (this.baseline === frame.pixels) { this.released = true; }
+  }
+
+  // The panel protocol has 16-byte headers followed by RGBA or BGRA payloads.
   private receive(message: ArrayBuffer): boolean {
     const chunk = new Uint8Array(message);
     let pos = 0;
@@ -182,13 +210,21 @@ export class PanelConnection {
       if (pixels) {
         this.pixels = undefined;
         this.baseline = pixels;
+        this.released = false;
         const stride = this.width * 4;
         this.onFrame(new PanelFrame(this.width, this.height, this.sequence, pixels,
-          this.rowStart / stride, this.rowBytes / stride));
+          this.rowStart / stride, this.rowBytes / stride, this.bgra));
         continue;
       }
       const header = new DataView(target.buffer);
       const magic = header.getUint32(0, true);
+      if (magic === NATIVE) {
+        if (!this.onNative) { return false; }
+        this.baseline = undefined;
+        this.released = false;
+        this.onNative();
+        continue;
+      }
       if (magic === POWER) {
         this.onPower(header.getUint32(4, true) !== 0);
         continue;
@@ -201,20 +237,26 @@ export class PanelConnection {
         this.sequence = header.getUint32(12, true);
         this.rowStart = top * this.width * 4;
         this.rowBytes = count * this.width * 4;
-        // The previous frame may still be in createPixelMap asynchronously.
-        this.pixels = base.slice(0);
+        // Keep pending and in-flight frames immutable. Otherwise update the
+        // previous image in place instead of copying 9.4 MiB per row packet.
+        this.pixels = this.released ? base : base.slice(0);
         continue;
       }
       this.width = header.getUint32(4, true);
       this.height = header.getUint32(8, true);
       this.sequence = header.getUint32(12, true);
-      if (magic !== FRAME || this.width === 0 || this.width > MAX_SIDE ||
+      this.bgra = magic === BGRA_FRAME;
+      if ((!this.bgra && magic !== FRAME) || this.width === 0 || this.width > MAX_SIDE ||
         this.height === 0 || this.height > MAX_SIDE) { return false; }
       this.rowStart = 0;
       this.rowBytes = this.width * this.height * 4;
       this.pixels = new ArrayBuffer(this.rowBytes);
     }
     return true;
+  }
+
+  isReady(): boolean {
+    return this.ready;
   }
 
   touch(phase: number, x: number, y: number, finger: number): void {
@@ -225,8 +267,21 @@ export class PanelConnection {
     this.sendPosition(0x504d4449, buttons, 0, x, y);
   }
 
+  // The second IDMP word was reserved. Two signed Q8.8 deltas keep
+  // fractional wheel motion, leaving older pointer readers compatible.
+  wheel(buttons: number, x: number, y: number, dx: number, dy: number): void {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) { return; }
+    const h = Math.round(Math.max(-8, Math.min(8, dx / 15)) * 256);
+    const v = Math.round(Math.max(-8, Math.min(8, dy / 15)) * 256);
+    if (h || v) { this.sendPosition(0x504d4449, buttons, (h & 0xffff) | (v << 16), x, y); }
+  }
+
   key(code: number, down: boolean): boolean {
     const usage = keyboardUsage(code);
+    return this.keyUsage(usage, down);
+  }
+
+  keyUsage(usage: number, down: boolean): boolean {
     if (!usage || !this.ready) { return false; }
     if (this.pressed.has(usage) === down) { return true; }
     if (down) { this.pressed.add(usage); } else { this.pressed.delete(usage); }
@@ -234,9 +289,54 @@ export class PanelConnection {
     return true;
   }
 
+  tapCombo(usages: number[]): boolean {
+    if (!this.ready || usages.length === 0) { return false; }
+    const newlyPressed: number[] = [];
+    for (let i = 0; i < usages.length; ++i) {
+      const usage = usages[i];
+      if (usage && !this.pressed.has(usage)) {
+        this.pressed.add(usage);
+        this.sendKey(usage, true);
+        newlyPressed.push(usage);
+      }
+    }
+    for (let i = newlyPressed.length - 1; i >= 0; --i) {
+      const usage = newlyPressed[i];
+      this.pressed.delete(usage);
+      this.sendKey(usage, false);
+    }
+    return true;
+  }
+
+  // The sleeping guest wakes on a keyboard event. Only IDPW from the guest
+  // can turn the display back on. Never reveal a cached frame here.
+  wakeDisplay(): boolean {
+    return this.tapCombo([0x50]); // HID left arrow
+  }
+
   releaseKeys(): void {
     this.pressed.forEach((usage: number) => { this.sendKey(usage, false); });
     this.pressed.clear();
+  }
+
+  releaseAll(lastX: number = 0.5, lastY: number = 0.5): void {
+    this.releaseKeys();
+    if (this.ready) {
+      this.pointer(0, lastX, lastY);
+    }
+  }
+
+  commitText(value: string): boolean {
+    if (!this.connection || !this.ready || !value.length || value.length > 4096) { return false; }
+    const message = new ArrayBuffer(20 + value.length * 2);
+    const data = new DataView(message);
+    data.setUint32(0, 0x54584449, true);
+    data.setUint32(4, value.length * 2, true);
+    for (let i = 0; i < value.length; i++) {
+      data.setUint16(20 + i * 2, value.charCodeAt(i), true);
+    }
+    this.sendPacket(message);
+    return true;
   }
 
   private sendKey(usage: number, down: boolean): void {

@@ -1,0 +1,24 @@
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2391,6 +2391,11 @@
+     /// named class's, each counted as made, both tried where the first fails. Err: the first
+     /// make's error, the call counted as failed.
+     fn finish(&self) -> Result<(), Error> {
++        // A static pipeline's cache key includes the bound draw state. Precompiling with
++        // the empty raster key creates a different pipeline from the one the first draw uses.
++        if !self.core.dynamic_state {
++            return Ok(());
++        }
+         let cells = &self.cells;
+         let primary = (
+             self.class(vk::PrimitiveTopology::TRIANGLE_LIST),
+@@ -2682,7 +2687,7 @@
+         inputs: bool,
+     ) -> Result<vk::Pipeline, Error> {
+         let made = self.make_twinned(class, raster, inputs)?;
+-        if self.bare.is_none() {
++        if self.bare.is_none() || !self.core.dynamic_state {
+             return Ok(made);
+         }
+         // On OHOS GPUs (Maleoon 935 / Kirin X90), eagerly compiling the other render-pass

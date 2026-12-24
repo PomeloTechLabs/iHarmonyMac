@@ -1,0 +1,18 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+@@ -407,6 +407,15 @@
+         trace::event("rtcpso", &[trace::now().saturating_sub(started)]);
+     }
+     if let Err(error) = &made {
++        #[cfg(target_env = "ohos")]
++        if option_env!("MINE_TEST_GPU_CEILING") == Some("12") {
++            use std::sync::atomic::{AtomicU32, Ordering};
++            static REPORTED: AtomicU32 = AtomicU32::new(0);
++            if REPORTED.fetch_add(1, Ordering::Relaxed) < 16 {
++                log::info!(target: "reims_vgpu::pipeline",
++                    "compute create refused: {error:.360}");
++            }
++        }
+         super::diag::keep_refused_compute(sel, error, descriptor);
+         // The kernel's compile for its helper starts now, for the state's next make, which the
+         // make's caller makes at the fill's end (`stage::making`); counted apart from the make's

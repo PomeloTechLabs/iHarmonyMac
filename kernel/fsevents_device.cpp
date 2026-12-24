@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "fsevents_device.h"
+#include "commpage.h"
 
 #include <poll.h>
 #include <sys/socket.h>
@@ -67,9 +68,7 @@ bool copy_guest(void* local, uint64_t address, size_t size, bool write = false) 
 }
 
 uint64_t event_time() {
-  uint64_t ticks;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(ticks));
-  return ticks;
+  return commpage::absolute_time();
 }
 
 template <typename T>

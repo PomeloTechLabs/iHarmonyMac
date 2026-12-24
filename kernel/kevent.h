@@ -11,8 +11,13 @@
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
+// command < 0 selects dup2, otherwise F_DUPFD or F_DUPFD_CLOEXEC.
+int duplicate_fd(int from, int arg, int command);
+void socket_opened(int fd);
+void socket_listening(int fd);
 void socket_connecting(int fd);
-void fd_closed(int fd);
+int close_fd(int fd);
+int set_status_flags(int fd, int flags);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
 // In a new process: no knotes, kqueues or helper threads.
 void reset_after_fork();

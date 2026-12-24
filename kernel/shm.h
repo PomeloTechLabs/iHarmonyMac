@@ -17,6 +17,11 @@ void init();
 
 // Allocation from the arena (zeroed). Thread- and process-safe.
 void* alloc(size_t size);
+// Returns an owned, length-delimited copy of exactly size bytes. No
+// trailing terminator or padding is accessible. Release with shm::free.
+uint8_t* copy_payload(const void* source, size_t size);
+// A bounded pass over unused shared blocks. Returns bytes advised, not PSS.
+size_t trim_idle();
 void free(void* p);
 // Zeroes [p, p+len) of arena memory, giving whole pages back to the system.
 void zero(void* p, size_t len);

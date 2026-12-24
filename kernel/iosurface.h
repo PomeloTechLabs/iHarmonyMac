@@ -11,6 +11,7 @@
 // where that copy reaches the pixels.
 #pragma once
 #include <cstdint>
+#include <sys/types.h>
 #include <string>
 #include <vector>
 
@@ -33,11 +34,30 @@ struct Props {
 
 // Creates the shared table (first process, before any fork).
 void init();
+#ifndef NDEBUG
+void report_owners();
+#endif
 // Forgets this process's mappings (exec: the address space is gone).
 void reset();
 // In a fork's child: a lock a thread of the parent's held is not held here.
 void reset_after_fork();
 void port_gone(uint32_t id);
+// A task's mappings can outlive all its threads. Transfer their ledger
+// before the IPC slot is reused, release the pixels outside the IPC lock.
+struct ClientExit {
+  ClientExit() = default;
+  ClientExit(const ClientExit&) = delete;
+  ClientExit& operator=(const ClientExit&) = delete;
+  void take(int slot, bool retiring);
+  // Single consumer in the session owner. Pass false to close the
+  // queue and finish all previously transferred rows before shutdown.
+  static void collect(bool running);
+  ~ClientExit();
+ private:
+  uint32_t* counts = nullptr;
+  int task = -1;
+};
+pid_t fork_clients(int child, pid_t (*run)());
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.
@@ -61,5 +81,8 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 bool cpu_reads(uint32_t id, bool require_ready = false);
+// Only a process with a live mapping can query the two CPU write seeds.
+bool panel_offset(uint32_t id, uint64_t length, uint64_t* offset);
+bool write_seeds(uint32_t id, uint64_t* started, uint64_t* finished);
 
 }  // namespace idroid::iosurface

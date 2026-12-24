@@ -3,7 +3,13 @@
 // File system calls beyond open/read/write: statfs and the mount table, directories and
 // links, ownership and modes, times, extended attributes (host user.* attributes),
 // getattrlist, pipes, process groups and credentials.
+#include <algorithm>
+#include <array>
 #include <climits>
+#include <map>
+#include <new>
+#include <string>
+#include <string_view>
 #include <vector>
 #include <span>
 #include <poll.h>
@@ -25,9 +31,18 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "mac_apps.h"
+#include "vm.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "mac_pipe.h"
+#include "ipc.h"
+#include "mac_poll.h"
+#include "mac_stat.h"
+#include "mac_volume_flags.h"
+#include "mac_local_services.h"
+#include "loader.h"
 #include "setup_disk.h"
 #include "system_jobs.h"
 #include "trap.h"
@@ -79,6 +94,7 @@ constexpr Mount kMacMounts[] = {
     {"/System/Cryptexes/App", "apfs", "/dev/disk3s1",
      0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000008,
      "/System/Volumes/Preboot/Cryptexes/App"},
+    {"/Volumes/Host", "bindfs", "Host", 0x2 | 0x8 | 0x10 | 0x1000, 0x1000009},
 };
 constexpr const Mount& kMacSystem = kMacMounts[0];
 constexpr const Mount& kMacPreboot = kMacMounts[2];
@@ -107,6 +123,7 @@ bool mount_active(const Mount& mount) {
   if (&mount == &kMacData) return path::has_macos_firmlinks();
   if (&mount == &kMacOsCryptex) return g_mac_os_cryptex;
   if (&mount == &kMacAppCryptex) return g_mac_app_cryptex;
+  if (&mount == &kMacMounts[6]) return path::has_host_share();
   return true;
 }
 
@@ -117,15 +134,32 @@ const Mount& mount_of(const char* guest) {
   size_t best_len = 1;
   for (const auto& mount : mounts) {
     if (!mount_active(mount)) continue;
-    // Path lookup and fd queries see the directory behind the Cryptex link.
-    const char* prefix = mount.backing ? mount.backing : mount.on;
-    const size_t len = strlen(prefix);
-    if (len > best_len && strncmp(guest, prefix, len) == 0 && (guest[len] == 0 || guest[len] == '/')) {
-      best = &mount;
-      best_len = len;
-    }
+    // Guest traversal uses the visible mount; file descriptors and direct
+    // Preboot queries can still name the backing directory.
+    const auto match = [&](const char* prefix) {
+      const size_t len = strlen(prefix);
+      if (len > best_len && strncmp(guest, prefix, len) == 0 && (guest[len] == 0 || guest[len] == '/')) {
+        best = &mount;
+        best_len = len;
+      }
+    };
+    match(mount.on);
+    if (mount.backing) match(mount.backing);
   }
   return *best;
+}
+
+// The same directory is visible at the logical and backing mount paths.
+bool volume_root(const Mount& m, const char* guest) {
+  return !strcmp(guest, m.on) || (!guest[0] && !m.on[1]) || (m.backing && !strcmp(guest, m.backing));
+}
+
+// FSNode correlates getattrlist's fsid with the mount table. Both
+// words have to match, including the synthetic system directory.
+int32_t mount_type(const Mount& m) {
+  // A zero VFS type is reserved. Use a distinct virtual registration
+  // number for the read-only directory mount, separate from Data.
+  return strcmp(m.type, "apfs") == 0 ? 0x1a : strcmp(m.type, "devfs") == 0 ? 0x13 : 0x1b;
 }
 
 void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
@@ -143,9 +177,7 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   memcpy(out + 24, &bavail, 8);
   memcpy(out + 32, &files, 8);
   memcpy(out + 40, &ffree, 8);
-  const int32_t type_number = strcmp(m.type, "apfs") == 0 ? 0x1a
-      : strcmp(m.type, "devfs") == 0 ? 0x13 : 0;
-  int32_t fsid[2] = {m.fsid, type_number};
+  int32_t fsid[2] = {m.fsid, mount_type(m)};
   memcpy(out + 48, fsid, 8);
   uint32_t type = static_cast<uint32_t>(fsid[1]), flags = m.flags;
   memcpy(out + 60, &type, 4);
@@ -155,11 +187,7 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   strncpy(reinterpret_cast<char*>(out + 1112), m.from, 1023);
 }
 
-int fd_guest_path(int fd, char* out) {
-  if (const char* job_path = system_jobs::guest_path(fd)) {
-    strcpy(out, job_path);
-    return 0;
-  }
+int fd_physical_guest_path(int fd, char* out) {
   char proc[64], host_path[path::kMax];
   snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
   ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
@@ -172,15 +200,317 @@ int fd_guest_path(int fd, char* out) {
   return 0;
 }
 
+int fd_guest_path(int fd, char* out) {
+  if (const char* job_path = system_jobs::guest_path(fd)) {
+    strcpy(out, job_path);
+    return 0;
+  }
+  return fd_physical_guest_path(fd, out);
+}
+
+// The physical mount root already ends in '/'. Bulk entries must use
+// the same path as individual lookups before testing inode metadata.
+size_t bulk_parent_length(const char* dir) {
+  const size_t n = strlen(dir);
+  return n && dir[n-1] == '/' ? n - 1 : n;
+}
+
 // (dirfd, path) -> host path, guest path.
-int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr) {
+int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr,
+       struct stat* resolved = nullptr) {
   const char* g = gstr(p);
   if (!g) return d::EFAULT_;
   if (g[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(g, follow, host_out, guest_out);
+    return path::resolve(g, follow, host_out, guest_out, nullptr, resolved);
   char base[path::kMax];
   if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
-  return path::resolve(g, follow, host_out, guest_out, base);
+  return path::resolve(g, follow, host_out, guest_out, base, resolved);
+}
+
+// File references from CarbonCore and CoreServices. Keep a bounded
+// process-local hint table. A pathname is never authoritative: resolve it
+// again and check both mount and inode before returning it to fsgetpath.
+struct FileHint {
+  std::atomic_flag busy = ATOMIC_FLAG_INIT;
+  uint16_t bytes;
+  uint32_t dev;
+  uint64_t ino;
+  static constexpr size_t capacity = 1024;
+  char head[112];
+};
+// LaunchServices, Finder and Dock exchange directory IDs across processes.
+// Build this small read-only index before launchd forks. Only direct children
+// of the shipped application and extension directories are eligible.
+using BundleKey = std::pair<uint32_t, uint64_t>;
+std::map<BundleKey, std::string> bundle_paths;
+
+void index_system_bundles() {
+  bundle_paths.clear();
+  for (const char* base : {"/System/Applications", "/System/Applications/Utilities",
+                           "/System/Library/CoreServices", "/System/Library/ExtensionKit/Extensions",
+                           "/System/Cryptexes/App/System/Applications"}) {
+    char host[path::kMax], canonical[path::kMax];
+    if (path::resolve(base, false, host, canonical)) continue;
+    const Mount& mount = mount_of(canonical);
+    if (&mount != &kMacSystem && &mount != &kMacAppCryptex) continue;
+    struct stat st{};
+    if (path::lstat(host, &st) || !S_ISDIR(st.st_mode)) continue;
+    bundle_paths.emplace(BundleKey{mount.fsid, st.st_ino}, base);
+    DIR* dir = opendir(host);
+    if (!dir) continue;
+    while (dirent* e = readdir(dir)) {
+      std::string_view name(e->d_name);
+      if (!name.ends_with(".app") && !name.ends_with(".appex") &&
+          !name.ends_with(".bundle")) continue;
+      if (fstatat(dirfd(dir), e->d_name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISDIR(st.st_mode))
+        continue;
+      bundle_paths.emplace(BundleKey{mount.fsid, st.st_ino}, std::string(base) + "/" + e->d_name);
+    }
+    closedir(dir);
+  }
+  ILOG(kLoad, "macOS indexed bundle directories: %zu", bundle_paths.size());
+}
+
+// Only these attributes can be produced from a directory snapshot without
+// reading ownership, mode, timestamps or extended metadata.
+bool bundle_identity_request(const uint32_t (&al)[6]) {
+  constexpr uint32_t identity = 0xa0000000u | 0x06000000u | 0x40ffu;  // identity and optional FinderInfo
+  // Extended LINKID, REALDEVID and REALFSID use the same inode and mount.
+  return !(al[1] & ~identity) && !(al[2] | al[3] | al[4] | (al[5] & ~0xd0u));
+}
+
+// Only direct children are enumerated. Reuse the parent mount if no
+// child can switch volumes, including Preboot aliases of a Cryptex.
+// Exclude firmlink parents and unverified or non-canonical directories.
+const Mount* directory_mount(std::string_view dir, const Mount& parent, bool redirects) {
+  if (redirects || !dir.starts_with('/') || dir.ends_with('/') ||
+      dir.find("//") != dir.npos || dir.find("/./") != dir.npos ||
+      dir.find("/../") != dir.npos || dir.ends_with("/.") || dir.ends_with("/.."))
+    return nullptr;
+  const auto child = [&](std::string_view path) {
+    return path.substr(0, path.rfind('/')) == dir;
+  };
+  for (const auto& m : mount_table())
+    if (child(m.on) || (m.backing && child(m.backing))) return nullptr;
+  return &parent;
+}
+
+// Called with the verified directory_mount after excluding redirected entries.
+// Match only the two system application lists, never writable /Applications
+// or files inside application bundles. The first FinderInfo lookup stays live.
+bool immutable_listing(std::string_view directory, const Mount* mount) {
+  return mount == &kMacSystem && (mount->flags & 1u) &&
+         (directory.starts_with("/System/Library/") || directory == "/System/Applications" ||
+          directory == "/System/Applications/Utilities");
+}
+
+// Use the identity captured by getdents for this batch only. The caller
+// already matched the open directory to its name and handled native images
+// and firmlinks. An OHOS virtual link is a regular-file dirent, so a client
+// asking for OBJTYPE still needs the full link-aware lookup for DT_REG.
+mode_t snapshot_kind(unsigned type, uint32_t common) {
+  if (type == DT_DIR) return S_IFDIR;
+  if (type == DT_LNK) return S_IFLNK;
+  if (type == DT_REG && !(common & 0x8u)) return S_IFREG;
+  return 0;
+}
+
+const Mount* dirent_identity(uint32_t dev, uint64_t ino, unsigned type, uint32_t common,
+                             const char* guest, struct stat* st, const Mount* batch = nullptr) {
+  if (ino <= 2 || !dev) return nullptr;
+  const mode_t kind = snapshot_kind(type, common);
+  if (!kind) return nullptr;
+  const Mount& mount = batch ? *batch : mount_of(guest);
+  if (uint32_t(mount.fsid) != dev) return nullptr;
+  *st = {};
+  st->st_ino = ino;
+  st->st_mode = kind;
+  return &mount;
+}
+
+// fork/exec inside the guest inherits one bounded mapping per boot. Keep
+// ordinary documents private. Only retain guest paths in application and
+// framework trees, and the directory entries at the top of the Data volume.
+struct SharedHints {
+  // One cache line for all four keys, then short paths. Keep the
+  // remainder in a separate part of the same anonymous mapping so
+  // common enumerations never fault in pages for long names.
+  static constexpr size_t ways = 4, count = 512, head_size = sizeof(FileHint::head);
+  struct alignas(64) Bucket {
+    std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    uint8_t next = 0;
+    uint16_t bytes[ways]{};
+    uint32_t dev[ways]{};
+    uint64_t ino[ways]{};
+    alignas(64) char head[ways][head_size];
+
+    size_t find(uint32_t volume, uint64_t id) const {
+      for (size_t i = 0; i < ways; ++i)
+        if (ino[i] == id && dev[i] == volume) return i;
+      return ways;
+    }
+  } buckets[count];
+  static_assert(sizeof(Bucket) == 512);
+  char tails[count][ways][FileHint::capacity - head_size];
+
+  Bucket& bucket(uint32_t dev, uint64_t ino) {
+    return buckets[(dev ^ ino ^ (ino >> 32)) % std::size(buckets)];
+  }
+};
+SharedHints* shared_hints = nullptr;
+
+void init_shared_hints() {
+  if (shared_hints) return;
+  void* p = mmap(nullptr, sizeof(SharedHints), PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (p != MAP_FAILED) shared_hints = new (p) SharedHints;
+}
+
+// Canonicalise the backing path to the public mount spelling for fsgetpath.
+// FSOPT_NOFIRMLINK is handled separately by the caller.
+constexpr std::string_view system_roots[] = {
+    "/System/Applications", "/System/Library/CoreServices", "/System/Library/ExtensionKit/Extensions",
+    "/System/Library/Frameworks", "/System/Library/PrivateFrameworks"};
+bool system_child(std::string_view name, bool include_roots) {
+  for (auto root : system_roots) {
+    if (!name.starts_with(root)) continue;
+    if (name.size() == root.size()) return include_roots || root == "/System/Applications";
+    if (name[root.size()] == '/') return true;
+  }
+  return false;
+}
+bool public_file(uint32_t dev, std::string_view& name, std::string_view& prefix) {
+  prefix = {};
+  if (dev == kMacData.fsid) {
+    constexpr std::string_view data = path::kMacDataMount;
+    if (name.starts_with(data)) name.remove_prefix(data.size());
+    if (name == "/Users" || name == "/Library" || name == "/private") return true;
+    if (name != "/Applications" && !name.starts_with("/Applications/") &&
+        !idroid::mac_apps::user_bundle_hint(name)) return false;
+  } else if (dev == kMacSystem.fsid || dev == kMacAppCryptex.fsid || dev == kMacOsCryptex.fsid) {
+    if (dev != kMacSystem.fsid) {
+      const auto& mount = dev == kMacAppCryptex.fsid ? kMacAppCryptex : kMacOsCryptex;
+      prefix = mount.on;
+      if (name.starts_with(mount.backing)) name.remove_prefix(strlen(mount.backing));
+      else if (name.starts_with(prefix)) name.remove_prefix(prefix.size());
+      else return false;
+      if (name == "/System") return true;
+    }
+    if (!system_child(name, false)) return false;
+  } else return false;
+  return !name.ends_with('/') && !name.ends_with("/..") && !name.ends_with("/.") &&
+         name.find("//") == name.npos && name.find("/../") == name.npos &&
+         name.find("/./") == name.npos;
+}
+
+// Only the system volume has a fixed sharing policy for all siblings
+// below /System. Data and Cryptex entries still need per-name mapping.
+// Called only for a checked, single-mount directory. Its child is one
+// getdents component, excluding "." and "..".
+enum class HintScope { PerName, Local, System };
+HintScope system_children(uint32_t dev, std::string_view dir) {
+  if (dev != kMacSystem.fsid || !dir.starts_with("/System/")) return HintScope::PerName;
+  // Match the same parent rules used by public_file. Include the roots
+  // where only children (not the directory itself) can be published.
+  return system_child(dir, true) ? HintScope::System : HintScope::Local;
+}
+
+// Use the length already known to the batch reader. The view may lose
+// a mount prefix below, but always ends before the original terminator.
+void publish_file(uint32_t dev, uint64_t ino, const char* guest, size_t length,
+                  HintScope scope = HintScope::PerName) {
+  if (!shared_hints || ino <= 2 || scope == HintScope::Local) return;
+  std::string_view name(guest, length), prefix;
+  if (scope != HintScope::System && !public_file(dev, name, prefix)) return;
+  auto& b = shared_hints->bucket(dev, ino);
+  const size_t bytes = prefix.size() + name.size() + 1;
+  if (bytes > FileHint::capacity || prefix.size() > SharedHints::head_size ||
+      b.busy.test_and_set(std::memory_order_acquire)) return;
+  size_t slot = b.find(dev, ino);
+  // Finder repeatedly enumerates the same public system directories.
+  // Reuse the published short path without dirtying the two shared
+  // path cache lines again. Keep alias and long-name writes intact.
+  if (scope == HintScope::System && slot < SharedHints::ways &&
+      bytes <= SharedHints::head_size && b.bytes[slot] == bytes &&
+      !memcmp(b.head[slot], name.data(), bytes)) {
+    b.busy.clear(std::memory_order_release);
+    return;
+  }
+  if (slot == SharedHints::ways) {
+    slot = b.next;
+    b.next = (slot + 1) % SharedHints::ways;
+    b.dev[slot] = dev;
+    b.ino[slot] = ino;
+  }
+  b.bytes[slot] = static_cast<uint16_t>(bytes);
+  const size_t first = std::min(bytes, SharedHints::head_size);
+  if (!prefix.empty()) memcpy(b.head[slot], prefix.data(), prefix.size());
+  memcpy(b.head[slot] + prefix.size(), name.data(), first - prefix.size());
+  if (bytes > first)
+    memcpy(shared_hints->tails[&b - shared_hints->buckets][slot],
+           name.data() + (first - prefix.size()), bytes - first);
+  b.busy.clear(std::memory_order_release);
+}
+
+void publish_file(uint32_t dev, uint64_t ino, const char* guest) {
+  publish_file(dev, ino, guest, strlen(guest));
+}
+
+bool shared_file(uint32_t dev, uint64_t ino, char* out) {
+  if (!shared_hints) return false;
+  auto& b = shared_hints->bucket(dev, ino);
+  if (b.busy.test_and_set(std::memory_order_acquire)) return false;
+  const size_t slot = b.find(dev, ino);
+  const size_t bytes = slot < SharedHints::ways ? b.bytes[slot] : 0;
+  bool hit = bytes && bytes <= FileHint::capacity;
+  if (hit) {
+    const size_t first = std::min(bytes, SharedHints::head_size);
+    memcpy(out, b.head[slot], first);
+    if (bytes > first)
+      memcpy(out + first, shared_hints->tails[&b - shared_hints->buckets][slot], bytes - first);
+    hit = out[bytes - 1] == 0;
+  }
+  b.busy.clear(std::memory_order_release);
+  return hit;
+}
+
+// The hot part of all 128 local slots fits in 16 KiB. Only longer
+// paths write the tail pages after fork. A slot lock covers both parts.
+alignas(4096) FileHint file_hints[128];
+static_assert(sizeof(file_hints) == 16384);
+char file_tails[128][FileHint::capacity - sizeof(FileHint::head)];
+FileHint& file_hint(uint32_t dev, uint64_t ino) {
+  return file_hints[(dev ^ ino ^ (ino >> 32)) % std::size(file_hints)];
+}
+bool local_file(uint32_t dev, uint64_t ino, char* out) {
+  auto& h = file_hint(dev, ino);
+  if (h.busy.test_and_set(std::memory_order_acquire)) return false;
+  const bool hit = h.bytes && h.dev == dev && h.ino == ino;
+  if (hit) {
+    const size_t first = std::min<size_t>(h.bytes, sizeof h.head);
+    memcpy(out, h.head, first);
+    if (h.bytes > first) memcpy(out + first, file_tails[&h-file_hints], h.bytes - first);
+  }
+  h.busy.clear(std::memory_order_release);
+  return hit;
+}
+void remember_file(uint32_t dev, uint64_t ino, const char* path, size_t n,
+                   HintScope scope = HintScope::PerName) {
+  if (ino <= 2 || path[0] != '/') return;
+  publish_file(dev, ino, path, n, scope);
+  FileHint& h = file_hint(dev, ino);
+  if (n >= FileHint::capacity || h.busy.test_and_set(std::memory_order_acquire)) return;
+  h.dev = dev;
+  h.ino = ino;
+  h.bytes = static_cast<uint16_t>(n + 1);
+  const size_t first = std::min<size_t>(h.bytes, sizeof h.head);
+  memcpy(h.head, path, first);
+  if (h.bytes > first) memcpy(file_tails[&h-file_hints], path + first, h.bytes - first);
+  h.busy.clear(std::memory_order_release);
+}
+
+void remember_file(uint32_t dev, uint64_t ino, const char* path) {
+  if (path) remember_file(dev, ino, path, strlen(path));
 }
 
 // ---- getattrlist ------------------------------------------------------------------------
@@ -203,8 +533,11 @@ struct AttrOut {
     uint32_t len = n;
     uint32_t pair[2] = {static_cast<uint32_t>(off), len};
     put(pair, 8);
-    if (var + n <= cap) memcpy(buf + var, p, n);
-    else overflow = true;
+    if (var + n <= cap) {
+      if (n) memcpy(buf + var, p, n);
+      const uint32_t padding = (0u - n) & 3u;
+      if (padding) memset(buf + var + n, 0, std::min(padding, cap - var - n));
+    } else overflow = true;
     var += (n + 3) & ~3u;
   }
 };
@@ -215,6 +548,153 @@ uint32_t cmn_size(int bit) {
                                 4, 4, 4, 4, 4, 4, 8 /*EXT_SEC ref*/, 16, 16, 8, 8, 8 /*FULLPATH ref*/, 16, 4, 4, 20};
   return k[bit];
 }
+
+// Compute the fixed portion once per directory read. Only the inode,
+// name and object type can change for verified same-mount children.
+// Keep the generic packer for volume roots, redirected paths, flags,
+// and ownership. Per-entry failures still take the existing fallback path.
+struct BulkIdentity {
+  uint8_t header[160]{};
+  uint32_t fixed = 0, name_at = 0, type_at = 0, finder_at = 0;
+  uint32_t id_at[4]{}, ids = 0;
+
+  void prepare(uint32_t common, uint32_t ext, uint32_t dev, uint32_t fs_type, uint64_t parent,
+               bool pack_invalid = false) {
+    if (common & ~0xa60040ffu || ext & ~0xd0u ||
+        ((common & 0x04000080u) && !parent)) return;
+    AttrOut h{header, sizeof header, 4, 0, false};
+    // A successful item has zero error. With a returned bitmap and no
+    // FSOPT_PACK_INVAL_ATTRS the slot is omitted before the name, but it
+    // still contributes four bytes to the start of the variable region.
+    const bool returned = common & 0x80000000u;
+    const bool error = common & 0x20000000u;
+    const bool packed_error = error && (!returned || pack_invalid);
+    if (returned) {
+      uint32_t fields[] = {packed_error ? common : common & ~0x20000000u, 0, 0, 0, ext};
+      h.put(fields, sizeof fields);
+    }
+    if (packed_error) h.put32(0);
+    auto fsid = [&] { h.put32(dev); h.put32(fs_type); };
+    auto inode = [&] { id_at[ids++] = h.fixed; h.put64(0); };
+    if (common & 1) { name_at = h.fixed; h.put64(0); }
+    if (common & 2) h.put32(dev);
+    if (common & 4) fsid();
+    if (common & 8) { type_at = h.fixed; h.put32(0); }
+    if (common & 0x10) h.put32(29);
+    if (common & 0x20) inode();
+    if (common & 0x40) inode();
+    if (common & 0x80) h.put64(parent);
+    if (common & 0x4000) {
+      finder_at = h.fixed;
+      for (int i = 0; i != 4; ++i) h.put64(0);
+    }
+    if (common & 0x02000000) inode();
+    if (common & 0x04000000) h.put64(parent);
+    if (ext & 0x10) inode();
+    if (ext & 0x40) h.put32(dev);
+    if (ext & 0x80) fsid();
+    if (error && !packed_error) h.put32(0);
+    if (h.overflow) return;
+    fixed = h.fixed;
+    if (name_at) {
+      // Variable data always starts at the same position, including
+      // the gap for an omitted ATTR_CMN_ERROR. Only the length varies.
+      const uint32_t offset = fixed - name_at;
+      memcpy(header + name_at, &offset, 4);
+    }
+  }
+
+  // Avoid reading a whole page again when the guest only has space
+  // for a few entries. Always fit a dirent with a 255-byte name.
+  static size_t read_size(uint64_t left) {
+    return left >= 4096 ? 4096 : left < 280 ? 280 : size_t(left);
+  }
+
+  // Only predict the next getdents byte count. d_off is an opaque
+  // cookie, never a byte offset. A stale match after close/reopen or
+  // changes to the attrlist can only change the size of a live read.
+  struct ReadHint {
+    uint64_t cookie = 0, list = 0;
+    int fd = -1;
+    uint16_t capacity = 0, bytes = 0;
+
+    size_t take(int file, uint64_t pos, uint64_t attrs, uint64_t cap) {
+      const bool match = bytes && pos && cookie == pos && file == fd &&
+                         list == attrs && capacity == cap;
+      const size_t n = match ? bytes : read_size(cap);
+      bytes = 0;
+      return n;
+    }
+
+    void learn(int file, uint64_t pos, uint64_t attrs, uint64_t cap,
+               uint64_t used, uint64_t host) {
+      // Small buffers must fill to the last record, and shortening
+      // those reads costs an extra refill. Large ones can already
+      // consume a whole page. Limit prediction to medium requests.
+      if (!pos || cap < 4096 || cap > 8192 || used < cap / 2 || used > cap ||
+          !host || host >= used) return;
+      // These batches can finish at 75% occupancy. Target ~94% so
+      // name length variation rarely requires a rewind.
+      const auto target = cap - cap / 16;
+      const size_t n = read_size((host * target / used) & ~7ull);
+      if (n < read_size(cap))
+        *this = {pos, attrs, file, uint16_t(cap), uint16_t(n)};
+    }
+  };
+
+  // A Linux dirent64 occupies at least 24 bytes and includes a
+  // 19-byte prefix before the NUL-terminated name. Bound expansion
+  // when refilling an already partly packed guest batch. Do not
+  // force short reads on the initial page or tiny caller buffers.
+  size_t refill_size(uint64_t capacity, uint64_t used) const {
+    const uint64_t left = used < capacity ? capacity-used : 0;
+    if (!used || capacity<4096 || !fixed || fixed<=19 || left>=65536)
+      return read_size(left);
+    const uint64_t extra=(uint64_t(fixed)-19+7)&~7ull;
+    // For every 24 host bytes, allow up to one extra aligned prefix.
+    // Keep the long-name fallback and the partial-record seek path.
+    return read_size((left/(24+extra))*24);
+  }
+
+  uint32_t minimum_size() const {
+    // Names include their terminating byte. The shortest non-dot entry
+    // has one byte of content and one terminator.
+    return (fixed + (name_at ? 2u : 0u) + 7u) & ~7u;
+  }
+
+  // A getdents page that has been consumed in full already leaves the
+  // descriptor at the next record. For large callers, return a mostly
+  // full buffer instead of over-reading another page and rewinding it.
+  // Keep filling small requests and always make progress on filtered pages.
+  bool batch_complete(uint64_t capacity, uint64_t used) const {
+    if (!fixed || !used || used > capacity) return false;
+    const uint64_t left = capacity - used;
+    return left < minimum_size() || (capacity >= 4096 && left <= 2048 && left <= capacity / 4);
+  }
+
+  // A verified identity has a known size. Check the final alignment
+  // before writing any part of the record, including its length.
+  uint32_t emit(uint8_t* dest, uint64_t left, const char* name, uint32_t bytes,
+                uint64_t ino, uint32_t type, const uint8_t* finder = nullptr) const {
+    const uint64_t used = uint64_t(fixed) + (name_at ? bytes : 0);
+    const uint64_t size = (used + 7) & ~7ull;
+    if (!fixed || size > left || size > UINT32_MAX) return 0;
+    // Write one complete Darwin record. No intermediate 4-byte padding
+    // or second length store is needed for the 8-byte bulk format.
+    const uint32_t aligned = uint32_t(size);
+    memcpy(dest, &aligned, 4);
+    memcpy(dest + 4, header + 4, fixed - 4);
+    for (unsigned i = 0; i < ids; ++i) memcpy(dest + id_at[i], &ino, 8);
+    if (type_at) memcpy(dest + type_at, &type, 4);
+    if (finder_at && finder) memcpy(dest + finder_at, finder, 32);
+    if (name_at) {
+      memcpy(dest + name_at + 4, &bytes, 4);
+      if (bytes) memcpy(dest + fixed, name, bytes);
+    }
+    if (size != used) memset(dest + used, 0, size - used);
+    return aligned;
+  }
+};
 
 // clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
 // with the guest's modes, extended attributes and (unless the caller is to own the copy)
@@ -293,7 +773,7 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
     uint32_t gperms = guest.st_mode & 07777;
     uint32_t hperms = (st.st_mode & 07777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
     if (gperms != hperms) d::set_guest_mode(dst, -1, gperms, false);
-    if (uint32_t fl = d::get_guest_flags(src, -1, false)) d::set_guest_flags(dst, -1, fl, false);
+    if (uint32_t fl = d::get_guest_flags(src, -1, false, st)) d::set_guest_flags(dst, -1, fl, false);
   }
   if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
   else d::set_owner(dst, -1, guest.st_uid, guest.st_gid, false, true);
@@ -311,23 +791,66 @@ uint32_t vnode_type(mode_t m) {
   return 0;
 }
 
+// Same user.* namespace as xattr_name. Do not expose a partial record
+// when a host attribute is absent, malformed or changes during the read.
+constexpr char kFinderInfo[] = "user.com.apple.FinderInfo";
+using FinderInfo = std::array<uint8_t, 32>;
+
+FinderInfo finder_info(const char* hp, int fd, bool follow, const struct stat* entry = nullptr) {
+  FinderInfo data{};
+  const auto read = [&] {
+    return fd >= 0 ? fgetxattr(fd, kFinderInfo, data.data(), data.size()) :
+           follow ? getxattr(hp, kFinderInfo, data.data(), data.size()) :
+                    lgetxattr(hp, kFinderInfo, data.data(), data.size());
+  };
+  // Only directory enumeration supplies a verified physical stat. Keep
+  // standalone path and descriptor queries as independent observations.
+  const ssize_t n = entry ? macstat::query_attribute(*entry, macstat::Attribute::FinderInfo, read) : read();
+  if (n != ssize_t(data.size())) data.fill(0);
+  return data;
+}
+
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1,
-                   const struct stat* entry = nullptr) {
+                   const struct stat* entry = nullptr, uint64_t batch_parent = 0,
+                   const Mount* batch_mount = nullptr, const struct stat* resolved = nullptr,
+                   uint32_t* sample = nullptr) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
+  if (sample) memcpy(sample, al+1, 5*sizeof(uint32_t));
   uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
   struct stat st;
   if (entry) st = *entry;
+  // The same name walk can supply the last non-link stat. It is not
+  // a directory enumeration hint: do not use it for FinderInfo.
+  else if (resolved && resolved->st_mode) st = *resolved;
   else {
     int r = fd >= 0 ? fstat(fd, &st) : (options & 1 /*FSOPT_NOFOLLOW*/) ? path::lstat(host_path, &st) : stat(host_path, &st);
     if (r != 0) return Sys::fail(d::err(errno));
   }
   bool need_owner = (common & (0x8000u | 0x10000u)) != 0;
   bool need_mode = (common & 0x20000u) != 0;
-  d::apply_guest_mode(st, host_path, fd, !(options & 1), need_owner, need_mode);
+  if (fd < 0) system_jobs::project_stat(host_path, st);
+  if (sample) {
+    sample[5] = vnode_type(st.st_mode);
+    sample[6] = strstr(guest_path, ".app/") != nullptr;
+    if (sample[5]==2) {
+      // Only fixed top-level classes and component counts leave this call.
+      const std::string_view p(guest_path);
+      auto under=[&](std::string_view root) {
+        return p.starts_with(root) && (p.size()==root.size() || p[root.size()]=='/');
+      };
+      sample[7]=p=="/" ? 0 : under("/Users") ? 1 : under("/Applications") ? 2 :
+          under("/System") ? 3 : under("/private") ? 4 : under("/Library") ? 5 : 6;
+      sample[8]=std::count(p.begin(),p.end(),'/');
+    }
+  }
+  const bool all_attributes = fd < 0 && need_owner && need_mode && (common & 0x40000u);
+  uint32_t flags = 0;
+  if (all_attributes) flags = d::apply_stat_attributes(st, host_path, !(options & 1));
+  else d::apply_guest_mode(st, host_path, fd, !(options & 1), need_owner, need_mode);
   if (fd >= 0) path::link_stat(fd, &st);
   bool returned = common & 0x80000000u;
   const uint32_t kCmnKnown = 0x7FFFFFFFu, kDirKnown = 0x3F, kFileKnown = 0x37FF & ~0x800u;
@@ -342,24 +865,35 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   bool is_dir = S_ISDIR(st.st_mode);
   uint32_t rc = common & kCmnKnown, rv = vol & vol_known, rd = is_dir ? dir & kDirKnown : 0,
            rf = is_dir ? 0 : file & kFileKnown;
+  // With FSOPT_ATTR_CMN_EXTENDED the fifth bitmap is the extended
+  // common group, packed after directory/file attributes. CarbonCore
+  // expects LINKID here, immediately before variable-length names.
+  const uint32_t ext = (options & 0x20) ? al[5] & (g_mac_system ? 0xf4u : 0xf0u) : 0;
+  // Bitmaps have already been masked to the supported groups. Visit only
+  // requested bits in Darwin order, for both the sizing and writing passes.
   // Size of the fixed part, to place variable data after it.
   uint32_t fixed = 4 + (returned ? 20 : 0);
-  for (int b = 0; b < 31; ++b)
-    if (rc & (1u << b)) fixed += (cmn_size(b) + 3) & ~3u;
+  for (uint32_t bits = rc; bits; bits &= bits - 1)
+    fixed += (cmn_size(__builtin_ctz(bits)) + 3) & ~3u;
   // (FSTYPE .. MAXOBJCOUNT, MOUNTPOINT, NAME, MOUNTFLAGS, MOUNTEDDEVICE, ENCODINGSUSED,
   // CAPABILITIES, UUID, MOUNTEXTFLAGS, FSTYPENAME, FSSUBTYPE, OWNER, SPACEUSED, 24..27
   // unused, QUOTA_SIZE, RESERVED_SIZE, ATTRIBUTES)
   static const uint8_t kVol[31] = {4, 4, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 8, 8, 4, 8, 8, 32, 16, 4, 8, 4, 4, 8,
                                    0, 0, 0, 0, 8, 8, 40};
-  for (int b = 0; b < 31; ++b)
-    if (rv & (1u << b)) fixed += kVol[b];
+  for (uint32_t bits = rv & 0x7fffffffu; bits; bits &= bits - 1)  // ATTR_VOL_INFO carries no data.
+    fixed += kVol[__builtin_ctz(bits)];
   static const uint8_t kDir[6] = {4, 4, 4, 8, 4, 8};
-  for (int b = 0; b < 6; ++b)
-    if (rd & (1u << b)) fixed += kDir[b];
+  for (uint32_t bits = rd; bits; bits &= bits - 1)
+    fixed += kDir[__builtin_ctz(bits)];
   static const uint8_t kFile[14] = {4, 8, 8, 4, 4, 4, 4, 4, 8, 8, 8, 0, 8, 8};
-  for (int b = 0; b < 14; ++b)
-    if (rf & (1u << b)) fixed += kFile[b];
+  for (uint32_t bits = rf; bits; bits &= bits - 1)
+    fixed += kFile[__builtin_ctz(bits)];
 
+  if (ext & 0x4) fixed += 8;
+  if (ext & 0x10) fixed += 8;
+  if (ext & 0x20) fixed += 8;
+  if (ext & 0x40) fixed += 4;
+  if (ext & 0x80) fixed += 8;
   AttrOut o{gp<uint8_t>(buf), static_cast<uint32_t>(size), 4, fixed, false};
   // ATTR_CMN_ERROR comes right after the returned set, out of bit order, and only when
   // the caller cannot tell from the returned set what is there (no returned set asked
@@ -367,46 +901,81 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   // its four bytes stay counted in the fixed part (XNU's attr_pack_common).
   const bool error_packed = (rc & 0x20000000u) && (!returned || (options & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
   if (returned) {
-    uint32_t set[5] = {(error_packed ? rc : rc & ~0x20000000u) | 0x80000000u, rv, rd, rf, 0};
+    uint32_t set[5] = {(error_packed ? rc : rc & ~0x20000000u) | 0x80000000u, rv, rd, rf, ext};
     o.put(set, 20);
   }
   if (error_packed) o.put32(0);
   const char* name = strrchr(guest_path, '/');
   name = name && name[1] ? name + 1 : guest_path;
-  const Mount& mnt = mount_of(guest_path);
+  const Mount& mnt = batch_mount ? *batch_mount : mount_of(guest_path);
   // A volume's root directory is object 2 (its parent 1), as on APFS: callers walk up
   // through parent ids until they meet it.
-  bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
+  const bool vol_root = volume_root(mnt, guest_path);
   if (vol_root) st.st_ino = 2;
-  auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
-  for (int b = 0; b < 31; ++b) {
-    if (!(rc & (1u << b))) continue;
-    switch (1u << b) {
+  uint64_t parent = vol_root ? 1 : 2;
+  if (batch_parent && !vol_root && (rc & (0x4000000u | 0x80u))) {
+    parent = batch_parent;
+  } else if (g_mac_system && !vol_root && (rc & (0x4000000u | 0x80u))) {
+    const char* slash = strrchr(guest_path, '/');
+    if (slash && slash != guest_path) {
+      char pg[path::kMax], ph[path::kMax];
+      size_t len = size_t(slash - guest_path);
+      if (len < sizeof pg) {
+        memcpy(pg, guest_path, len);
+        pg[len] = 0;
+        struct stat ps;
+        if (strcmp(pg, mnt.on) && (!mnt.backing || strcmp(pg, mnt.backing)) &&
+            mount_of(pg).fsid == mnt.fsid &&
+            !path::resolve(pg, true, ph, nullptr, nullptr, &ps) &&
+            (ps.st_mode || !stat(ph, &ps)) && S_ISDIR(ps.st_mode)) {
+          parent = ps.st_ino;
+          remember_file(mnt.fsid, parent, pg);
+        }
+      }
+    }
+  }
+  // Keep the original ctime for subsequent xattr/cache checks.
+  const bool seconds = (rc & 0x10001e00u) && mac_volume::whole_seconds(host_path, st);
+  auto ts = [&](const struct timespec& t) {
+    int64_t v[2] = {t.tv_sec, seconds ? 0 : t.tv_nsec};
+    o.put(v, 16);
+  };
+  for (uint32_t bits = rc; bits; bits &= bits - 1) {
+    switch (bits & (0u - bits)) {
       case 0x1: o.ref(name, static_cast<uint32_t>(strlen(name) + 1)); break;
       case 0x2: o.put32(static_cast<uint32_t>(mnt.fsid)); break;  // DEVID: the fsid's first word
-      case 0x4: { int32_t f[2] = {mnt.fsid, 0x1a}; o.put(f, 8); break; }
+      case 0x4: { int32_t f[2] = {mnt.fsid, mount_type(mnt)}; o.put(f, 8); break; }
       case 0x8: o.put32(vnode_type(st.st_mode)); break;
       case 0x10: o.put32(29 /*VT_APFS*/); break;
       case 0x20: case 0x40: o.put64(st.st_ino); break;
-      case 0x80: o.put64(vol_root ? 1 : 2); break;
+      case 0x80: o.put64(parent); break;
       case 0x100: o.put32(0); break;
       case 0x200: ts(st.st_ctim); break;
       case 0x400: ts(st.st_mtim); break;
       case 0x800: ts(st.st_ctim); break;
       case 0x1000: ts(st.st_atim); break;
       case 0x2000: { struct timespec z{}; ts(z); break; }
-      case 0x4000: { uint8_t z[32] = {}; o.put(z, 32); break; }
+      case 0x4000: {  // ATTR_CMN_FNDRINFO
+        const auto data = finder_info(host_path, fd, !(options & 1), entry);
+        o.put(data.data(), data.size());
+        break;
+      }
       case 0x8000: o.put32(st.st_uid); break;   // owner
       case 0x10000: o.put32(st.st_gid); break;  // group
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
-      case 0x40000: o.put32(d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !(options & 1))); break;
+      case 0x40000: o.put32(all_attributes ? flags : d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !(options & 1), st)); break;
       case 0x80000: case 0x100000: o.put32(0); break;
       case 0x200000: o.put32(7); break;  // user access: R|W|X
       case 0x400000: o.ref("", 0); break;
       case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
       case 0x2000000: o.put64(st.st_ino); break;
-      case 0x4000000: o.put64(vol_root ? 1 : 2); break;
-      case 0x8000000: o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1)); break;
+      case 0x4000000: o.put64(parent); break;
+      case 0x8000000: {
+        char mounted[path::kMax];
+        const char* full = mounted_guest_path(guest_path, mounted);
+        o.ref(full, static_cast<uint32_t>(strlen(full) + 1));
+        break;
+      }
       case 0x10000000: ts(st.st_ctim); break;
       case 0x20000000: break;  // placed first, above
       // DATA_PROTECT_FLAGS: class D (no protection), what F_GETPROTECTIONCLASS answers.
@@ -418,12 +987,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   }
   if (rv) {
     struct statfs hs{};
-    statfs(host_path, &hs);
+    if (rv & 0x0080001cu) statfs(host_path, &hs);  // SIZE, SPACEFREE, SPACEAVAIL, SPACEUSED
     uint64_t total = hs.f_blocks * hs.f_bsize, freeb = hs.f_bfree * hs.f_bsize, avail = hs.f_bavail * hs.f_bsize;
-    for (int b = 0; b < 31; ++b) {
-      if (!(rv & (1u << b))) continue;
-      switch (1u << b) {
-        case 0x1: o.put32(0x1a); break;
+    for (uint32_t bits = rv & 0x7fffffffu; bits; bits &= bits - 1) {
+      switch (bits & (0u - bits)) {
+        case 0x1: o.put32(mount_type(mnt)); break;
         case 0x2: o.put32(0x4244); break;
         case 0x4: o.put64(total); break;
         case 0x8: o.put64(freeb); break;
@@ -432,7 +1000,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x80: o.put32(1 << 20); break;
         case 0x100: case 0x200: case 0x400: case 0x800: o.put32(0); break;
         case 0x1000: o.ref(mnt.on, static_cast<uint32_t>(strlen(mnt.on) + 1)); break;
-        case 0x2000: o.ref("Data", 5); break;
+        case 0x2000:
+          if (&mnt == &kMacSystem) o.ref("Macintosh HD", 13);
+          else if (&mnt == &kMacMounts[6]) o.ref("Host", 5);
+          else o.ref("Data", 5);
+          break;
         case 0x4000: o.put32(mnt.flags); break;
         case 0x8000: o.ref(mnt.from, static_cast<uint32_t>(strlen(mnt.from) + 1)); break;
         case 0x10000: o.put64(0); break;
@@ -451,7 +1023,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         }
         case 0x40000: { uint8_t u[16]; mount_uuid(mnt, u); o.put(u, 16); break; }
         case 0x80000: o.put32(0); break;                 // MOUNTEXTFLAGS
-        case 0x100000: o.ref("apfs", 5); break;          // FSTYPENAME
+        case 0x100000: o.ref(mnt.type, uint32_t(strlen(mnt.type) + 1)); break;          // FSTYPENAME
         case 0x200000: o.put32(0); break;                // FSSUBTYPE
         case 0x400000: o.put32(0); break;                // OWNER: root
         case 0x800000: o.put64(total - freeb); break;    // SPACEUSED
@@ -467,9 +1039,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     }
   }
   if (rd) {
-    for (int b = 0; b < 6; ++b) {
-      if (!(rd & (1u << b))) continue;
-      switch (1u << b) {
+    for (uint32_t bits = rd; bits; bits &= bits - 1) {
+      switch (bits & (0u - bits)) {
         case 0x1: o.put32(static_cast<uint32_t>(st.st_nlink)); break;
         case 0x2: {
           uint32_t n = 0;
@@ -481,7 +1052,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           o.put32(n);
           break;
         }
-        case 0x4: o.put32(0); break;
+        case 0x4: o.put32(g_mac_system && vol_root ? 1 : 0); break; // DIR_MNTSTATUS_MNTPOINT
         case 0x8: o.put64(static_cast<uint64_t>(st.st_blocks) * 512); break;
         case 0x10: o.put32(4096); break;
         case 0x20: o.put64(static_cast<uint64_t>(st.st_size)); break;
@@ -489,9 +1060,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     }
   }
   if (rf) {
-    for (int b = 0; b < 14; ++b) {
-      if (!(rf & (1u << b))) continue;
-      switch (1u << b) {
+    for (uint32_t bits = rf; bits; bits &= bits - 1) {
+      switch (bits & (0u - bits)) {
         case 0x1: o.put32(static_cast<uint32_t>(st.st_nlink)); break;
         case 0x2: case 0x200: o.put64(static_cast<uint64_t>(st.st_size)); break;
         case 0x4: case 0x400: o.put64(static_cast<uint64_t>(st.st_blocks) * 512); break;
@@ -504,8 +1074,28 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       }
     }
   }
+  // ATTR_CMNEXT_RELPATH is relative to the mount, with a leading slash.
+  // NOFIRMLINKPATH instead names the full path on the Data volume.
+  if (ext & 0x24) {
+    char physical[path::kMax];
+    if (!path::physical_guest_path(guest_path, physical)) return Sys::fail(d::ENAMETOOLONG_);
+    if (ext & 0x4) {
+      const char* root = mnt.backing ? mnt.backing : mnt.on;
+      const size_t len = strlen(root);
+      const char* relative = physical;
+      if (vol_root) relative = "/";
+      else if (len > 1 && !strncmp(physical, root, len) && physical[len] == '/') relative += len;
+      o.ref(relative, uint32_t(strlen(relative) + 1));
+    }
+    if (ext & 0x10) o.put64(st.st_ino);
+    if (ext & 0x20) o.ref(physical, uint32_t(strlen(physical) + 1));
+  } else if (ext & 0x10) o.put64(st.st_ino);
+  if (ext & 0x40) o.put32(mnt.fsid);
+  if (ext & 0x80) { int32_t f[2] = {mnt.fsid, mount_type(mnt)}; o.put(f, 8); }
+  if (g_mac_system && ((rc & (0x2000000u | 0x60u)) || (ext & 0x10)))
+    remember_file(mnt.fsid, st.st_ino, guest_path);
   uint32_t total = o.var;
-  if (o.overflow && !(options & 0x8 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
+  if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
   if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
   return Sys::ok();
 }
@@ -522,6 +1112,29 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
 }  // namespace
 
 // Returns true if n is one of the calls here, with its result in *out.
+bool recent_file_path(uint32_t dev, uint64_t ino, char* out) {
+  if (!g_mac_system || ino <= 2) return false;
+  const auto valid = [&](bool shared) {
+    char host[path::kMax], canonical[path::kMax];
+    struct stat st;
+    if (path::resolve(out, false, host, canonical) ||
+        uint32_t(mount_of(canonical).fsid) != dev) return false;
+    if (shared) {
+      std::string_view name(canonical), prefix;
+      if (!public_file(dev, name, prefix) || std::string_view(out).substr(0, prefix.size()) != prefix ||
+          std::string_view(out).substr(prefix.size()) != name) return false;
+    }
+    return !path::lstat(host, &st) && uint64_t(st.st_ino) == ino;
+  };
+  const auto indexed = bundle_paths.find({dev, ino});
+  if (indexed != bundle_paths.end()) {
+    strcpy(out, indexed->second.c_str());
+    if (valid(false)) return true;
+  }
+  if (shared_file(dev, ino, out) && valid(true)) return true;
+  return local_file(dev, ino, out) && valid(false);
+}
+
 // The mount point of the volume with this fsid (nullptr: none).
 void configure_macos_volumes() {
   g_mac_system = true;
@@ -538,7 +1151,44 @@ void configure_macos_volumes() {
   };
   g_mac_os_cryptex = mounted_cryptex(kMacOsCryptex);
   g_mac_app_cryptex = mounted_cryptex(kMacAppCryptex);
+  // A mounted volume's root is a directory on its own device, even for
+  // no-follow lookups. Do not treat unvalidated aliases as mount points.
+  for (const Mount* m : {&kMacAppCryptex, &kMacOsCryptex})
+    if (mount_active(*m)) path::mount_cryptex(m->on, m->backing);
+  init_shared_hints();
+  index_system_bundles();
   ILOG(kLoad, "macOS Cryptex volumes: OS=%d App=%d", g_mac_os_cryptex, g_mac_app_cryptex);
+}
+
+// Report a path under the same mount that statfs and fsgetpath expose.
+// Retain the backing name for internal lookups and explicit physical queries.
+const char* mounted_guest_path(const char* guest, char* out) {
+  if (!g_mac_system || strncmp(guest, "/System/Volumes/Preboot/", sizeof("/System/Volumes/Preboot/") - 1)) return guest;
+  for (const Mount* m : {&kMacAppCryptex, &kMacOsCryptex}) {
+    if (!mount_active(*m)) continue;
+    size_t n = strlen(m->backing);
+    if (strncmp(guest, m->backing, n) || (guest[n] && guest[n] != '/')) continue;
+    size_t prefix = strlen(m->on), tail = strlen(guest + n) + 1;
+    if (prefix + tail > path::kMax) return guest;
+    memcpy(out, m->on, prefix);
+    memcpy(out + prefix, guest + n, tail);
+    return out;
+  }
+  return guest;
+}
+
+size_t active_fsids(int32_t (*ids)[2], size_t capacity) {
+  // Same order and two-word identifiers as getfsstat and getattrlist.
+  size_t count = 0;
+  for (const auto& mount : mount_table()) {
+    if (!mount_active(mount)) continue;
+    if (count < capacity) {
+      ids[count][0] = mount.fsid;
+      ids[count][1] = mount_type(mount);
+    }
+    ++count;
+  }
+  return count;
 }
 
 const char* mount_point(int32_t fsid) {
@@ -558,9 +1208,24 @@ bool mounted_volume(size_t index, MountedVolume* volume) {
   const Mount& mount = kMacMounts[index];
   if (!mount_active(mount) || strcmp(mount.type, "apfs") ||
       strncmp(mount.from, "/dev/disk0s1s", 13)) return false;
+  // The APFS index follows the BSD slice number (sN -> N-1). A missing
+  // System or Preboot member must not renumber Data or change its role.
+  if (&mount == &kMacPreboot) {
+    volume->apfs_index = 2;
+    volume->apfs_role = 0x10;
+  } else if (&mount == &kMacData) {
+    volume->apfs_index = 1;
+    volume->apfs_role = 0x40;
+  } else return false;
   volume->bsd = mount.from + 5;
   volume->fsid = mount.fsid;
   volume->writable = !(mount.flags & 1u);
+  struct statfs fs{};
+  char hp[path::kMax];
+  if (!path::resolve(mount.on,true,hp) && !statfs(hp,&fs) && fs.f_bsize>0) {
+    volume->capacity = uint64_t(fs.f_blocks)*uint64_t(fs.f_bsize);
+    volume->block_size = uint64_t(fs.f_bsize);
+  }
   uint8_t bytes[16];
   mount_uuid(mount, bytes);
   format_volume_uuid(volume->uuid, bytes);
@@ -580,8 +1245,11 @@ bool readonly_volume(const char* host_path) {
 // Do not infer protection for unresolved, aliased or deleted files.
 static bool on_readonly_mount(const char* host_path, const struct stat* expected) {
   struct stat st{};
-  if (!readonly_volume(host_path) || lstat(host_path, &st) ||
-      !(S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1))) return false;
+  if (!readonly_volume(host_path) || lstat(host_path, &st)) return false;
+  // Inspect the inode actually served by open_file. Only verified private
+  // snapshots can have zero links. Ordinary files still require one link.
+  if (!S_ISDIR(st.st_mode) && (!S_ISREG(st.st_mode) ||
+      (!system_jobs::snapshot_stat(host_path, st) && st.st_nlink != 1))) return false;
   return !expected || (st.st_dev == expected->st_dev && st.st_ino == expected->st_ino);
 }
 
@@ -601,23 +1269,49 @@ bool readonly_file(int fd) {
   return on_readonly_mount(host_path, &st);
 }
 
-int32_t volume_dev(const char* host_path) {
-  if (const char* image = path::image_guest_path(host_path)) return mount_of(image).fsid;
+int32_t volume_dev(const char* host_path, uint64_t ino, uint64_t* dir_ino) {
+  // Never publish a second, physical ID for a macOS mount root. Match
+  // getattrlist and fsgetpath without changing the host stat or walking again.
+  const auto identify = [ino, dir_ino](const char* guest) {
+    const auto& mount = mount_of(guest);
+    if (dir_ino && g_mac_system && volume_root(mount, guest)) *dir_ino = 2;
+    else if (ino) {
+      // stat and fstat also hand out IDs before any getattrlist call.
+      // Keep home paths local, with the same revalidation and shared
+      // bundle allowlist as directory enumeration.
+      if (g_mac_system && mount.fsid == kMacData.fsid) {
+        std::string_view name(guest);
+        const size_t length = name.size();
+        constexpr std::string_view data = path::kMacDataMount;
+        if (name.starts_with(data)) name.remove_prefix(data.size());
+        if (name.starts_with("/Users/")) remember_file(mount.fsid, ino, guest, length);
+        else publish_file(mount.fsid, ino, guest, length);
+      } else publish_file(mount.fsid, ino, guest);
+    }
+    return mount.fsid;
+  };
+  if (const char* image = path::image_guest_path(host_path)) return identify(image);
   size_t rl = strlen(path::root());
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
   if (strncmp(host_path, path::root(), rl) == 0 && (host_path[rl] == '/' || !host_path[rl]))
-    return mount_of(host_path[rl] ? host_path + rl : "/").fsid;
+    return identify(host_path[rl] ? host_path + rl : "/");
+  if (path::has_host_share()) {
+    char mapped[path::kMax];
+    if (path::resource_guest_path(host_path,mapped) &&
+        (std::string_view(mapped) == "/Volumes/Host" || std::string_view(mapped).starts_with("/Volumes/Host/")))
+      return identify(mapped);
+  }
   if (strncmp(host_path, "/dev", 4) == 0 && (host_path[4] == '/' || !host_path[4])) return mount_of("/dev").fsid;
   return -1;
 }
 
-int32_t volume_dev(int fd) {
+int32_t volume_dev(int fd, uint64_t ino, uint64_t* dir_ino) {
   char proc[64], host_path[path::kMax];
   snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
   ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
   if (n <= 0) return -1;
   host_path[n] = 0;
-  return volume_dev(host_path);
+  return volume_dev(host_path, ino, dir_ino);
 }
 
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
@@ -648,6 +1342,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         }
         ++count;
       }
+#ifndef NDEBUG
+      if (g_mac_system && !strcmp(g_exe_path,"/usr/libexec/diskarbitrationd")) {
+        static std::atomic<unsigned> reports{};
+        if (reports.fetch_add(1,std::memory_order_relaxed)<12)
+          ILOG(kLoad,"macOS media mounts pid=%d buffer=%d capacity=%llu count=%llu flags=%u",
+               proc::self_pid(),int(a[0]!=0),(unsigned long long)capacity,
+               (unsigned long long)count,unsigned(a[2]));
+      }
+#endif
       *out = Sys::ok(count);
       return true;
     }
@@ -692,17 +1395,23 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = readonly_volume(hp) ? Sys::fail(d::EROFS_) : host(rmdir(hp));
+      if (!out->err) path::names_changed(hp, nullptr, true);
       return true;
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
-      bool rmd = isat && (a[2] & d::AT_REMOVEDIR_);
+      // macOS rm uses AT_REMOVEDIR_DATALESS for the post-order visit.
+      // This filesystem only has materialized directories. Use rmdir so a
+      // regular file, a link or a nonempty directory is never removed here.
+      constexpr unsigned kRemoveDirDataless = 0x0100;
+      bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | kRemoveDirDataless));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       if (readonly_volume(hp)) {
         struct stat st;
         *out = Sys::fail(lstat(hp, &st) ? d::err(errno) : d::EROFS_);
       } else {
         *out = host(rmd ? rmdir(hp) : unlink(hp));
+        if (!out->err) path::names_changed(hp, nullptr, rmd);
       }
       return true;
     }
@@ -716,6 +1425,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~0x6u) ILOG(kMissing, "renameatx_np flags %#x", fl);
       *out = host(lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2));
+      if (!out->err) path::names_changed(hp, hp2, true);
       return true;
     }
     case B_symlink: case B_symlinkat: {
@@ -794,10 +1504,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_utimes: case B_futimes: {
       struct timeval tv[2], *tp = nullptr;
       if (a[1]) {
-        int64_t v[4];
-        memcpy(v, gp<uint8_t>(a[1]), 32);
-        tv[0] = {v[0], static_cast<suseconds_t>(v[1])};
-        tv[1] = {v[2], static_cast<suseconds_t>(v[3])};
+        // Darwin arm64 timeval pads its 32-bit microsecond field to 8 bytes.
+        // The padding is unspecified and must not reach the host's long.
+        struct DarwinTimeval { int64_t sec; int32_t usec, pad; } v[2];
+        if (!vm::range_in_guest(a[1], sizeof v)) { *out = Sys::fail(d::EFAULT_); return true; }
+        memcpy(v, gp<const void>(a[1]), sizeof v);
+        for (int i = 0; i < 2; ++i) tv[i] = {v[i].sec, v[i].usec};
         tp = tv;
       }
       if (n == B_futimes) { *out = host(futimes(static_cast<int>(a[0]), tp)); return true; }
@@ -825,11 +1537,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
       return true;
-    // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
-    // installs from stalling on host block-device flushes during boot.
-    case B_fsync: case B_fsync_nocancel:
-      *out = fcntl(static_cast<int>(a[0]), F_GETFD) < 0 ? Sys::fail(d::EBADF_) : Sys::ok();
+    case B_fdatasync:
+      *out = host(fdatasync(static_cast<int>(a[0])));
       return true;
+    case B_fsync: case B_fsync_nocancel: {
+      const int fd = static_cast<int>(a[0]);
+      if (loader::macos_profile()) *out = host(fsync(fd));
+      else *out = fcntl(fd, F_GETFD) < 0 ? Sys::fail(d::EBADF_) : Sys::ok();
+      return true;
+    }
     case B_sync: *out = Sys::ok(); return true;
     case B_chdir:
       *out = (e = path::chdir(gstr(a[0]))) ? Sys::fail(e) : Sys::ok();
@@ -841,24 +1557,47 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_pipe: {
       int fds[2];
       if (pipe(fds) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      // Keep shell pipe descriptors out of the low-numbered descriptors
+      // used by Harmony runtime logging during fork.
+      if (has_terminal()) {
+        int read_end = fcntl(fds[0], F_DUPFD, 64);
+        int write_end = fcntl(fds[1], F_DUPFD, 64);
+        if (read_end >= 0 && write_end >= 0) {
+          close(fds[0]); close(fds[1]);
+          fds[0] = read_end; fds[1] = write_end;
+        } else {
+          if (read_end >= 0) close(read_end);
+          if (write_end >= 0) close(write_end);
+        }
+      }
+      if (has_terminal()) { macpipe::remember(fds[0]); macpipe::remember(fds[1]); }
       *out = Sys::ok(static_cast<uint64_t>(fds[0]), static_cast<uint64_t>(fds[1]));
       return true;
     }
     case B_poll: case B_poll_nocancel: {
-      // (struct pollfd*, nfds, timeout ms): the layout and the low event bits are Linux's.
       uint32_t nfds = static_cast<uint32_t>(a[1]);
       if (nfds > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (nfds && !vm::range_in_guest(a[0], sizeof(pollfd)*nfds)) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
       struct pollfd* gfds = gp<struct pollfd>(a[0]);
-      std::vector<struct pollfd> fds(gfds, gfds + nfds);
-      for (auto& f : fds) f.events = static_cast<short>((f.events & 0x3f) | ((f.events & 0xc0) ? POLLIN : 0));
+      std::vector<struct pollfd> fds(nfds);
+      for (uint32_t i=0;i<nfds;++i)
+        fds[i]={gfds[i].fd,macpoll::interest(gfds[i].events),0};
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+      if (has_terminal() && macpoll::waits_for_terminal(fds.data(),nfds,static_cast<int>(a[2]),terminal_input))
+        ipc::watch_service_sleep();
+#endif
       int r = poll(fds.data(), nfds, static_cast<int>(a[2]));
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
+      unsigned ready=0;
       for (uint32_t i = 0; i < nfds; ++i) {
-        short ev = fds[i].revents & 0x3f;
-        if ((ev & POLLIN) && (gfds[i].events & 0x40)) ev |= 0x40;  // POLLRDNORM
+        short ev=macpoll::result(gfds[i].events,fds[i].revents);
+        if (ev) ++ready;
         gfds[i].revents = ev;
       }
-      *out = Sys::ok(static_cast<uint64_t>(r));
+      *out = Sys::ok(ready);
       return true;
     }
     case B_select: case B_select_nocancel: case B_pselect: case B_pselect_nocancel: {
@@ -887,6 +1626,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         int64_t ms = sec * 1000 + (sub + 999999) / 1000000;
         timeout = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
       }
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+      if (has_terminal() && macpoll::waits_for_terminal(fds.data(),fds.size(),timeout,terminal_input))
+        ipc::watch_service_sleep();
+#endif
       int r = poll(fds.data(), fds.size(), timeout);
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (int k = 0; k < 3; ++k)
@@ -929,11 +1672,67 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       bool isat = n == B_getattrlistat;
       uint64_t opts = isat ? a[5] : a[4];
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], !(opts & 1), hp, gpath))) { *out = Sys::fail(e); return true; }
-      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts);
+      struct stat resolved;
+      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], !(opts & 1),
+                  hp, gpath, &resolved))) { *out = Sys::fail(e); return true; }
+      uint32_t* sample = nullptr;
+#if defined(__OHOS__) && !defined(NDEBUG)
+      sample = c.sampled_attributes;
+#endif
+      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts,
+                            -1, nullptr, 0, nullptr, &resolved, sample);
       return true;
     }
-    case B_setattrlist: case B_fsetattrlist: *out = Sys::ok(); return true;
+    case B_setattrlist: case B_fsetattrlist: case B_setattrlistat: {
+      const bool isat = n == B_setattrlistat;
+      const uint64_t* args = a + (isat ? 1 : 0);
+      uint32_t attr[6];
+      if (!vm::range_in_guest(args[1], sizeof attr)) { *out = Sys::fail(d::EFAULT_); return true; }
+      memcpy(attr, gp<void>(args[1]), sizeof attr);
+      // Handle a standalone FinderInfo write only. A mixed bitmap has a
+      // different layout and must never be mistaken for these 32 bytes.
+      if (attr[1] & 0x4000u) {
+        if (attr[0] != 5 || attr[1] != 0x4000u || attr[2] || attr[3] || attr[4] || attr[5] ||
+            args[3] < sizeof(FinderInfo)) { *out = Sys::fail(d::EINVAL_); return true; }
+        if (!vm::range_in_guest(args[2], sizeof(FinderInfo))) { *out = Sys::fail(d::EFAULT_); return true; }
+        const bool by_fd = n == B_fsetattrlist;
+        const int fd = static_cast<int>(a[0]);
+        if (by_fd) {
+          if ((e = fd_guest_path(fd, gpath)) || (e = path::resolve(gpath, false, hp))) {
+            *out = Sys::fail(e); return true;
+          }
+        } else if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, args[0],
+                           !(args[4] & 1), hp))) { *out = Sys::fail(e); return true; }
+        if (readonly_volume(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+        macstat::Mutation mutation;
+        const auto data = gp<void>(args[2]);
+        // at() already resolved any requested links.
+        *out = host(by_fd ? fsetxattr(fd, kFinderInfo, data, sizeof(FinderInfo), 0) :
+                            lsetxattr(hp, kFinderInfo, data, sizeof(FinderInfo), 0));
+        return true;
+      }
+      if (!isat) { *out = Sys::ok(); return true; }
+      // utimensat (including touch on a new shell history file). Darwin
+      // serializes modification time before access time, in bitmap order.
+      if (attr[0] != 5 || (attr[1] & ~0x1400u) || attr[2] || attr[3] || attr[4] || attr[5]) {
+        *out = Sys::fail(d::ENOSYS_); return true;
+      }
+      const bool follow = !(a[5] & 1);
+      if ((e = at(static_cast<int64_t>(a[0]), a[1], follow, hp))) { *out = Sys::fail(e); return true; }
+      if (readonly_volume(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      timespec times[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
+      size_t used = 0;
+      for (int i = 1; i >= 0; --i) {
+        if (!(attr[1] & (i ? 0x400u : 0x1000u))) continue;
+        if (a[4] < used+16 || !vm::range_in_guest(a[3], used+16)) {
+          *out = Sys::fail(d::EFAULT_); return true;
+        }
+        memcpy(&times[i], gp<void>(a[3]+used), 16);
+        used += 16;
+      }
+      *out = host(utimensat(AT_FDCWD, hp, times, follow ? 0 : AT_SYMLINK_NOFOLLOW));
+      return true;
+    }
     case B_shm_open: case B_shm_unlink: {
       // POSIX shared memory objects: files shared by every process through the host
       // file system.
@@ -1019,14 +1818,38 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // with its u32 length; the directory offset moves past the entries returned.
       int dfd = static_cast<int>(a[0]);
       char dir_guest[path::kMax];
-      if ((e = fd_guest_path(dfd, dir_guest))) { *out = Sys::fail(e); return true; }
       if (a[4] & 0x40) {  // FSOPT_LIST_SNAPSHOT (fs_snapshot_list): volumes here have none
+        if ((e = fd_guest_path(dfd, dir_guest))) { *out = Sys::fail(e); return true; }
         *out = Sys::ok(0);
         return true;
       }
       // FTS calls again to detect EOF. Don't revalidate a directory's
       // physical path or rebuild the attribute context for an empty read.
       // Keep the original offset until a successful batch can be consumed.
+      alignas(8) uint8_t dbuf[4096];
+      const auto read_batch = [&](uint64_t left) {
+        const size_t n = BulkIdentity::read_size(left);
+        const long result = syscall(SYS_getdents64, dfd, dbuf, n);
+        // A filesystem may return longer names. An undersized buffer
+        // then fails without advancing past the next record.
+        if (result < 0 && errno == EINVAL && n < sizeof dbuf)
+          return syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
+        return result;
+      };
+      off_t pos = lseek(dfd, 0, SEEK_CUR);
+      if (pos < 0) { *out = Sys::fail(d::err(errno)); return true; }
+      static thread_local BulkIdentity::ReadHint hint;
+      long nb = read_batch(hint.take(dfd, pos, a[1], a[3]));
+      if (nb <= 0) { *out = nb ? Sys::fail(d::err(errno)) : Sys::ok(0); return true; }
+      // Delay /proc/self/fd resolution until we have actual entries. If
+      // the descriptor cannot be resolved, roll back the initial read.
+      // A nonempty getdents64 cannot come from a projected regular
+      // file. Keep the directory device/inode check below.
+      if ((e = fd_physical_guest_path(dfd, dir_guest))) {
+        if (lseek(dfd, pos, SEEK_SET) < 0) e = d::err(errno);
+        *out = Sys::fail(e);
+        return true;
+      }
 #if defined(__OHOS__)
       const bool desktop_test = proc::self_pid() == 1 && getenv("MINE_TEST_VIRTUAL_DISPLAY");
       const bool compact_agents = desktop_test && !strcmp(dir_guest, "/System/Library/LaunchAgents");
@@ -1034,11 +1857,21 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // Do not advertise a service that will crash and leave XPC clients waiting.
       // The host owns background scheduling while this foreground app runs.
       const bool virtual_daemons = desktop_test && !strcmp(dir_guest, "/System/Library/LaunchDaemons");
-      auto omit_optional_agent = [](const char* file) {
+      // The standalone display has no iOS USB multiplexing transport.
+      // Only launchd's optional Apple device job is affected. Keep all
+      // other entries and the normal view of both firmlink paths intact.
+      const bool apple_daemons = desktop_test &&
+          (!strcmp(dir_guest, "/Library/Apple/System/Library/LaunchDaemons") ||
+           !strcmp(dir_guest, "/System/Volumes/Data/Library/Apple/System/Library/LaunchDaemons"));
+      const bool local_services = virtual_daemons && getenv("MINE_TEST_LOCAL_SERVICES");
+      const bool static_backdrop = compact_agents && getenv("MINE_TEST_LOCAL_SERVICES") &&
+                                   getenv("MINE_TEST_STATIC_BACKDROP");
+      auto omit_optional_job = [](const char* file, bool daemon, bool local=false,
+                                  bool static_backdrop=false) {
         if (strncmp(file, "com.apple.", 10)) return false;
-        // Optional UI, media, radio and cloud jobs on the standalone test volume.
+        // Optional jobs only. Keep Campo and Core Spotlight discoverable for Apps.
         // Exact names only. No persistent changes to either Data or System.
-        static const char* const jobs[] = {
+        static constexpr std::string_view jobs[] = {
           "controlcenter.PreloginSystemBannerRenderer", "AirPlayUIAgent",
           "CommCenter-osx", "BTServerAgent.le", "cloudpaird", "RapportUIAgent",
           "GameController.gamecontrolleragentd", "cmio.ContinuityCaptureAgent",
@@ -1047,35 +1880,133 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           "CallHistorySyncHelper", "chronod", "cloudd", "syncdefaultsd",
           "sociallayerd", "routined", "CoreLocationAgent", "Maps.mapssyncd",
           "biomesyncd", "BiomeAgent", "ContextStoreAgent", "knowledge-agent",
-          "suggestd", "triald", "replicatord", "corespotlightd", "Siri.agent"
+          "suggestd", "triald", "replicatord", "Siri.agent",
+          "amp.mediasharingd", "appplaceholdersyncd", "amsengagementd",
+          "contacts.donation-agent", "corespeechd", "appleseed.seedusaged", "icdd", "mobiletimerd",
+          "AMPDeviceDiscoveryAgent", "linkd", "replayd", "intelligentroutingd",
+          "liveactivitiesd", "milod", "wifi.WiFiAgent", "inputanalyticsd", "duetexpertd",
+          "coreservices.useractivityd", "calaccessd", "bird", "notificationcenterui",
+          "usernotificationsd", "donotdisturbd",
+          "assistantd", "assistant_cdmd", "assistant_service", "speechmaintenanced",
+          "siriknowledged", "siriinferenced", "sirittsd", "SiriTTSTrainingAgent",
+          "intelligencecontextd", "intelligenceflowd", "intelligenceplatformd",
+          "intelligencetasksd", "generativeexperiencesd", "visualintelligenced",
+          "parsecd", "parsec-fbf", "analyticsagent", "itunescloudd", "amsondevicestoraged",
+          "appstoreagent", "appstorecomponentsd", "MTLAssetUpgraderD", "remindd",
+          "accessibility.heard", "screensharing.agent", "screensharing.MessagesAgent",
+          "screensharing.menuextra", "siriactionsd", "siriappintentsd", "AMPArtworkAgent",
+          "GamePolicyAgent", "ptpcamerad",
+          // The virtual desktop has no mobile hardware repair endpoint.
+          "mobilerepaird",
+          // No voice asset downloads in the compact desktop. Its asset agent
+          // otherwise loops launching unsupported speech plug-ins at login.
+          "accessibility.axassetsd"
         };
-        const auto n = strlen(file + 10);
-        if (n <= 6 || strcmp(file + 10 + n - 6, ".plist")) return false;
-        for (const char* name : jobs)
-          if (strlen(name) == n - 6 && !memcmp(name, file + 10, n - 6)) return true;
-        return false;
+        // The foreground-only guest has no radio, cameras, remote accessories
+        // or background media/continuity endpoints. Keep both providers
+        // of com.apple.coremedia.routingcontext.xpc visible for local audio.
+        static constexpr std::string_view daemons[] = {
+          "apsd", "dasd-OSX", "nearbyd", "mediaremoted",
+          "GameController.gamecontrollerd", "corespeechd.system", "cmio.registerassistantservice",
+          "cmio.videodriverkithostextension", "cmio.uvcassistantextension", "cameracaptured",
+          "appleh13camerad", "modelmanagerd", "nfcd", "uarpd", "uarpassetmanagerd",
+          "accessoryupdaterd", "cloudd", "wallpaper.export", "modelcatalogd",
+          "triald.system", "contextstored", "biomed", "ospredictiond", "coreduetd",
+          "postfix.master", "postfix.newaliases", "nfsconf", "nfsd", "screensharing",
+          "backupd", "backupd-helper", "corecaptured", "gamepolicyd",
+          "PerfPowerServices", "PerfPowerServicesExtended", "powerexperienced",
+          "wifiFirmwareLoader", "accessoryaccessd", "appleh16camerad",
+          // The host owns panel brightness. No Apple Neural Engine, SCSI
+          // bus or hardware repair interface is exposed by this profile.
+          "aned", "aneuserd", "scsid", "corebrightnessd", "corerepaird"
+        };
+        // Keep the lists grouped by purpose. Build their sorted views at
+        // compile time so directory reads neither allocate nor rescan names.
+        constexpr auto sorted = [](const auto& entries) {
+          auto names = std::to_array(entries);
+          std::sort(names.begin(), names.end());
+          return names;
+        };
+        static constexpr auto agents = sorted(jobs);
+        static constexpr auto services = sorted(daemons);
+        // Standalone desktop trial. No store, LAN content distribution,
+        // Apple remote devices, network shares or physical boot installer.
+        // Keep system updates, trust, media routing and local DNS intact.
+        static constexpr std::string_view optional[] = {
+          "appstored", "AssetCache.builtin", "AssetCacheLocatorService",
+          "AssetCacheManagerService", "AssetCacheTetheratorService",
+          "netbiosd", "smb.preferences", "remoted", "InstallerProgress",
+          "bootinstalld", "analyticsd", "systemstats.analysis", "warmd",
+          // No guest automount maps, BLE accessories or physical Apple
+          // sensors. Power and thermal management stay with HarmonyOS.
+          "autofsd", "automountd", "PowerUIAgent", "thermalmonitord",
+          "icloud.searchpartyd"
+        };
+        static constexpr auto background = sorted(optional);
+        std::string_view name(file + 10);
+        if (name.size() <= 6 || !name.ends_with(".plist")) return false;
+        name.remove_suffix(6);
+        if (!daemon && static_backdrop && name == "wallpaper") return true;
+        if (daemon && local && std::binary_search(background.begin(), background.end(), name))
+          return true;
+        return daemon ? std::binary_search(services.begin(), services.end(), name)
+                      : std::binary_search(agents.begin(), agents.end(), name);
       };
 #endif
-      uint8_t dbuf[4096];
-      off_t pos = lseek(dfd, 0, SEEK_CUR);
-      if (pos < 0) { *out = Sys::fail(d::err(errno)); return true; }
-      long nb = syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
-      if (nb <= 0) { *out = nb ? Sys::fail(d::err(errno)) : Sys::ok(0); return true; }
       char dir_host[path::kMax];
       // The directory is already open. Check that its physical path still
       // round-trips, including the device and inode, before reusing it.
-      if (!path::directory_mapping(dfd, dir_guest, dir_host) &&
+      uint64_t parent_ino = 0;
+      if (!path::directory_mapping(dfd, dir_guest, dir_host, &parent_ino) &&
           (e = path::resolve(dir_guest, true, dir_host))) {
         if (lseek(dfd, pos, SEEK_SET) < 0) e = d::err(errno);
         *out = Sys::fail(e);
         return true;
       }
-      const size_t host_len = strlen(dir_host);
-      const size_t guest_len = !strcmp(dir_guest, "/") ? 0 : strlen(dir_guest);
+      // Reuse the directory identity checked against this descriptor for
+      // this batch only. Firmlinks and overlay entries can change mounts.
+      // Use the same attribute snapshot for eligibility and every packed record.
+      uint32_t attrs[6];
+      memcpy(attrs, gp<uint8_t>(a[1]), sizeof attrs);
+      const uint64_t verified_directory = parent_ino;
+      uint32_t identity_dev = 0;
+      const bool mounts = path::directory_has_mounts(dir_guest);
+      const Mount* batch_mount = nullptr;
+      if (parent_ino && g_mac_system) {
+        const Mount& m = mount_of(dir_guest);
+        batch_mount = directory_mount(dir_guest, m, mounts);
+        if (bundle_identity_request(attrs) &&
+            (&m == &kMacSystem || &m == &kMacAppCryptex || &m == &kMacOsCryptex || &m == &kMacData))
+          identity_dev = m.fsid;
+        if (!(attrs[1] & (0x4000000u | 0x80u))) parent_ino = 0;
+        else if (volume_root(m, dir_guest))
+          parent_ino = 2;
+        else
+          remember_file(m.fsid, parent_ino, dir_guest);
+      } else parent_ino = 0;
+      BulkIdentity layout;
+      if (identity_dev && batch_mount)
+        layout.prepare(attrs[1], attrs[5], identity_dev, mount_type(*batch_mount), parent_ino,
+                       a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/);
+      const bool images = path::directory_has_images(dir_guest);
+      const size_t host_len = bulk_parent_length(dir_host);
+      const size_t guest_len = bulk_parent_length(dir_guest);
       char ch[path::kMax], cg[path::kMax];
       memcpy(ch, dir_host, host_len);
       memcpy(cg, dir_guest, guest_len);
       ch[host_len] = cg[guest_len] = '/';
+      // A verified, unredirected directory uses the same volume for
+      // every child. Avoid expanding a host path and fabricating a full
+      // stat when the dirent already supplies every requested attribute.
+      const bool direct_dirents = layout.fixed && !images && !mounts;
+      // Only confirmed directories on the immutable system mount. Data,
+      // firmlinks, overlays and Cryptex aliases keep live type lookups.
+      const uint64_t system_dir = direct_dirents && (attrs[1] & (8 | 0x4000)) &&
+          path::has_macos_firmlinks() && immutable_listing({dir_guest, guest_len}, batch_mount)
+          ? verified_directory : 0;
+      const auto hints = direct_dirents && layout.ids && batch_mount ?
+          system_children(identity_dev, {dir_guest, guest_len}) : HintScope::PerName;
+      uint64_t packed_host = 0;
       uint64_t used = 0, count = 0;
       while (nb > 0) {
         bool full = false;
@@ -1084,9 +2015,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
 #if defined(__OHOS__)
-          if ((compact_agents && omit_optional_agent(de->d_name)) ||
-              (virtual_daemons && (!strcmp(de->d_name, "com.apple.apsd.plist") ||
-                                    !strcmp(de->d_name, "com.apple.dasd-OSX.plist")))) {
+          // The imported desktop uses the original launchd jobs and boot
+          // helpers. Restore local agents only for PID 1's agent listing.
+          const bool agent_needed = compact_agents && getenv("MINE_TEST_LOCAL_SERVICES") &&
+              idroid::pane_dependency::discover(de->d_name);
+          if ((apple_daemons && !strcmp(de->d_name, "com.apple.usbmuxd.plist")) ||
+              (local_services && idroid::pane_dependency::firmware_updater(de->d_name)) ||
+              ((compact_agents || virtual_daemons) && getenv("MINE_TEST_LOCAL_SERVICES") &&
+               idroid::pane_dependency::omit_container_idle_job(de->d_name, virtual_daemons)) ||
+              (!agent_needed && (compact_agents || virtual_daemons) &&
+               omit_optional_job(de->d_name, virtual_daemons, local_services, static_backdrop))) {
             pos = de->d_off;
             continue;
           }
@@ -1098,25 +2036,75 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
             *out = count ? Sys::ok(count) : Sys::fail(d::ENAMETOOLONG_);
             return true;
           }
+          if (direct_dirents && de->d_ino > 2) {
+            mode_t kind = snapshot_kind(de->d_type, attrs[1]);
+            // The zero-filled header is valid only after a verified ENODATA
+            // on this immutable directory entry in the current generation.
+            if (layout.finder_at) {
+              const bool dir = de->d_type == DT_DIR;
+              kind = system_dir && (dir || de->d_type == DT_REG) &&
+                  macstat::system_hint(system_dir, de->d_ino, dir, true)
+                  ? (dir ? S_IFDIR : S_IFREG) : 0;
+            } else if (!kind && system_dir && de->d_type == DT_REG && macstat::system_regular(system_dir, de->d_ino))
+              kind = S_IFREG;
+            // The virtual console's backing path always ends in /console.
+            if (kind && (bytes != sizeof("console") || strcmp(de->d_name, "console"))) {
+              const auto length = layout.emit(gp<uint8_t>(a[2] + used), a[3] - used, de->d_name,
+                                              bytes, de->d_ino, vnode_type(kind));
+              if (!length) { full = true; break; }
+              if (layout.ids) {
+                memcpy(cg + guest_len + 1, de->d_name, bytes);
+                remember_file(identity_dev, de->d_ino, cg, guest_len + bytes, hints);
+              }
+              used += length;
+              packed_host += de->d_reclen;
+              ++count;
+              pos = de->d_off;
+              continue;
+            }
+          }
           memcpy(ch + host_len + 1, de->d_name, bytes);
           memcpy(cg + guest_len + 1, de->d_name, bytes);
           // Built aside: an entry is returned whole or not at all (getattrlist itself
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;
           alignas(8) uint8_t rec[8192];
-          const char* image = path::image_host_path(cg);
-          // Use the open parent for physical subdirectories. Regular files
-          // still need the HSL virtual link check and overlay selection.
-          struct stat subdir;
-          const bool physical = !image && de->d_type == DT_DIR &&
-              !fstatat(dfd, de->d_name, &subdir, AT_SYMLINK_NOFOLLOW) &&
-              S_ISDIR(subdir.st_mode) && subdir.st_ino == de->d_ino;
-          Sys r = do_getattrlist(image ? image : ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
-                                 1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/),
-                                 -1, physical ? &subdir : nullptr);
-          if (r.err) { pos = de->d_off; continue; }  // gone meanwhile
+          const char* image = images ? path::image_host_path(cg) : nullptr;
+          struct stat leaf;
+          char target[path::kMax];
+          const bool possible_link = mounts && !image && path::firmlink_name(de->d_name);
+          const bool mapped = possible_link && path::firmlink_entry(cg, target, &leaf);
+          const Mount* identity_mount = identity_dev && !(attrs[1] & 0x4000) && !image && !possible_link ?
+              dirent_identity(identity_dev, de->d_ino, de->d_type, attrs[1], cg, &leaf, batch_mount) : nullptr;
+          const bool physical = mapped || identity_mount ||
+              (!image && path::directory_entry(dfd, de->d_name, ch, de->d_ino, &leaf));
           uint32_t len = 0;
-          memcpy(&len, rec, 4);
+          if (layout.fixed && physical && !mapped && !possible_link && !image &&
+              leaf.st_ino > 2 && !path::console_node(ch)) {
+            FinderInfo info;
+            if (layout.finder_at) info = finder_info(ch, -1, false, &leaf);
+            len = layout.emit(gp<uint8_t>(a[2] + used), left, de->d_name, bytes,
+                              leaf.st_ino, vnode_type(leaf.st_mode),
+                              layout.finder_at ? info.data() : nullptr);
+            if (!len) { full = true; break; }
+            if (system_dir && (de->d_type == DT_REG || (layout.finder_at && de->d_type == DT_DIR)))
+              macstat::remember_system_entry(system_dir, leaf);
+            if (layout.ids) remember_file(identity_dev, leaf.st_ino, cg, guest_len + bytes, hints);
+            used += len;
+            packed_host += de->d_reclen;
+            ++count;
+            pos = de->d_off;
+            continue;
+          }
+          {
+            Sys r = do_getattrlist(image ? image : mapped ? target : ch, cg, reinterpret_cast<uint64_t>(attrs),
+                                   reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
+                                   1 /*NOFOLLOW*/ | 0x20 /*EXTENDED*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/),
+                                   -1, physical ? &leaf : nullptr, mapped || image ? 0 : parent_ino,
+                                   physical && !mapped && batch_mount ? batch_mount : identity_mount);
+            if (r.err) { pos = de->d_off; continue; }  // gone meanwhile
+            memcpy(&len, rec, 4);
+          }
           // Records are 8-byte aligned and their length includes the padding (fts walks
           // them by length).
           uint64_t adv = (len + 7) & ~7ull;
@@ -1136,10 +2124,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           if (!count) { *out = Sys::fail(d::ERANGE_); return true; }
           break;
         }
-        // d_off of the last consumed record is the cursor for the next batch.
-        nb = syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
+        if (direct_dirents && layout.batch_complete(a[3], used)) break;
+        nb = read_batch(direct_dirents ? layout.refill_size(a[3],used) : a[3]-used);
         if (nb < 0 && !count) { *out = Sys::fail(d::err(errno)); return true; }
       }
+      if (direct_dirents && nb > 0) hint.learn(dfd, pos, a[1], a[3], used, packed_host);
       *out = Sys::ok(count);
       return true;
     }
@@ -1158,6 +2147,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_setxattr: case B_fsetxattr: {
+      macstat::Mutation mutation;
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
@@ -1170,6 +2160,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_removexattr: case B_fremovexattr: {
+      macstat::Mutation mutation;
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
@@ -1185,11 +2176,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_listxattr: case B_flistxattr: *out = Sys::ok(0); return true;
     case B_setsid:
       setsid();  // best effort on the host; the guest always becomes a session leader
-      *out = Sys::ok(static_cast<uint64_t>(proc::self_pid()));
+      *out = proc::set_group(0, 0, true);
       return true;
-    case B_getsid: *out = Sys::ok(static_cast<uint64_t>(a[0] ? a[0] : 1)); return true;
-    case B_setpgid: *out = Sys::ok(); return true;
-    case B_getpgid: case B_getpgrp: *out = Sys::ok(1); return true;
+    case B_setpgid: *out = proc::set_group(int(a[0]), int(a[1]), false); return true;
+    case B_getsid: case B_getpgid: case B_getpgrp: {
+      int group = proc::group_of(n == B_getpgrp ? 0 : int(a[0]), n == B_getsid);
+      *out = group < 0 ? Sys::fail(d::ESRCH_) : Sys::ok(group);
+      return true;
+    }
     case B_setuid: case B_seteuid: case B_setgid: case B_setegid:
     case B_setreuid: case B_setregid: {
       // XNU's rules: the superuser sets any id (setuid/setgid set all three); others

@@ -1,1 +1,17 @@
-export function start(filesDir: string, mode: string, resourceDir?: string): number;
+export function setPanelSurface(surfaceId: string): boolean;
+export function reportMemoryLevel(level: number): boolean;
+export function start(filesDir: string, mode: string, resourceDir?: string, chipType?: string, compatibility?: boolean): number;
+export function stopSession(): number;
+export function inspectEnvironment(filesDir: string): string;
+export function selectDataVolume(filesDir: string, target: string): number;
+export function setConfigFlag(filesDir: string, name: string, enabled: boolean): number;
+export function readSessionStatus(direct: boolean, readbacks: number): string;
+export function takeDiagnosticLog(): string;
+export function checkGraphics(): string;
+export function readStorageUsage(filesDir: string): string;
+export function cleanStorage(filesDir: string): string;
+export function prepareRestoreFd(filesDir: string, fd: number, fileName: string, resourceDir: string,
+  password: string, automatic: boolean): number;
+export function readImportStatus(): string;
+export function installApplicationFd(filesDir: string, fd: number, resourceDir: string): number;
+export function cancelImport(): number;

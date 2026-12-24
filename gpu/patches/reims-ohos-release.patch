@@ -1,0 +1,93 @@
+--- a/crates/reims-vgpu/src/graphics/present.rs
++++ b/crates/reims-vgpu/src/graphics/present.rs
+@@ -711,6 +711,9 @@
+     reading: Vec<u64>,
+     // Protect delivery order between the refresh and the OHOS swap thread.
+     delivering: bool,
++    // Only a successful window swap of the single outstanding present
++    // can be retried when its draw or an earlier reader lets go.
++    waiting_swap: Option<u64>,
+ }
+ 
+ /// A present shown and not yet answered.
+@@ -1202,6 +1205,7 @@
+                 owed: VecDeque::new(),
+                 reading: Vec::new(),
+                 delivering: false,
++                waiting_swap: None,
+             }),
+             now,
+         }
+@@ -1245,6 +1249,7 @@
+     pub(crate) fn shown(&self, answer: A, taken: Taken) {
+         let shown = (self.now)();
+         let mut state = self.state.lock();
++        state.waiting_swap = None;
+         state.next += 1;
+         state.owed.push_back(Owed {
+             answer,
+@@ -1326,6 +1331,12 @@
+                 owed.drawn = Some(drawn);
+             }
+         }
++        // Completion and swap arrive on different threads. Retry under
++        // the same checks, never sending from inside the state lock.
++        if let Some(number) = state.waiting_swap {
++            drop(state);
++            self.send_ready(Some(number));
++        }
+     }
+ 
+     /// A refresh of the device's display: the presents shown before it are answered, oldest
+@@ -1348,11 +1359,18 @@
+         let summed = super::summary::on();
+         let mut timings = Vec::new();
+         let mut summary = Vec::new();
++        let resumed;
+         let answers: Vec<A> = {
+             let mut state = self.state.lock();
+             if let Some(number) = swap {
+                 let released = state.owed.front().is_some_and(|p| p.taken_by_draw && p.drawn.is_some());
+                 if !swap_matches(state.next, state.owed.len(), number, released, &state.reading) {
++                    if state.next.checked_sub(1) == Some(number)
++                        && state.owed.len() == 1
++                        && state.owed.front().is_some_and(|p| p.taken_by_draw)
++                    {
++                        state.waiting_swap = Some(number);
++                    }
+                     return;
+                 }
+             } else {
+@@ -1390,6 +1408,8 @@
+             if answers.is_empty() {
+                 return;
+             }
++            resumed = swap.is_some() && swap == state.waiting_swap;
++            state.waiting_swap = None;
+             state.delivering = true;
+             answers
+         };
+@@ -1397,13 +1417,21 @@
+             answer.answer_ok();
+         }
+         self.state.lock().delivering = false;
++        #[cfg(not(target_env = "ohos"))]
++        let _ = resumed;
+         #[cfg(target_env = "ohos")]
+         if swap.is_some() {
+             use std::sync::atomic::{AtomicU64, Ordering};
+             static SWAPS: AtomicU64 = AtomicU64::new(0);
++            static RELEASES: AtomicU64 = AtomicU64::new(0);
+             let total = SWAPS.fetch_add(1, Ordering::Relaxed) + 1;
+-            if total <= 3 || total % 32 == 0 {
+-                log::info!("OHOS panel swap ack total {total}");
++            let late = if resumed {
++                RELEASES.fetch_add(1, Ordering::Relaxed) + 1
++            } else {
++                RELEASES.load(Ordering::Relaxed)
++            };
++            if total <= 3 || total % 32 == 0 || (resumed && late <= 3) {
++                log::info!("OHOS panel swap ack total {total} after release {late}");
+             }
+         }
+         for timing in timings {

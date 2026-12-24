@@ -3,7 +3,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(idroid LANGUAGES C CXX ASM)
 
-# Android arm64 only: configure with the NDK toolchain (scripts/build.sh).
+# HarmonyOS builds link iKernel into both ARM64 entry libraries.
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -53,9 +53,23 @@ set(IKERNEL_SOURCES
   kernel/kevent.cpp
 )
 if(CMAKE_SYSTEM_NAME STREQUAL "OHOS")
-  # rootless-init walks the entire imported volume on every full macOS boot.
+  # Keep debug diagnostics while optimizing guest syscall, IPC and VM hot paths.
   set_property(SOURCE kernel/path.cpp kernel/darwin.cpp kernel/bsd_fs.cpp kernel/loader.cpp
+      kernel/bsd.cpp kernel/bsd_sysctl.cpp kernel/bsd_net.cpp kernel/bsd_proc.cpp
+      kernel/bsd_misc.cpp kernel/proc.cpp kernel/trap.cpp kernel/vm.cpp kernel/memobj.cpp
+      kernel/mach.cpp kernel/mig.cpp kernel/ipc.cpp kernel/kevent.cpp kernel/shm.cpp
+      kernel/host_memory.cpp kernel/threads.cpp kernel/gpu.cpp kernel/iosurface.cpp
+      kernel/iokit.cpp kernel/commpage.cpp kernel/log.cpp
       APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
+  # Hot host thread state is accessed on entry and during signal dispatch.
+  # Use OHOS ELF TLS for these small, trivially initialized fields. Leave
+  # large per-thread mapping buffers on the toolchain's lazy allocation path.
+  option(MINE_OHOS_NATIVE_THREAD_STATE "Use ELF TLS for small kernel thread fields" ON)
+  if(MINE_OHOS_NATIVE_THREAD_STATE)
+    set_property(SOURCE kernel/signals.cpp kernel/threads.cpp kernel/trap.cpp
+        kernel/ipc.cpp kernel/kevent.cpp kernel/iokit.cpp kernel/bsd_misc.cpp kernel/proc.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -fno-emulated-tls)
+  endif()
   add_library(ikernel STATIC ${IKERNEL_SOURCES})
   set_target_properties(ikernel PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_compile_options(ikernel PRIVATE -ffixed-x18)

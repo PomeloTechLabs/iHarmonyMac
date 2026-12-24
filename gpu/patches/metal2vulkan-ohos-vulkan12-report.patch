@@ -1,0 +1,82 @@
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1298,7 +1298,8 @@
+     decide(&unsafe { query(entry, instance, physical) })
+ }
+ 
+-/// Reads what [`decide`] needs. A device below Vulkan 1.3 gets its version read alone.
++/// Reads what the runtime needs and, on OHOS, reports the Vulkan 1.2
++/// device's other blockers without changing device admission.
+ ///
+ /// # Safety
+ ///
+@@ -1325,7 +1326,8 @@
+             time_domains: Vec::new(),
+             generated_commands: crate::dgc::DgcProperties::default(),
+         };
+-        if version < VERSION {
++        let legacy = cfg!(target_env = "ohos") && version >= vk::API_VERSION_1_2;
++        if version < VERSION && !legacy {
+             return queried;
+         }
+         // A device whose extensions cannot be listed offers none the floor can rely on.
+@@ -1405,8 +1407,18 @@
+         } = &mut queried.features;
+         let mut features = vk::PhysicalDeviceFeatures2::default()
+             .push_next(&mut *vulkan11)
+-            .push_next(&mut *vulkan12)
+-            .push_next(&mut *vulkan13);
++            .push_next(&mut *vulkan12);
++        if version >= vk::API_VERSION_1_3 {
++            features = features.push_next(&mut *vulkan13);
++        }
++        // This is an extension-specific query on 1.2, separate from
++        // the core 1.3 contract. It does not enable the feature.
++        let mut sync2 = vk::PhysicalDeviceSynchronization2Features::default();
++        let sync2_extension = version < vk::API_VERSION_1_3
++            && listed(ash::khr::synchronization2::NAME);
++        if sync2_extension {
++            features = features.push_next(&mut sync2);
++        }
+         if maximal_reconvergence_listed {
+             features = features.push_next(&mut *maximal_reconvergence);
+         }
+@@ -1469,6 +1481,19 @@
+         }
+         instance.get_physical_device_features2(physical, &mut features);
+         *core = features.features;
++        if legacy && version < VERSION {
++            log::info!(
++                target: "reims_vgpu::startup",
++                "legacy synchronization2={} subgroupWidth={}",
++                u32::from(sync2.synchronization2 == vk::TRUE),
++                {
++                    let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
++                    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
++                    instance.get_physical_device_properties2(physical, &mut properties);
++                    subgroup.subgroup_size
++                }
++            );
++        }
+         vulkan11.p_next = std::ptr::null_mut();
+         vulkan12.p_next = std::ptr::null_mut();
+         vulkan13.p_next = std::ptr::null_mut();
+@@ -1517,12 +1542,13 @@
+ 
+ /// Decides from what [`query`] read.
+ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
++    let mut missing = Vec::new();
+     if device.version < VERSION {
+-        return Err(BelowFloor {
+-            missing: vec![Missing::Version(device.version)],
+-        });
+-    }
+-    let mut missing = Vec::new();
++        missing.push(Missing::Version(device.version));
++        if !cfg!(target_env = "ohos") || device.version < vk::API_VERSION_1_2 {
++            return Err(BelowFloor { missing });
++        }
++    }
+     let calibrated = ash::ext::calibrated_timestamps::NAME;
+     let required_extension = |name| !cfg!(target_env = "ohos") || name != calibrated;
+     for &extension in DEVICE_EXTENSIONS.iter().filter(|&&name| required_extension(name)) {

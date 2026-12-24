@@ -19,11 +19,13 @@
 #include <vector>
 
 #include "gpu.h"
+#include "gpu_link.h"
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
 #include "shm.h"
 #include "vm.h"
+#include "mac_reuse.h"
 
 namespace idroid::iosurface {
 namespace {
@@ -43,6 +45,8 @@ constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18, kStDi
 // ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
+static_assert(gpulink::SurfaceSeeds::kState == kStatePage && gpulink::SurfaceSeeds::kLock == kStSeed);
+static_assert(gpulink::SurfaceSeeds::kUnlock == kStOnGpu + sizeof(uint32_t));
 
 struct Surface {
   bool used;
@@ -56,15 +60,60 @@ struct Surface {
   bool dying;
   bool on_gpu;  // the GPU was asked to work on it in place
   uint64_t ram_at, ram_len;
+  unsigned ports;  // independent Mach port pins included in refs
 };
 
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
   Surface s[kMaxSurfaces];
+  // Index into s, ordered by ram_at. Dying slots stay in this index
+  // until the GPU has released the bytes and the file hole is punched.
+  uint16_t order[kMaxSurfaces];
+  unsigned occupied;
+  std::atomic<bool> editing;
+  std::atomic<unsigned> pending;
+  unsigned cursor;
+  uint8_t retry[kMaxSurfaces];  // keep the scan to one page
+  // Only tasks that map a surface allocate the 16 KiB row. No guest
+  // addresses here. A surviving process can release a killed task's row.
+  struct Clients {
+    uint64_t epoch;
+    uint32_t* counts;
+  } clients[ipc::kMaxTasks];
+  // A row pins the exact slots even when the IPC task number is reused.
+  // The ring and all rows live in shared memory. No guest addresses.
+  struct ExitRow { uint32_t* counts; int task; } exits[ipc::kMaxTasks];
+  unsigned head, queued;
+  bool collecting;
+
 };
 
 Table* g;
+uint64_t local_epoch;
+
+// g->lock held. A positive count pins the exact Surface slot until
+// drop_global, including while a detached row waits for the IPC unlock.
+bool add_client(Surface& s, int task, uint32_t n=1) {
+  if (unsigned(task)>=ipc::kMaxTasks || !n || n>uint32_t(INT32_MAX-s.refs)) return false;
+  auto& owner=g->clients[task];
+  if (task==ipc::current_task() && local_epoch!=owner.epoch) return false;
+  if (!owner.counts) owner.counts=shm::make<uint32_t>(kMaxSurfaces);
+  owner.counts[&s-g->s]+=n;
+  s.refs+=n;
+  return true;
+}
+
+bool remove_client(Surface& s) {
+  const int t=ipc::current_task();
+  if (unsigned(t)>=ipc::kMaxTasks) return false;
+  auto& owner=g->clients[t];
+  if (local_epoch!=owner.epoch || !owner.counts) return false;
+  auto& n=owner.counts[&s-g->s];
+  if (!n) return false;
+  --n;
+  return true;
+}
 
 // This process's mappings (g_local_lock: its threads make and drop them at the same time,
 // the one that shows the display's swaps among them).
@@ -88,24 +137,87 @@ Surface* find(uint32_t id) {
   return nullptr;
 }
 
-// Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
-// held): the lowest that fits, whole pages. False where none does.
-bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
-  // The parts taken, in order: few enough (kMaxSurfaces) to sort at each create.
-  static thread_local std::vector<std::pair<uint64_t, uint64_t>> taken;
-  taken.clear();
-  for (const auto& s : g->s)
-    if (s.used && s.in_ram) taken.emplace_back(s.ram_at, s.ram_len);
-  std::sort(taken.begin(), taken.end());
-  uint64_t from = 0;
-  for (const auto& [start, bytes] : taken) {
-    if (start >= from && start - from >= len) break;
-    if (start + bytes > from) from = start + bytes;
+// Called with g->lock held. Its owner can die mid-memmove. Rebuild
+// from canonical slots on lock recovery, never trust a partial index.
+void ensure_order() {
+  if (!g->editing.load(std::memory_order_acquire)) return;
+  g->occupied=0;
+  for (int i=0;i<kMaxSurfaces;++i)
+    if (g->s[i].used && g->s[i].in_ram) g->order[g->occupied++]=i;
+  std::sort(g->order,g->order+g->occupied,[](uint16_t l,uint16_t r) {
+    return g->s[l].ram_at<g->s[r].ram_at;
+  });
+  g->editing.store(false,std::memory_order_release);
+}
+
+// First fit, including the state page. No heap traffic or sorting on a
+// normal allocation. Position is valid until the caller drops g->lock.
+bool ram_room(uint64_t len, uint64_t size, uint64_t* at, unsigned* position) {
+  ensure_order();
+  if (g->occupied==kMaxSurfaces || !len || len>size) return false;
+  uint64_t from=0;
+  unsigned pos=0;
+  for (;pos<g->occupied;++pos) {
+    const auto& s=g->s[g->order[pos]];
+    if (s.ram_at<from || s.ram_at>size || s.ram_len>size-s.ram_at) return false;
+    if (s.ram_at-from>=len) break;
+    from=s.ram_at+s.ram_len;
   }
-  if (from > size || len > size - from) return false;
-  *at = from;
+  if (len>size-from) return false;
+  *at=from;
+  *position=pos;
   return true;
 }
+
+void publish_ram(Surface& s,unsigned pos) {
+  g->editing.exchange(true,std::memory_order_acq_rel);
+  std::move_backward(g->order+pos,g->order+g->occupied,g->order+g->occupied+1);
+  g->order[pos]=static_cast<uint16_t>(&s-g->s);
+  ++g->occupied;
+  s.used=true;
+  g->editing.store(false,std::memory_order_release);
+}
+
+void retire_ram(Surface& s) {
+  ensure_order();
+  auto* end=g->order+g->occupied;
+  auto* it=std::lower_bound(g->order,end,s.ram_at,[](uint16_t i,uint64_t at) {
+    return g->s[i].ram_at<at;
+  });
+  if (it==end || &g->s[*it]!=&s) {
+    // Leave the range quarantined if its slot cannot be confirmed.
+    g->editing.store(true,std::memory_order_release);
+    return;
+  }
+  g->editing.exchange(true,std::memory_order_acq_rel);
+  std::move(it+1,end,it);
+  --g->occupied;
+  s.used=false;
+  g->editing.store(false,std::memory_order_release);
+}
+
+#ifndef NDEBUG
+// Reserved bytes in the shared pixel file, not RSS. Each slot is
+// counted once, regardless of the number of views or Mach rights.
+struct RamUsage {
+  uint64_t clients{}, ports{}, both{}, retired{};
+  unsigned count{};
+};
+RamUsage ram_usage() {
+  shm::Hold h(g->lock);
+  ensure_order();
+  RamUsage u{};
+  u.count=g->occupied;
+  for (unsigned i=0;i<g->occupied;++i) {
+    const auto& s=g->s[g->order[i]];
+    if (s.dying) u.retired+=s.ram_len;
+    else if (!s.ports) u.clients+=s.ram_len;
+    else if (s.refs==int64_t(s.ports)) u.ports+=s.ram_len;
+    else u.both+=s.ram_len;
+  }
+  return u;
+}
+#endif
 
 // This process's mapping of surface id, as it is now.
 bool local(uint32_t id, Local* out) {
@@ -124,8 +236,9 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   const uint64_t rows = height / eh + (height % eh != 0);
   if (!stride) {
     uint64_t row_bytes;
-    if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
-    stride = align(row_bytes, 64);
+    const uint32_t alignment = gpu::surface_alignment();
+    if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - (alignment - 1)) return false;
+    stride = align(row_bytes, alignment);
   }
   uint64_t extent;
   if (__builtin_mul_overflow(rows, stride, &extent)) return false;
@@ -156,7 +269,7 @@ bool layout(Props& p) {
       if (!pl.bytes_per_element) pl.bytes_per_element = 1;
       if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
                        pl.bytes_per_row, pl.size)) return false;
-      if (!pl.offset && i) pl.offset = align(at, 64);
+      if (!pl.offset && i) pl.offset = align(at, gpu::surface_alignment());
       if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
       at = std::max(at, pl.offset + pl.size);
     }
@@ -185,20 +298,32 @@ bool layout(Props& p) {
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
 // its part of the surface RAM from `ram_at`.
-bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
+struct PixelFile {
+  int fd=-1;
+  uint64_t size=0;
+  PixelFile()=default;
+  PixelFile(const PixelFile&)=delete;
+  PixelFile& operator=(const PixelFile&)=delete;
+  ~PixelFile() { if (fd>=0) close(fd); }
+  bool acquire() { return fd>=0 || gpu::surface_ram(&fd,&size); }
+};
+bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false,
+            uint64_t ram_at = 0, PixelFile* supplied=nullptr) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (auto& l : g_local)
     if (l.id == id) { l.refs++; *out = l; return true; }
   char f[path::kMax + 64];
   uint64_t len = kStatePage + alloc_size;
   int fd = -1;
-  uint64_t ram_size = 0;
+  PixelFile temporary;
   if (in_ram) {
-    if (!gpu::surface_ram(&fd, &ram_size) || ram_at > ram_size || len > ram_size - ram_at) {
+    auto& file=supplied ? *supplied : temporary;
+    if (!file.acquire() || ram_at>file.size || len>file.size-ram_at) {
       logf("ikernel: IOSurface %u: no surface RAM here for its %llu bytes at %#llx", id, (unsigned long long)len,
            (unsigned long long)ram_at);
       return false;
     }
+    fd=file.fd;
   } else {
     if (create) mkdir(path::shm_dir(), 0777);
     file_of(id, f, sizeof f);
@@ -210,10 +335,10 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     }
   }
   uint64_t addr = vm::allocate(len, vm::kHeapRangeLo);
-  void* r = addr ? mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
+  void* r = addr ? reuse::map(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
                         static_cast<off_t>(in_ram ? ram_at : 0))
                  : MAP_FAILED;
-  if (!in_ram) close(fd);  // (the surface RAM's file is the process's, kept)
+  if (!in_ram) close(fd);
   if (r == MAP_FAILED) {
     if (addr) vm::release(addr, len);
     return false;
@@ -234,41 +359,107 @@ void detach(uint32_t id) {
   }
 }
 
-void drop_global(uint32_t id) {
-  bool gone = false, in_ram = false, on_gpu = false;
-  uint64_t ram_at = 0, ram_len = 0;
+// A port is an independent reference. A detached row gives up all
+// its client references to one slot at once, never the port's reference.
+enum class Release { Client, Port, Detached };
+struct Drain {
+  PixelFile file;
+  uint64_t punched=0;
+  unsigned shared=0, pending=0;
+};
+// This slot is dying, pinned and invisible to lookup. Only the final
+// owner, or one allocator claiming its retry, may discard the pages.
+void discard_pixels(Surface& slot, bool poll, Drain* stats) {
+  const uint32_t id=slot.id;
+  const uint64_t ram_at=slot.ram_at, ram_len=slot.ram_len;
+  bool busy=false;
+  if (slot.on_gpu && !gpu::surface_gone(id,poll,&busy)) {
+    if (stats) ++stats->pending;
+    if (busy) {
+      shm::Hold h(g->lock);
+      g->retry[&slot-g->s]=1;
+      g->pending.fetch_add(1,std::memory_order_relaxed);
+    } else {
+      logf("ikernel: IOSurface %u release unconfirmed, quarantining %llu bytes",id,(unsigned long long)ram_len);
+    }
+    return;
+  }
+  // Its memory back to the system, and zeros for the surface that takes the part next.
+  PixelFile temporary;
+  auto& file=stats ? stats->file : temporary;
+  int rc=-1, error=ENODEV;
+  if (file.acquire() && ram_at<=file.size && ram_len<=file.size-ram_at) {
+    do {
+      rc=fallocate(file.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                   static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
+    } while (rc<0 && errno==EINTR);
+    if (rc<0) error=errno;
+  }
+  if (rc<0) {
+    // Do not hand the old client's pixels to a new owner.
+    if (stats) ++stats->pending;
+    logf("ikernel: IOSurface %u cannot discard pixels errno=%d bytes=%llu",id,error,(unsigned long long)ram_len);
+    return;
+  }
+  if (stats) stats->punched+=ram_len;
+  shm::Hold h(g->lock);
+  retire_ram(slot);
+}
+
+// One non-waiting GPU query per new RAM surface or session poll.
+// A still-busy slot goes to the back of the rotation. Allocators
+// and the exit collector claim distinct slots under the shared lock.
+void retry_pixels() {
+  if (!g->pending.load(std::memory_order_relaxed)) return;
+  Surface* slot=nullptr;
+  {
+    shm::Hold h(g->lock);
+    if (!g->pending.load(std::memory_order_relaxed)) return;
+    for (int i=0;i<kMaxSurfaces;++i) {
+      const unsigned index=g->cursor++ % kMaxSurfaces;
+      if (!g->retry[index]) continue;
+      g->retry[index]=0;
+      auto& s=g->s[index];
+      g->pending.fetch_sub(1,std::memory_order_relaxed);
+      if (s.used && s.dying && !s.refs && s.in_ram && s.on_gpu) slot=&s;
+      break;
+    }
+  }
+  if (!slot) return;
+  Drain stats;
+  discard_pixels(*slot,true,&stats);
+  if (stats.punched)
+    ILOG(kLoad,"macOS surface retry punchedKiB=%llu pending=%u",
+         (unsigned long long)(stats.punched>>10),g->pending.load(std::memory_order_relaxed));
+}
+
+void drop_global(uint32_t id, Release kind=Release::Client, uint32_t count=1, Drain* stats=nullptr) {
+  bool gone = false;
+  Surface* retired=nullptr;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
-    if (s && --s->refs <= 0) {
+    if (!s || !count || count>uint32_t(s->refs)) return;
+    if (kind==Release::Client && !remove_client(*s)) return;
+    if (kind==Release::Port) {
+      if (s->ports<count) return;
+      s->ports-=count;
+    }
+    s->refs-=count;
+    if (!s->refs) {
       gone = true;
-      in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
-      if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
+      if (s->in_ram) { s->dying = true; retired=s; }
       else s->used = false;
     }
   }
-  if (!gone) return;
-  if (!in_ram) {
+  if (!gone) { if (stats) ++stats->shared; return; }
+  if (!retired) {
     char f[path::kMax + 64];
     file_of(id, f, sizeof f);
     unlink(f);
     return;
   }
-  // The GPU's host writes its copy of a surface to the pixels as it lets go of them, after the
-  // surface's last holder has: the part is given out again only once it has.
-  if (on_gpu && !gpu::surface_gone(id)) {
-    logf("ikernel: IOSurface %u is gone and the GPU's host still uses its pixels: their %llu bytes stay unused",
-         id, (unsigned long long)ram_len);
-    return;
-  }
-  // Its memory back to the system, and zeros for the surface that takes the part next.
-  int fd = -1;
-  uint64_t ram_size = 0;
-  if (gpu::surface_ram(&fd, &ram_size))
-    fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
-  shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+  discard_pixels(*retired,kind==Release::Detached,stats);
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -322,7 +513,7 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (!s) return kIOReturnNotFound;
-    s->refs++;
+    if (!add_client(*s,ipc::current_task())) return kIOReturnNoMemory;
     p = s->p;
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
@@ -334,7 +525,182 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
 
 }  // namespace
 
-void port_gone(uint32_t id) { drop_global(id); }
+#ifndef NDEBUG
+// Only the desktop pressure worker calls this, with no IPC lock held.
+// Compare the number of pins with live client rows. A detached task
+// can legitimately have unassigned pins while its GPU is draining.
+struct RamOwners {
+  uint64_t sole{}, common{}, port_only{}, unassigned{}, retired{}, largest{};
+  unsigned rows{}, slots{};
+  int task=-1;
+  uint64_t epoch{};
+};
+
+static RamOwners sample_owners() {
+  RamOwners u{};
+  if (!g) return u;
+  // The scan must not allocate under the shared lock. Only touch the
+  // prefix of the temporary array that corresponds to occupied ranges.
+  uint32_t pins[kMaxSurfaces];
+  shm::Hold h(g->lock);
+  ensure_order();
+  u.slots=g->occupied;
+  std::fill_n(pins,u.slots,0);
+  for (int t=0;t<ipc::kMaxTasks;++t) {
+    const auto& c=g->clients[t];
+    if (!c.counts) continue;
+    uint64_t sole=0;
+    ++u.rows;
+    for (unsigned j=0;j<u.slots;++j) {
+      const auto index=g->order[j];
+      const unsigned n=c.counts[index];
+      if (!n) continue;
+      pins[j]+=n;
+      const auto& s=g->s[index];
+      if (!s.dying && s.refs==int64_t(n)) sole+=s.ram_len;
+    }
+    u.sole+=sole;
+    if (sole>u.largest) { u.largest=sole; u.task=t; u.epoch=c.epoch; }
+  }
+  for (unsigned j=0;j<u.slots;++j) {
+    const auto& s=g->s[g->order[j]];
+    if (s.dying) u.retired+=s.ram_len;
+    else if (s.refs!=int64_t(pins[j])+s.ports) u.unassigned+=s.ram_len;
+    else if (!pins[j]) u.port_only+=s.ram_len;
+    else u.common+=s.ram_len;
+  }
+  // Inconsistent rows are diagnostic only and never authorize a drop.
+  u.common-=std::min(u.sole,u.common);
+  return u;
+}
+
+void report_owners() {
+  const auto u=sample_owners();
+  if (!u.slots) return;
+  const int pid=ipc::pid_of_task(u.task);
+  if (u.task>=0) {
+    shm::Hold h(g->lock);
+    if (g->clients[u.task].epoch!=u.epoch) return;
+  }
+  ILOG(kLoad,"macOS surface owners slots=%u rows=%u soleKiB=%llu sharedKiB=%llu portsKiB=%llu detachedKiB=%llu retiredKiB=%llu topTask=%d guestPid=%d topKiB=%llu",
+       u.slots,u.rows,(unsigned long long)(u.sole>>10),(unsigned long long)(u.common>>10),
+       (unsigned long long)(u.port_only>>10),(unsigned long long)(u.unassigned>>10),
+       (unsigned long long)(u.retired>>10),u.task,pid,(unsigned long long)(u.largest>>10));
+}
+#endif
+
+void port_gone(uint32_t id) { drop_global(id, Release::Port); }
+
+void ClientExit::take(int slot, bool retiring) {
+  if (!g || unsigned(slot)>=ipc::kMaxTasks || task>=0) return;
+  shm::Hold h(g->lock);
+  auto& owner=g->clients[slot];
+  if (!retiring && local_epoch!=owner.epoch) return;
+  if (retiring) ++owner.epoch;
+  task=slot;
+  // A previous owner could have died between queue publication and
+  // clearing the owner pointer. Transfer a row at most once.
+  if (owner.counts) for (unsigned i=0;i<g->queued;++i) {
+    auto& prior=g->exits[(g->head+i)%ipc::kMaxTasks];
+    if (prior.counts!=owner.counts) continue;
+    owner.counts=nullptr;
+    return;
+  }
+  if (retiring && owner.counts && g->collecting && g->queued<ipc::kMaxTasks) {
+    // A departing process can be terminated inside a GPU query. Transfer
+    // the full row before returning to IPC. Do not transfer on exec:
+    // the same task must complete its reset before the new image runs.
+    auto& row=g->exits[(g->head+g->queued)%ipc::kMaxTasks];
+    row.task=slot;
+    row.counts=owner.counts;
+    std::atomic_thread_fence(std::memory_order_release);
+    ++g->queued;
+    std::atomic_thread_fence(std::memory_order_release);
+    owner.counts=nullptr;
+    return;
+  }
+  counts=std::exchange(owner.counts,nullptr);
+}
+
+void ClientExit::collect(bool running) {
+  if (!g) return;
+  // New surfaces may stop arriving entirely after an application exits.
+  // Use the existing session poll to advance one previously busy slot.
+  if (running) retry_pixels();
+  // Bound work per poll. Never hold a shared lock across GPU I/O.
+  for (unsigned done=0;!running || done<4;++done) {
+    ClientExit item;
+    {
+      shm::Hold h(g->lock);
+      g->collecting=running;
+      if (!g->queued) return;
+      auto& row=g->exits[g->head];
+      auto& owner=g->clients[row.task];
+      // Interrupted before detaching the client row: the original
+      // owner remains authoritative and must not be decremented here.
+      if (owner.counts!=row.counts) {
+        item.task=row.task;
+        item.counts=row.counts;
+      }
+      row={};
+      g->head=(g->head+1)%ipc::kMaxTasks;
+      --g->queued;
+    }
+  }
+}
+
+ClientExit::~ClientExit() {
+  if (!counts) return;
+  Drain stats;
+  uint64_t refs=0, bytes=0;
+  unsigned surfaces=0;
+  for (int i=0;i<kMaxSurfaces;++i) {
+    if (!counts[i]) continue;
+    uint32_t id;
+    {
+      shm::Hold h(g->lock);
+      const auto& s=g->s[i];
+      if (!s.used || s.dying || s.refs<int64_t(counts[i])) continue;
+      id=s.id;
+      bytes+=s.p.alloc_size;
+    }
+    refs+=counts[i];
+    ++surfaces;
+    drop_global(id,Release::Detached,counts[i],&stats);
+  }
+  shm::free(counts);
+#ifndef NDEBUG
+  if (refs) {
+    const auto u=ram_usage();
+    ILOG(kLoad,"macOS surface RAM task=%d slots=%u clientsKiB=%llu portsKiB=%llu bothKiB=%llu retiredKiB=%llu",
+         task,u.count,(unsigned long long)(u.clients>>10),(unsigned long long)(u.ports>>10),
+         (unsigned long long)(u.both>>10),(unsigned long long)(u.retired>>10));
+  }
+#endif
+  if (refs) ILOG(kLoad,"macOS surface drain task=%d surfaces=%u refs=%llu referencedKiB=%llu punchedKiB=%llu shared=%u pending=%u",
+                 task,surfaces,(unsigned long long)refs,(unsigned long long)(bytes>>10),
+                 (unsigned long long)(stats.punched>>10),stats.shared,stats.pending);
+}
+
+// BSD fork inherits the mapping vector. Pin exactly its snapshot before
+// the parent can detach. Failed forks already destroy the reserved task.
+// posix_spawn goes straight through exec and never takes these pins.
+pid_t fork_clients(int child, pid_t (*run)()) {
+  std::unique_lock<std::mutex> lock(g_local_lock);
+  if (!g_local.empty()) {
+    shm::Hold h(g->lock);
+    for (const Local& l : g_local) {
+      Surface* s=find(l.id);
+      if (!s || l.refs<=0 || !add_client(*s,child,uint32_t(l.refs))) {
+        errno=EAGAIN;
+        return -1;
+      }
+    }
+  }
+  const pid_t pid=run();
+  if (!pid) lock.release();  // reset_after_fork reconstructs the mutex
+  return pid;
+}
 
 void init() {
   if (!g) g = shm::make<Table>();
@@ -342,6 +708,8 @@ void init() {
 }
 
 void reset() {
+  ClientExit prior;
+  prior.take(ipc::current_task(),false);
   new (&g_local_lock) std::mutex();
   g_local.clear();
 }
@@ -349,6 +717,11 @@ void reset() {
 void reset_after_fork() {
   // Held, perhaps, by a thread of the parent's that is not here.
   new (&g_local_lock) std::mutex();
+  const int t=ipc::current_task();
+  if (g && unsigned(t)<ipc::kMaxTasks) {
+    shm::Hold h(g->lock);
+    local_epoch=g->clients[t].epoch;
+  }
 }
 
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
@@ -361,30 +734,59 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       if (props->pixel_format == 0x26773372 || props->pixel_format == 0x26623338)  // '&w3r', '&b38'
         return kIOReturnUnsupported;
       Props p = *props;
-      if (!layout(p)) return kIOReturnBadArgument;
+      const bool valid_layout = layout(p);
+#if defined(__OHOS__) && !defined(NDEBUG)
+      if (macos_wait_program && strcmp(macos_wait_program, "Dock") && p.width >= 192 && p.height >= 32) {
+        // Only geometry and allocation metadata. No addresses or pixels.
+        static std::atomic<unsigned> samples{0};
+        if (samples.fetch_add(1, std::memory_order_relaxed) < 256)
+          ILOG(kLoad, "macOS web surface %s %llux%llu fmt=%08x bpe=%u planes=%u row=%llu/%llu alloc=%llu/%llu valid=%d",
+               macos_wait_program, (unsigned long long)p.width, (unsigned long long)p.height,
+               p.pixel_format, unsigned(p.bytes_per_element), p.plane_count,
+               (unsigned long long)props->bytes_per_row, (unsigned long long)p.bytes_per_row,
+               (unsigned long long)props->alloc_size, (unsigned long long)p.alloc_size, int(valid_layout));
+      }
+#endif
+      if (!valid_layout) return kIOReturnBadArgument;
       uint32_t id = 0;
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
-      int ram_fd = -1;
-      uint64_t ram_size = 0, ram_at = 0;
+      PixelFile file;
+      uint64_t ram_at = 0;
       const uint64_t ram_len = kStatePage + p.alloc_size;
-      bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
+      bool in_ram = file.acquire();
+      if (in_ram) retry_pixels();
       {
         shm::Hold h(g->lock);
-        in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
+        unsigned position=0;
+        in_ram = in_ram && ram_room(ram_len, file.size, &ram_at, &position);
         for (auto& s : g->s)
           if (!s.used) {
             id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
+            s = {false, id, 0, p, in_ram, false, false, ram_at, ram_len, 0};
+            if (!add_client(s,ipc::current_task())) return kIOReturnNoMemory;
+            if (in_ram) publish_ram(s,position);
+            else s.used=true;
             break;
           }
       }
       if (!id) return kIOReturnNoMemory;
       Local l;
-      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) { drop_global(id); return kIOReturnNoMemory; }
+      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at, &file)) { drop_global(id); return kIOReturnNoMemory; }
       uint64_t rid = 0x100001000ull + id;
       memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
       *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
-      word(l, kStSeed)->store(1);
+#if defined(__OHOS__) && !defined(NDEBUG)
+      static const bool trace = getenv("MINE_TEST_PANEL_LAYERS") != nullptr;
+      if (trace && (p.plane_count > 1 || (p.width == 320 && p.height == 180) ||
+                    (p.width >= 1536 && p.height >= 1024))) {
+        static std::atomic<unsigned> samples{0};
+        if (samples.fetch_add(1, std::memory_order_relaxed) < 48)
+          ILOG(kLoad, "macOS layer create pid=%d id=%u size=%llux%llu fmt=%08x planes=%u bpe=%u ram=%d",
+               getpid(), id, (unsigned long long)p.width, (unsigned long long)p.height,
+               p.pixel_format, p.plane_count, unsigned(p.bytes_per_element), int(in_ram));
+      }
+#endif
+      gpulink::SurfaceSeeds{reinterpret_cast<uint8_t*>(l.addr)}.reset();
       reply(p, id, l, struct_out);
       ILOG(kMissing, "IOSurface create id %u %llux%llu fmt %#x planes %u size %#llx at %#llx", id,
            (unsigned long long)p.width, (unsigned long long)p.height, p.pixel_format, p.plane_count,
@@ -396,6 +798,11 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       return lookup(static_cast<uint32_t>(in[0]), struct_out);
     case 13: {  // limits: maximum bytes per row, width, height; version 1 at 0x22
       struct_out.assign(40, 0);
+      // Let clients align their own rows and plane offsets before allocating.
+      // The creation path still honors every explicitly supplied stride.
+      const uint32_t mask = gpu::surface_alignment() - 1;
+      const uint32_t masks[] = {mask, mask};
+      memcpy(struct_out.data(), masks, sizeof masks);
       uint64_t v[3] = {16384ull * 16, 16384, 16384};
       memcpy(struct_out.data() + 8, v, sizeof v);
       uint16_t one = 1;
@@ -414,10 +821,16 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         shm::Hold h(g->lock);
         Surface* s = find(static_cast<uint32_t>(in[0]));
         if (!s) return kIOReturnNotFound;
+        if (s->refs==INT32_MAX) return kIOReturnNoMemory;
+        ++s->ports;
         s->refs++;  // held until the last send right goes away
       }
       if (out.empty()) out.resize(1);
       out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
+      if (!out[0]) {
+        port_gone(static_cast<uint32_t>(in[0]));
+        return kIOReturnNoMemory;
+      }
       return 0;
     }
     // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
@@ -448,7 +861,17 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
       // is given, and what a CPU writes under it the GPU reads at its next use.
       if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
-      uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
+      const gpulink::SurfaceSeeds seeds{reinterpret_cast<uint8_t*>(l.addr)};
+      if (!read_only) {
+        if (gpu::surface_refill()) {
+          if (index == 2) seeds.begin();
+          else seeds.end();
+        } else if (index == 3) {
+          // Standard mode exposes the completed write only, at unlock.
+          seeds.begin();
+        }
+      }
+      const uint32_t seed = seeds.started();
       if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
       return 0;
     }
@@ -486,7 +909,7 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
     Surface* s = find(id);
     if (!s) return false;
     p = s->p;
-    s->refs++;
+    if (!add_client(*s,ipc::current_task())) return false;
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
   Local l;
@@ -514,6 +937,27 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
   *at = l.ram_at + kStatePage;
   *pages_length = l.len - kStatePage;
   return true;
+}
+
+// A read-only CPU upload, not a GPU registration. Keep kStOnGpu unchanged.
+bool panel_offset(uint32_t id, uint64_t length, uint64_t* offset) {
+  Local l;
+  if (!local(id, &l) || !l.in_ram || l.len < kStatePage || length > l.len - kStatePage) return false;
+  *offset = l.ram_at + kStatePage;
+  return true;
+}
+
+bool write_seeds(uint32_t id, uint64_t* started, uint64_t* finished) {
+  if (!id) return false;
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (const auto& l : g_local) {
+    if (l.id != id || !l.refs) continue;
+    const gpulink::SurfaceSeeds seeds{reinterpret_cast<uint8_t*>(l.addr)};
+    *finished = seeds.finished();
+    *started = seeds.started();
+    return true;
+  }
+  return false;
 }
 
 bool cpu_reads(uint32_t id, bool require_ready) {

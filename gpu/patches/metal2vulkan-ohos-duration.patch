@@ -1,0 +1,68 @@
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -707,6 +707,17 @@
+     }
+ }
+ 
++// OHOS may offer device timestamps without VK_EXT_calibrated_timestamps.
++// Only a duration is meaningful in this case. Keep all Metal host-clock
++// times, completion signals and guest-visible timestamps unchanged.
++#[cfg(target_env = "ohos")]
++fn relative_run(ns: f64, placed: bool, lost: bool) -> Option<u64> {
++    if placed || lost || !ns.is_finite() || ns < 1.0 || ns > 1_000_000_000.0 {
++        return None;
++    }
++    Some(ns.round() as u64)
++}
++
+ /// The completion thread, until it is stopped.
+ pub(crate) fn run(core: Arc<Core>) {
+     let done = &core.done;
+@@ -714,6 +725,14 @@
+     // The GPU clock on the host's: read as the device starts, and again at a completion once the
+     // period has passed since the last reading.
+     let mut calibration = Calibration::read(&core);
++    #[cfg(target_env = "ohos")]
++    let duration_mode = match std::env::var("MINE_PANEL_DURATION").as_deref() {
++        Ok("observe") => 1,
++        Ok("queue") => 2,
++        _ => 0,
++    };
++    #[cfg(target_env = "ohos")]
++    let mut duration_counts = [0u64; 6];
+     // The latest end timestamp of a command buffer retired, and the value of the last held
+     // group's submission whose gap was counted (`Metrics::held_start_gap_nanos`).
+     let mut last_end: Option<u64> = None;
+@@ -898,6 +917,32 @@
+                     .zip(calibration.as_mut())
+                     .map(|(stamps, calibration)| calibration.place(&core.ticks, stamps, seen));
+                 let early = retiree.value < retiree.last;
++                #[cfg(target_env = "ohos")]
++                if let (true, Item::Command { cb, .. }) = (duration_mode != 0, &retiree.item) {
++                    let counts = &mut duration_counts;
++                    counts[0] += 1;
++                    counts[1] += u64::from(times.is_some());
++                    counts[2] += u64::from(stamps.is_some());
++                    let duration = stamps.and_then(|(start, end)| {
++                        relative_run(core.ticks.nanos(start, end), times.is_some(), retiree.lost)
++                    });
++                    if let Some(ns) = duration {
++                        cb.relative_ns.store(ns, std::sync::atomic::Ordering::Release);
++                        counts[3] += 1;
++                        counts[4] += ns;
++                        if duration_mode == 2 {
++                            // Same order as calibrated samples. Flush a group only
++                            // when its final member retires, including a failed tail.
++                            deferred.push((cb.queue.clone(), ns));
++                            counts[5] += 1;
++                        }
++                    }
++                    if counts[0] == 256 {
++                        log::info!("OHOS GPU spans mode={} commands={} placed={} pairs={} relative={} sum_ns={} queued={}",
++                            duration_mode, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]);
++                        *counts = [0; 6];
++                    }
++                }
+                 if !early {
+                     for (queue, run) in deferred.drain(..) {
+                         queue.ran(run);

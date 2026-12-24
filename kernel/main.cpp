@@ -25,6 +25,7 @@
 #include "ipc.h"
 #if defined(__OHOS__)
 #include "isa_compat.h"
+#include <BasicServicesKit/time_service.h>
 #include "mig.h"
 #endif
 #include "shm.h"
@@ -103,7 +104,7 @@ int main(int argc, char** argv) {
   const char* native_cache = nullptr;
   bool native_images = false;
   int first_pid = -1;
-  bool pathname_sockets = false;
+  bool pathname_sockets = false, stream_sockets = false;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -153,6 +154,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
     else if (!strcmp(argv[i], "--macos")) macos = true;
     else if (!strcmp(argv[i], "--macos-path-sockets")) pathname_sockets = true;
+    else if (!strcmp(argv[i], "--macos-stream-sockets")) stream_sockets = true;
     else if (!strcmp(argv[i], "--macos-resources") && i + 1 < argc) macos_resources = argv[++i];
 #if defined(__OHOS__)
     else if (!strcmp(argv[i], "--bare-probe")) bare_probe = true;
@@ -194,7 +196,17 @@ int main(int argc, char** argv) {
     loader::configure_macos_cache();
     vm::enable_macos_heap();
     path::configure_macos_firmlinks();
-    path::configure_macos_resources(macos_resources, native_cache && gpu_host);
+    const bool check_files = !strcmp(program, "/Library/MineTLV/pathlookup");
+#if defined(__OHOS__)
+    if (getenv("MINE_TEST_VIRTUAL_DISPLAY") || check_files) {
+      char zone[128] = {};
+      if (OH_TimeService_GetTimeZone(zone, sizeof zone) == TIMESERVICE_ERR_OK &&
+          path::configure_preview_timezone(zone))
+        ILOG(kLoad, "macOS preview time zone %s", zone);
+    }
+#endif
+    path::configure_macos_resources(macos_resources, native_cache && (gpu_host || check_files));
+    if (check_files && !path::has_tlv_runtime()) fatal("missing file check resources");
     if (native_images) path::configure_macos_images(native_cache);
     system_jobs::initialize(scratch);
     trap::initialize_macos_boot_identity();
@@ -217,7 +229,7 @@ int main(int argc, char** argv) {
   if (macos) path::init_console();
   shm::init();
   if (macos) setup_disk::init();
-  if (macos && pathname_sockets) trap::init_local_sockets();
+  if (macos && (pathname_sockets || stream_sockets)) trap::init_local_sockets(pathname_sockets);
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;

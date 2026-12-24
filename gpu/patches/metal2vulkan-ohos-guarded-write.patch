@@ -1,0 +1,180 @@
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -158,6 +158,8 @@
+     /// The device is left both an out-of-bounds store and an out-of-bounds load of the slot, so
+     /// its variable is decorated `Volatile`; set by [`finish`].
+     pub volatile: bool,
++    /// Every access is a write guarded before resolving the descriptor.
++    pub guarded_write: bool,
+     /// An access of the slot places a texel offset by Metal's rule on an axis that may repeat or
+     /// mirror (`sampler::position::offset_dropped`), which reads a view's parent's base-level size:
+     /// state of the bound texture beyond its resource ID, which the identity domains refuse
+@@ -186,6 +188,7 @@
+             uses: Uses::default(),
+             oob_alpha: false,
+             volatile: false,
++            guarded_write: false,
+             offset_base: false,
+             decl: None,
+             chroma: false,
+@@ -237,6 +240,7 @@
+             texture_type,
+             sampled_type,
+             depth_compare: self.uses.compare,
++            guarded_write: self.guarded_write,
+             access: TextureAccess::new(u.sample, u.read || u.atomic, u.write || u.atomic),
+             storage: self.storage(),
+             declared_format: (self.decl.as_ref()).is_some_and(|d| {
+@@ -1233,7 +1237,11 @@
+             cx.precision.insert(PrecisionNote::DevicePackConversion);
+         }
+         let volatile = identity_class(&d).is_some_and(|c| volatile_classes.contains(&c));
++        let bound = needs_bound_texture_slots(cx);
+         if let Some(s) = cx.families.texture.slots.get_mut(&index) {
++            let u = &s.uses;
++            s.guarded_write = bound && s.storage() && u.write && !u.read && !u.query
++                && !u.sample && !u.atomic && !u.faces && !u.levels;
+             s.decl = Some(d);
+             s.volatile = volatile;
+         }
+--- a/crates/metal2vulkan/src/pipeline/interface.rs
++++ b/crates/metal2vulkan/src/pipeline/interface.rs
+@@ -133,6 +133,9 @@
+     pub sampled_type: SampledType,
+     /// A depth texture sampled with comparison.
+     pub depth_compare: bool,
++    /// All accesses to this direct storage slot branch around nil before loading the image.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub guarded_write: bool,
+     pub access: TextureAccess,
+     /// The function declares the slot `access::write` or `access::read_write`, so it reaches the
+     /// bound texture through a storage image (a storage texel buffer for a texture buffer), whose
+--- a/crates/metal2vulkan/src/pipeline/api_tests.rs
++++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
+@@ -420,6 +420,7 @@
+                 texture_type: metal::TextureType::Type2DArray,
+                 sampled_type: SampledType::Uint,
+                 depth_compare: false,
++                guarded_write: false,
+                 access: TextureAccess::new(false, true, true),
+                 storage: true,
+                 declared_format: false,
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1112,7 +1112,7 @@
+         output_winding_order, control_point_index_type, factor_scale_enabled,
+     }
+     BufferSlot { access, window, form, kind }
+-    TextureSlot { texture_type, sampled_type, depth_compare, access, storage, declared_format }
++    TextureSlot { texture_type, sampled_type, depth_compare, guarded_write, access, storage, declared_format }
+     TextureAccess { sample, read, write }
+     SamplerSlot { compare, coordinate_sensitive }
+     AccessSet { read, write }
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2423;
++pub const SEMANTICS_VERSION: u32 = 2424;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -70,7 +70,7 @@
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 624;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 625;
+ 
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+--- a/crates/metal2vulkan/src/lower/texture/emit.rs
++++ b/crates/metal2vulkan/src/lower/texture/emit.rs
+@@ -1843,7 +1843,26 @@
+     Ok(ReadTexel { texel, live })
+ }
+ 
+-fn write(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
++fn write<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
++    if let ImageRef::Slot(index) = w.image {
++        if cx.plan.families.texture.slots.get(&index).is_some_and(|s| s.guarded_write) {
++            // The zero index has no Vulkan descriptor. Even the level-view lookup and
++            // bounds query must stay inside the live arm. Other side effects still run.
++            let (element, _) = identity_id(cx, fb, index)?;
++            let zero = u32s(fb, 1, 0)?;
++            let bound = fb.binary(BinOp::INotEqual, element, zero)?;
++            let store: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
++                write_image(cx, fb, w)?;
++                Ok(ArmEnd::FallThrough(Vec::new()))
++            });
++            fb.if_(cx, bound, store, None)?;
++            return Ok(());
++        }
++    }
++    write_image(cx, fb, w)
++}
++
++fn write_image(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
+     let Loaded {
+         decl,
+         img,
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -149,7 +149,11 @@
+             return Err(Error::Refused(Refusal::TextureUsageAtSlot { stage, index, usage }));
+         }
+     }
+-    if !null_descriptors && !texture.is_some_and(|t| t.legacy_binding(expected)) {
++    if !null_descriptors && !match texture {
++        Some(t) => t.legacy_binding(expected),
++        None => expected.guarded_write && expected.storage && expected.access.write
++            && !expected.access.read && !expected.access.sample,
++    } {
+         return Err(Error::Unsupported(Gap::LegacyTextureBinding {
+             stage, index, bound: texture.is_some(),
+         }));
+--- a/crates/metal2vulkan-runtime/src/tests/storage_levels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/storage_levels.rs
+@@ -483,6 +483,40 @@
+     }
+ 
+     #[test]
++    fn nil_storage_write_preserves_fragment_color() {
++        use crate::tests::draw::on_device::{read, texels, GREEN};
++        let (Some(examples), Some(library)) = (examples(), library(LEVEL_WRITE_FRAGMENT)) else {
++            return;
++        };
++        let mut descriptor = RenderPipelineDescriptor::new(StageSource::Function(
++            FunctionDescriptor::new(examples.function("colored_vertex").expect("vertex")),
++        ));
++        descriptor.fragment = Some(StageSource::Function(FunctionDescriptor::new(
++            library.function("level_write_fragment").expect("fragment"),
++        )));
++        descriptor.color_attachments[0] =
++            Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
++        each_device("storage_nil_color", |name, _, device| {
++            let state = render_state(name, &device, &descriptor);
++            let mut buffers = Buffers::new(&device);
++            let (positions, colors) = vertices(&device, &mut buffers);
++            let color = target(&device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET);
++            let queue = device.new_command_queue(1).expect("queue");
++            let command = queue.command_buffer().expect("command buffer");
++            let mut encoder = command.render_command_encoder(&pass(&color, None)).expect("pass");
++            encoder.set_render_pipeline_state(&state).expect("state");
++            encoder.set_vertex_buffer(Some(&positions), 0, 0).expect("positions");
++            encoder.set_vertex_buffer(Some(&colors), 0, 1).expect("colors");
++            encoder.set_fragment_texture(None, 0).expect("nil texture");
++            encoder.set_fragment_bytes(&1u32.to_le_bytes(), 0).expect("level");
++            encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0).expect("draw");
++            encoder.end_encoding();
++            run(name, &command);
++            assert_eq!(read(&color, 4), texels(|_, _| GREEN), "{name}: fragment output");
++        });
++    }
++
++    #[test]
+     fn every_device_fills_the_level_elements_past_their_capacity() {
+         let Some(library) = library(LEVEL_WRITE) else {
+             return;

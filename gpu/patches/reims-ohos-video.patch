@@ -1,0 +1,370 @@
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -38,7 +38,42 @@
+ #[cfg(test)]
+ mod rt_test_end;
+ pub mod singleton;
+-mod trail;
++mod trail;
++
++/// State for the single OHOS panel. Never keep a pointer into guest memory.
++#[cfg(target_env = "ohos")]
++pub mod panel_video {
++    use reims_vgpu_window::Glyph;
++    use std::sync::{Arc, Mutex};
++
++    #[derive(Clone)]
++    pub struct Frame {
++        pub surface: u32,
++        pub generation: u64,
++        pub fresh: bool,
++        pub rect: [i32; 4],
++        pub mode: [u32; 2],
++        pub image: Arc<Glyph>,
++    }
++    pub static CURRENT: Mutex<Option<Frame>> = Mutex::new(None);
++
++    pub fn update(meta: &[u64; 13], fill: extern "C" fn(*mut u8, *const u8), ctx: *const u8) {
++        let [_, _, _, _, _, _, _, w, h, xy, wh, mode, generation] = *meta;
++        let mut rgba = vec![0; (w * h * 4) as usize];
++        fill(rgba.as_mut_ptr(), ctx);
++        let frame = Frame {
++            surface: meta[0] as u32,
++            generation: generation >> 1,
++            fresh: generation & 1 != 0,
++            rect: [(xy >> 32) as i32, xy as i32, (wh >> 32) as i32, wh as i32],
++            mode: [(mode >> 32) as u32, mode as u32],
++            image: Arc::new(Glyph {
++                width: w as u32, height: h as u32, hot_spot: (0, 0), rgba,
++            }),
++        };
++        *CURRENT.lock().unwrap() = Some(frame);
++    }
++}
+ mod video;
+ mod window;
+ 
+--- a/crates/reims-vgpu-c/src/lib.rs
++++ b/crates/reims-vgpu-c/src/lib.rs
+@@ -81,7 +81,38 @@
+ pub(crate) type Plat = reims_vgpu::DefaultPlatform;
+ /// The platform every handle is made on: core's testkit platform in this crate's unit tests.
+ #[cfg(test)]
+-pub(crate) type Plat = reims_vgpu_vulkan::core::testkit::FakePlatform;
++pub(crate) type Plat = reims_vgpu_vulkan::core::testkit::FakePlatform;
++
++/// Synchronous, one frame for the next presentation. Null clears the plane.
++/// # Safety
++/// Non-null meta points to 13 validated scalars. The callback writes exactly
++/// 4*w*h bytes into the supplied output, retaining neither pointer.
++#[cfg(target_env = "ohos")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_ohos_video(
++    meta: *const [u64; 13], fill: extern "C" fn(*mut u8, *const u8), ctx: *const u8,
++) {
++    use reims_vgpu::panel_video;
++    // SAFETY: the host has checked the request, live until we return.
++    let data = unsafe { meta.as_ref() };
++    if let Some(meta) = data
++        && (1..=4096).contains(&meta[7]) && (1..=2160).contains(&meta[8])
++    {
++        panel_video::update(meta, fill, ctx);
++    } else if let Some(meta) = data
++        && meta[2] == 0 && meta[12] & 1 != 0
++    {
++        // A desktop-only swap inside a movie updates controls and occlusion.
++        // Retain the owned RGBA image without reading the guest surface again.
++        if let Some(frame) = panel_video::CURRENT.lock().unwrap().as_mut() {
++            frame.surface = meta[0] as u32;
++            frame.generation = meta[12] >> 1;
++            frame.fresh = true;
++        }
++    } else {
++        *panel_video::CURRENT.lock().unwrap() = None;
++    }
++}
+ 
+ /// Ends the process: `call` was given a NULL handle it cannot answer without one.
+ pub(crate) fn null_handle(call: &'static str) -> ! {
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -314,7 +314,11 @@
+     cursor: Mutex<CursorPass<P>>,
+     /// What draws the window's overlay (the module doc): its pipelines and its image's texture,
+     /// made at their first use.
+-    overlay: Mutex<CursorPass<P>>,
++    overlay: Mutex<CursorPass<P>>,
++    #[cfg(target_env = "ohos")]
++    movie: Mutex<CursorPass<P>>,
++    #[cfg(target_env = "ohos")]
++    desktop: Mutex<Option<(u64, P::Texture)>>,
+     /// For the tests: every colour takes the pass, with no table.
+     #[cfg(test)]
+     tables_off: AtomicBool,
+@@ -724,7 +728,11 @@
+             ramps: Mutex::default(),
+             scanout_ramp: Kept::new(),
+             cursor: Mutex::new(CursorPass::cursor()),
+-            overlay: Mutex::new(CursorPass::overlay()),
++            overlay: Mutex::new(CursorPass::overlay()),
++            #[cfg(target_env = "ohos")]
++            movie: Mutex::new(CursorPass::movie()),
++            #[cfg(target_env = "ohos")]
++            desktop: Mutex::default(),
+             #[cfg(test)]
+             tables_off: AtomicBool::new(false),
+         }
+@@ -766,7 +774,12 @@
+             import.texture = None;
+         }
+         *self.cursor.lock() = CursorPass::cursor();
+-        *self.overlay.lock() = CursorPass::overlay();
++        *self.overlay.lock() = CursorPass::overlay();
++        #[cfg(target_env = "ohos")]
++        {
++            *self.movie.lock() = CursorPass::movie();
++            *self.desktop.lock() = None;
++        }
+     }
+ 
+     /// Runs `draw`, a draw of the display, in a refusal scope (the module doc, "A refused draw"):
+@@ -1253,8 +1266,61 @@
+         region: PixelRect,
+         recorded: &mut Encoded,
+     ) -> Option<(P::CommandBuffer, Option<Arc<DisplayHold>>)> {
+-        self.forget_if_recovered();
+-        if self.shown.asleep() {
++        self.forget_if_recovered();
++        #[cfg(target_env = "ohos")]
++        {
++            // Store the desktop in a private GPU image before returning it to
++            // WindowServer. Video-only presents never sample the released IOSurface.
++            let movie = crate::panel_video::CURRENT.lock().unwrap().clone();
++            if let Some(frame) = movie
++                && !self.shown.asleep()
++                && frame.surface == self.presented.surface_id.load(Ordering::Acquire)
++            {
++                let mut cached = self.desktop.lock();
++                let size = (u64::from(frame.mode[0]), u64::from(frame.mode[1]));
++                let (commands, hold) = if let Some((generation, base)) = cached.as_ref()
++                    && *generation == frame.generation
++                {
++                    let (_, _, hold) = self.presented.shown()?;
++                    (self.encode_converted(base, texture, region, recorded)?, Some(hold))
++                } else {
++                    if !frame.fresh {
++                        return None;
++                    }
++                    let base = self.platform.own_texture(&self.device, &TextureDesc {
++                        pixel_format: 80, width: size.0, height: size.1, usage: 5,
++                        ..TextureDesc::default()
++                    })?;
++                    let full = PixelRect { x: 0, y: 0, width: size.0, height: size.1 };
++                    let (commands, hold) = self.encode_base(&base, full, recorded)?;
++                    self.convert_into(&commands, &base, texture, region, recorded)?;
++                    if recorded.recorded() && hold.is_some() {
++                        *cached = Some((frame.generation, base));
++                    }
++                    (commands, hold)
++                };
++                drop(cached);
++                if let Some(placed) = cursor::video_placement(
++                    region, (texture.width(), texture.height()), frame.mode, frame.rect,
++                ) {
++                    self.encode_glyph(&commands, texture, &self.movie, placed, &frame.image, recorded);
++                }
++                return Some((commands, hold));
++            }
++            if self.desktop.lock().take().is_some() {
++                *self.movie.lock() = CursorPass::movie();
++            }
++        }
++        self.encode_base(texture, region, recorded)
++    }
++
++    fn encode_base(
++        &self,
++        texture: &P::Texture,
++        region: PixelRect,
++        recorded: &mut Encoded,
++    ) -> Option<(P::CommandBuffer, Option<Arc<DisplayHold>>)> {
++        if self.shown.asleep() {
+             // The display's panel is off: black, whatever the guest shows.
+             let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
+             fold(recorded, self.clear(&command_buffer, texture));
+@@ -1939,12 +2005,24 @@
+         region: PixelRect,
+         recorded: &mut Encoded,
+     ) -> Option<P::CommandBuffer> {
+-        let converter = self.converter()?;
+-        let pipeline = converter.pipelines.pipeline_for(PipelineKey {
+-            format: texture.pixel_format(),
+-            gamma: false,
+-        })?;
+-        let command_buffer = self.surface_command_buffer()?;
++        let command_buffer = self.surface_command_buffer()?;
++        self.convert_into(&command_buffer, surface, texture, region, recorded)?;
++        Some(command_buffer)
++    }
++
++    fn convert_into(
++        &self,
++        command_buffer: &P::CommandBuffer,
++        surface: &P::Texture,
++        texture: &P::Texture,
++        region: PixelRect,
++        recorded: &mut Encoded,
++    ) -> Option<()> {
++        let converter = self.converter()?;
++        let pipeline = converter.pipelines.pipeline_for(PipelineKey {
++            format: texture.pixel_format(),
++            gamma: false,
++        })?;
+         let (texture_width, texture_height) = (texture.width(), texture.height());
+         let x = region.x.min(texture_width);
+         let y = region.y.min(texture_height);
+@@ -2017,10 +2095,10 @@
+             }
+         }
+         encoder.end();
+-        Some(command_buffer)
+-    }
+-
+-    /// Clears all of `texture` to opaque black, in a render pass of `command_buffer` with no
++        Some(())
++    }
++
++    /// Clears all of `texture` to opaque black, in a render pass of `command_buffer` with no
+     /// draw; refused where the platform refuses the pass.
+     fn clear(&self, command_buffer: &P::CommandBuffer, texture: &P::Texture) -> Encoded {
+         let pass = self.platform.render_pass_descriptor();
+--- a/crates/reims-vgpu/src/graphics/sink/cursor.rs
++++ b/crates/reims-vgpu/src/graphics/sink/cursor.rs
+@@ -91,7 +91,12 @@
+         CursorPass::new(CURSOR_PIPELINE_LABEL, "guest cursor", Role::CursorGlyph)
+     }
+ 
+-    /// The window's overlay's pass.
++    #[cfg(target_env = "ohos")]
++    pub(super) fn movie() -> Self {
++        CursorPass::new("reims-vgpu.display-video", "video", Role::OverlayImage)
++    }
++
++    /// The window's overlay's pass.
+     pub(super) fn overlay() -> Self {
+         CursorPass::new(OVERLAY_PIPELINE_LABEL, "overlay", Role::OverlayImage)
+     }
+@@ -145,7 +150,17 @@
+                 let made = device
+                     .new_render_pipeline_state_full(&FullRenderPipelineDesc {
+                         label: Some(self.label),
+-                        colors: vec![(0, over(format))],
++                        colors: vec![(0, if self.draws == "video" {
++                            // Destination-over, so the opaque desktop, window
++                            // chrome and player controls occlude the video.
++                            ColorAttachmentDesc {
++                                source_rgb_blend_factor: 9,
++                                destination_rgb_blend_factor: 1,
++                                source_alpha_blend_factor: 9,
++                                destination_alpha_blend_factor: 1,
++                                ..over(format)
++                            }
++                        } else { over(format) })],
+                         ..FullRenderPipelineDesc::new(
+                             &converter.pipelines.vertex_function,
+                             Some(&converter.pipelines.fragment_function),
+@@ -163,7 +178,7 @@
+         let texture = match &self.glyph {
+             Some((drawn, texture)) if Arc::ptr_eq(drawn, glyph) => texture.clone_ref(),
+             _ => {
+-                let Some(texture) = glyph_texture(platform, device, glyph) else {
++                let Some(texture) = glyph_texture(platform, device, glyph, self.draws == "video") else {
+                     return refused(self.draws, "a texture for its image");
+                 };
+                 name_role::<P>(self.role, HostObject::Texture(&texture));
+@@ -218,8 +233,22 @@
+     size: (u64, u64),
+     cursor: &DrawnCursor,
+ ) -> Option<(MtlViewport, MtlScissorRect)> {
+-    let (mode, glyph) = (cursor.mode, &cursor.glyph);
+-    if mode.0 == 0 || mode.1 == 0 || glyph.width == 0 || glyph.height == 0 {
++    let (mode, glyph) = (cursor.mode, &cursor.glyph);
++    video_placement(region, size, [u32::from(mode.0), u32::from(mode.1)], [
++        i32::from(cursor.at.0) - i32::from(glyph.hot_spot.0),
++        i32::from(cursor.at.1) - i32::from(glyph.hot_spot.1),
++        glyph.width as i32, glyph.height as i32,
++    ])
++}
++
++pub(super) fn video_placement(
++    region: PixelRect,
++    size: (u64, u64),
++    [mw, mh]: [u32; 2],
++    [gx, gy, gw, gh]: [i32; 4],
++) -> Option<(MtlViewport, MtlScissorRect)> {
++    let mode = (mw, mh);
++    if mode.0 == 0 || mode.1 == 0 || gw <= 0 || gh <= 0 {
+         return None;
+     }
+     #[expect(clippy::as_conversions, reason = "u64 to f64 rounds to nearest")]
+@@ -233,12 +262,9 @@
+     ]
+     .map(|v| v as f64);
+     let (per_x, per_y) = (width / f64::from(mode.0), height / f64::from(mode.1));
+-    let left = x + (f64::from(cursor.at.0) - f64::from(glyph.hot_spot.0)) * per_x;
+-    let top = y + (f64::from(cursor.at.1) - f64::from(glyph.hot_spot.1)) * per_y;
+-    let (glyph_width, glyph_height) = (
+-        f64::from(glyph.width) * per_x,
+-        f64::from(glyph.height) * per_y,
+-    );
++    let left = x + f64::from(gx) * per_x;
++    let top = y + f64::from(gy) * per_y;
++    let (glyph_width, glyph_height) = (f64::from(gw) * per_x, f64::from(gh) * per_y);
+     let (x0, y0) = (left.floor().max(x), top.floor().max(y));
+     let x1 = (left + glyph_width).ceil().min(x + width).min(target_width);
+     let y1 = (top + glyph_height)
+@@ -330,17 +356,24 @@
+ fn glyph_texture<P: ApiPlatform>(
+     platform: &Arc<P>,
+     device: &P::Device,
+-    glyph: &Glyph,
+-) -> Option<P::Texture> {
+-    let (width, height) = (u64::from(glyph.width), u64::from(glyph.height));
+-    let row = width.checked_mul(4)?;
+-    let length = usize::try_from(row.checked_mul(height)?).ok()?;
+-    if length == 0 {
+-        return None;
+-    }
+-    let mut bytes = glyph.rgba.get(..length).unwrap_or(&glyph.rgba).to_vec();
+-    bytes.resize(length, 0);
+-    premultiply(&mut bytes);
++    glyph: &Glyph,
++    opaque: bool,
++) -> Option<P::Texture> {
++    let (width, height) = (u64::from(glyph.width), u64::from(glyph.height));
++    let row = width.checked_mul(4)?;
++    let length = usize::try_from(row.checked_mul(height)?).ok()?;
++    if length == 0 {
++        return None;
++    }
++    let mut copy;
++    let bytes = if opaque {
++        glyph.rgba.get(..length)?
++    } else {
++        copy = glyph.rgba.get(..length).unwrap_or(&glyph.rgba).to_vec();
++        copy.resize(length, 0);
++        premultiply(&mut copy);
++        &copy[..]
++    };
+     let desc = TextureDesc {
+         pixel_format: GLYPH_FORMAT,
+         width,
+@@ -353,7 +386,7 @@
+         MtlRegion::new(MtlOrigin::new(0, 0, 0), MtlSize::new(width, height, 1)),
+         0,
+         0,
+-        HostRange::of_slice(&bytes),
++        HostRange::of_slice(bytes),
+         row,
+         row * height,
+     ));

@@ -1,0 +1,31 @@
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+@@ -654,6 +654,27 @@
+ /// `why`.
+ pub fn refused_as(sel: &'static str, kind: RtRefusal, why: &dyn std::fmt::Display) {
+     count_refusal(kind);
++    #[cfg(target_env = "ohos")]
++    {
++        // Report bounded refusal details to the OHOS app host, which can have no stderr.
++        static PIPELINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
++        static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
++        let site = if sel == super::render_pipeline::WITH_DESCRIPTOR {
++            Some(("pipeline", &PIPELINES))
++        } else if sel.starts_with("draw") || sel.starts_with("renderCommandEncoder") {
++            Some(("command", &DRAWS))
++        } else {
++            None
++        };
++        if let Some((site, remaining)) = site {
++            if remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
++                count.checked_sub(1)
++            }).is_ok() {
++                log::info!(target: "reims_vgpu::pipeline",
++                    "render {site} refused ({}): {sel}: {why}", kind.code());
++            }
++        }
++    }
+     if first(&SAID_RT, kind.at()) {
+         say(&kind_line(sel, kind, why));
+     }

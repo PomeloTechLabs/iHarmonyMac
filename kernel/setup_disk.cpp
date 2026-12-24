@@ -17,6 +17,7 @@ namespace {
 struct Media {
   shm::Lock lock;
   std::atomic<uint32_t> block;
+  std::atomic<bool> published;
   char instance[16];
   bool retired;
   dev_t dev;
@@ -76,6 +77,7 @@ void init() {
 
 bool enabled() { return media != nullptr; }
 bool active() { return media && media->block.load() != 0; }
+bool online() { return media && media->published.load(); }
 bool reserved(int fd) { return fd >= 0 && fd == backing; }
 bool is_image(const struct stat& st) {
   return media && st.st_dev == media->dev && st.st_ino == media->inode;
@@ -89,14 +91,15 @@ int open_image(int flags) {
   if (!media) { errno = ENXIO; return -1; }
   if (proc::cred().euid != 0) { errno = EACCES; return -1; }
   shm::Hold guard(media->lock);
-  if (!active() || !valid_backing()) { errno = ENXIO; return -1; }
+  if (!online() || !valid_backing()) { errno = ENXIO; return -1; }
   // Reopen to give each caller its own seek position and access mode.
   char link[64];
   snprintf(link, sizeof link, "/proc/self/fd/%d", backing);
   return open(link, (flags & O_ACCMODE) | O_CLOEXEC);
 }
 
-int attach(const std::string& request) {
+int attach(const std::string& request, uint32_t& created, bool wait_for_driver) {
+  created = 0;
   if (!media || request.size() != 2112) return EINVAL;
   uint32_t version, block;
   uint64_t count;
@@ -122,6 +125,24 @@ int attach(const std::string& request) {
   }
   memcpy(media->instance, uuid, sizeof media->instance);
   media->block.store(block);
+  media->published.store(!wait_for_driver);
+  created = 1;
+  return 0;
+}
+
+// Only the isolated 26B131 RAM driver uses this handshake. The root
+// controller owns the geometry and backing. The worker never supplies a
+// path or a file descriptor. Check the shared backing again at publication.
+int start_driver(const std::string& request) {
+  if (!media || request.size() != 1088) return EINVAL;
+  if (proc::cred().euid != 271) return EPERM;
+  shm::Hold guard(media->lock);
+  struct stat st{};
+  if (media->retired || !active() || backing < 0 || fstat(backing, &st) ||
+      !is_image(st) || !S_ISREG(st.st_mode) || st.st_size != static_cast<off_t>(capacity))
+    return ENXIO;
+  if (online()) return EBUSY;
+  media->published.store(true);
   return 0;
 }
 
@@ -132,6 +153,7 @@ int eject() {
   // Don't recycle this inode while old file descriptions may still exist.
   if (fallocate(backing, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, capacity)) return errno;
   media->retired = true;
+  media->published.store(false);
   media->block.store(0);
   ILOG(kLoad, "macOS setup disk ejected");
   return 0;

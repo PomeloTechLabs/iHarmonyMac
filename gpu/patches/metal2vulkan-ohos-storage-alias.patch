@@ -1,0 +1,730 @@
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -240,9 +240,8 @@
+     format: vk::Format,
+     /// Its views' format reads as storage without a format ([`Plan`]'s `storage_reads`).
+     storage_reads: bool,
+-    /// The UNORM twin format its storage element views, for an 8-bit sRGB texture made for
+-    /// shader writes ([`Plan`]'s `twin`): a function writes it only through a slot of its sRGB
+-    /// variant, which encodes ([`TextureObject::encodes`]).
++    /// Compatible UNORM view for BGRA or sRGB storage. Only a shader
++    /// specialized for this alias can access it as storage.
+     twin: Option<vk::Format>,
+     /// The usage its views take where their format is not the image's, or the image is extended
+     /// for its views' storage ([`Plan`]'s `extended`) (`VkImageViewUsageCreateInfo`): the image's
+@@ -2708,10 +2707,7 @@
+     read: bool,
+     /// Whether the texture has a storage view.
+     storage: bool,
+-    /// The format of an 8-bit sRGB texture's storage view: its UNORM twin's
+-    /// (`metal::format::srgb_raw_twin`), which the image lists and is extended for, as no sRGB
+-    /// format is stored through its own view ([`stores`]). Its writes encode in the shader
+-    /// (`LoweringInputs::srgb_storage`).
++    /// Alternate storage view listed for an extended BGRA or sRGB image.
+     twin: Option<vk::Format>,
+     /// Whether a storage view of the plan's format reads without a format: the format's
+     /// `VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT`, the format query a translator's
+@@ -3735,16 +3731,25 @@
+             view_formats.push(word);
+         }
+     }
++    // BGRA stays the image and sampled/attachment format. Only a writable
++    // alias uses RGBA, and only on images the driver accepts as extended.
++    let written = usage.contains(TextureUsage::SHADER_WRITE) && !multisampled(d.texture_type);
++    if extend && written && !plan.storage {
++        plan.twin = storage_twin(profile, pf, usage);
++        if let Some(twin) = plan.twin {
++            if view_formats.is_empty() {
++                view_formats.push(plan.format);
++            }
++            if !view_formats.contains(&twin) {
++                view_formats.push(twin);
++            }
++        }
++        plan.extended = stored || plan.twin.is_some();
++        if plan.extended {
++            plan.usage |= vk::ImageUsageFlags::STORAGE;
++        }
++    }
+     plan.view_formats = view_formats;
+-    plan.extended = extend
+-        && stored
+-        && !plan.storage
+-        && usage.contains(TextureUsage::SHADER_WRITE)
+-        && !multisampled(d.texture_type);
+-    if plan.extended {
+-        plan.usage |= vk::ImageUsageFlags::STORAGE;
+-        plan.twin = srgb_twin(profile, pf, usage).filter(|twin| plan.view_formats.contains(twin));
+-    }
+     // A square 2D array of six slices or more is made cube-compatible where the device's image
+     // format query takes the flag (`Plan::cube`).
+     let mut cube =
+@@ -3956,7 +3961,7 @@
+ /// Whether the device stores a texture held as `mapping` through a storage image declared without
+ /// a format: the format held directly, with the storage image and its writes without a format,
+ /// and no sRGB format on any device, whatever its features: an 8-bit sRGB texture is stored
+-/// through its UNORM twin's view ([`srgb_twin`]), one form on every device.
++/// through its UNORM twin's view ([`storage_twin`]), one form on every device.
+ fn stores(profile: &metal2vulkan::device::DeviceProfile, mapping: &formats::FormatMapping) -> bool {
+     let srgb = (mapping.format.block())
+         .is_some_and(|block| block.color == Some(metal2vulkan::vk::NumericFormat::Srgb));
+@@ -3967,14 +3972,34 @@
+ }
+ 
+ /// The format of the storage view of a texture of `pf` and `usage` made for shader writes where
+-/// `pf` is an 8-bit sRGB format: its UNORM twin's (`metal::format::srgb_raw_twin`) where the
+-/// device stores the twin ([`stores`]). A function writes it through the twin's codes, encoded in
+-/// the shader (`LoweringInputs::srgb_storage`).
+-fn srgb_twin(
++/// an 8-bit sRGB or BGRA texture needs a compatible UNORM storage view.
++/// The shader converts the channels at the bound slot.
++fn storage_twin(
+     profile: &metal2vulkan::device::DeviceProfile,
+     pf: PixelFormat,
+     usage: TextureUsage,
+ ) -> Option<vk::Format> {
++    // A BGRA8 view may need the same RGBA storage alias as its parent.
++    // Keep direct BGRA writes where supported, including the sRGB twin.
++    if matches!(pf, PixelFormat::BGRA8Unorm | PixelFormat::BGRA8UnormSRGB) {
++        use metal2vulkan::vk::Format as F;
++        let writable = |f| {
++            profile.supports_format(f, FormatUsage::StorageImage)
++                && profile.supports_format(f, FormatUsage::StorageImageWriteWithoutFormat)
++        };
++        if !writable(F::B8G8R8A8_UNORM) {
++            if !writable(F::R8G8B8A8_UNORM) {
++                return None;
++            }
++            #[cfg(target_env = "ohos")]
++            {
++                static NOTE: std::sync::Once = std::sync::Once::new();
++                NOTE.call_once(|| log::info!(target: "reims_vgpu::startup",
++                    "icon-render-v1: BGRA8 storage via RGBA8"));
++            }
++            return Some(vk::Format::R8G8B8A8_UNORM);
++        }
++    }
+     let twin = formats::srgb_raw_twin(pf)?;
+     let mapping = formats::vk_format(twin, &formats::texture_usages(twin, usage), profile).ok()?;
+     stores(profile, &mapping).then(|| mapping.format.into())
+@@ -6069,7 +6094,7 @@
+         let profile = inner.core.translator.profile();
+         let written = usage.contains(TextureUsage::SHADER_WRITE) && !multisampled(d.texture_type);
+         let twin = (written
+-            .then(|| srgb_twin(profile, d.pixel_format, usage))
++            .then(|| storage_twin(profile, d.pixel_format, usage))
+             .flatten())
+         .filter(|twin| image.view_formats.contains(twin))
+         .filter(|_| image.usage.contains(vk::ImageUsageFlags::STORAGE));
+@@ -7647,11 +7672,32 @@
+         (written && !stored).then_some(d.pixel_format)
+     }
+ 
+-    /// Whether its storage element is an 8-bit sRGB texture's UNORM twin's view ([`Plan`]'s
+-    /// `twin`), which a kernel's write at a slot encodes under the kernel's sRGB variant
+-    /// (`LoweringInputs::srgb_storage`).
++    /// A storage view requiring conversion by a specialized slot. Never
++    /// silently bind the alias to an unmodified shader via a resource ID.
+     fn encodes(&self) -> bool {
+         self.object().twin.is_some()
++    }
++
++    /// Mark the conversions for this slot. A storage read needs its own
++    /// format feature. Sampled reads always use the original image view.
++    fn storage_alias(&self, read: bool, slot: u32, slots: &mut crate::kernel_map::StorageSlots) -> bool {
++        let inner = self.object();
++        let Some(twin) = inner.twin else { return false };
++        let pf = inner.descriptor.pixel_format;
++        let bgra = twin == vk::Format::R8G8B8A8_UNORM
++            && matches!(pf, PixelFormat::BGRA8Unorm | PixelFormat::BGRA8UnormSRGB);
++        if read && !(bgra && inner.core.translator.profile().supports_format(
++            metal2vulkan::vk::Format::R8G8B8A8_UNORM, FormatUsage::StorageImageReadWithoutFormat,
++        )) {
++            return false;
++        }
++        if bgra {
++            slots.bgra |= 1 << slot;
++        }
++        if pf != PixelFormat::BGRA8Unorm {
++            slots.srgb |= 1 << slot;
++        }
++        true
+     }
+ 
+     /// Whether it is a view with a storage element through the storage usage its image took for
+--- a/crates/metal2vulkan-runtime/src/kernel_map.rs
++++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
+@@ -26,14 +26,14 @@
+ /// functions keyed as a kernel is; neither key decodes a function), and a compute descriptor's
+ /// `requiredThreadsPerThreadgroup`, which the state answers as its `maxTotalThreadsPerThreadgroup`
+ /// and the translator's key leaves out (`None` for a render pipeline); for a compute state's
+-/// variant, its texture slots that hold an 8-bit sRGB texture's UNORM twin (`srgb`'s first) and
++/// variant, its texture slots that hold a storage alias (`storage`'s first) and
+ /// its buffer slots bound at a multiple of 4 below their argument's alignment, bit `i` slot `i`
+ /// in each (`PipelineInner::variant`); for a render state's content for a pass, the colours its
+ /// fragment function fetches through an element holding a 2D array view, bit `i` colour `i`
+ /// (`RenderPipelineState::for_pass`); and for a render state's content for its draws' bindings,
+ /// the buffer slots bound at a multiple of 4 below their argument's alignment, bit `i` the vertex
+ /// function's slot `i` and bit `32 + i` the fragment function's, and the texture slots that hold
+-/// an 8-bit sRGB texture's UNORM twin, bit `i` of `srgb`'s first the vertex function's slot `i`
++/// a storage alias, bit `i` of `storage`'s first the vertex function's slot `i`
+ /// and of its second the fragment function's (`RenderPipelineState::for_draws`); and for either
+ /// state's content for a 4:2:2 texture, where its draws or dispatches read one ([`Chroma`]).
+ /// Each is 0 for every other content.
+@@ -41,10 +41,24 @@
+ pub(crate) struct KernelKey {
+     pub(crate) pipeline: PipelineKey,
+     pub(crate) required: Option<[u32; 3]>,
+-    pub(crate) srgb: [u128; 2],
++    pub(crate) storage: [StorageSlots; 2],
+     pub(crate) words: u64,
+     pub(crate) arrays: u8,
+     pub(crate) chroma: Chroma,
++}
++
++/// Slot conversion masks are part of the compiled pipeline key. Both
++/// bits set on a slot encode BGRA8 sRGB through an RGBA8 UNORM view.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++pub(crate) struct StorageSlots {
++    pub(crate) srgb: u128,
++    pub(crate) bgra: u128,
++}
++
++impl StorageSlots {
++    pub(crate) fn contains(self, slot: u32) -> bool {
++        (self.srgb | self.bgra) & (1 << slot) != 0
++    }
+ }
+ 
+ /// Where a content's functions read a texture that only a function lowered for it reads as
+--- a/crates/metal2vulkan-runtime/src/tests/kernel_map.rs
++++ b/crates/metal2vulkan-runtime/src/tests/kernel_map.rs
+@@ -196,7 +196,7 @@
+             let key = |descriptor: &ComputePipelineDescriptor| KernelKey {
+                 pipeline: core.translator.compute_pipeline_key(descriptor),
+                 required: descriptor.required_threads_per_threadgroup,
+-                srgb: [0; 2],
++                storage: Default::default(),
+                 words: 0,
+                 arrays: 0,
+                 chroma: crate::kernel_map::Chroma::default(),
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -17,7 +17,7 @@
+ use crate::hazard::{Access, Dependency};
+ use crate::indirect::IndirectCommandBuffer;
+ use crate::kept::{Handle, Lent, Uncounted};
+-use crate::kernel_map::Chroma;
++use crate::kernel_map::{Chroma, StorageSlots};
+ use crate::memory::BlockId;
+ use crate::over::{self, Reached, Span};
+ use crate::pipeline::{
+@@ -1316,10 +1316,8 @@
+                     }
+                 }
+             }
+-            // The texture slots the kernel writes and does not read that are bound to an 8-bit
+-            // sRGB texture's UNORM twin, which its sRGB variant encodes; with the first's gap,
+-            // where the state has no variant.
+-            let mut srgb = 0u128;
++            // Select conversions only for storage accesses, never sampled reads.
++            let mut storage = StorageSlots::default();
+             let mut first = None;
+             let element = |slot, gap: StorageGap| {
+                 Error::Unsupported(Gap::StorageElement {
+@@ -1335,8 +1333,7 @@
+                 // Its format's own answers, for the writes and reads declared without a format.
+                 let formatless = interface.formatless.contains(&slot);
+                 let unstored = match self.textures.get(slot as usize) {
+-                    Some(Some(texture)) if access.writes() && !read && texture.encodes() => {
+-                        srgb |= 1 << slot;
++                    Some(Some(texture)) if stored && texture.storage_alias(read, slot, &mut storage) => {
+                         first = first.or(texture.storage_gap(true, false).map(|gap| (slot, gap)));
+                         None
+                     }
+@@ -1372,7 +1369,7 @@
+             self.facts.variant = match (first, words, chroma.any()) {
+                 (None, 0, false) => None,
+                 (first, words, _) => {
+-                    match state.variant(first.map_or(0, |_| srgb), words, chroma) {
++                    match state.variant(storage, words, chroma) {
+                         Some(variant) => {
+                             let variant = variant?;
+                             check_alignments(
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -67,7 +67,7 @@
+ };
+ use crate::error::{Error, Gap, IndirectCommandsKind, KernelInputKind, Limit, Refusal};
+ use crate::hazard::Access;
+-use crate::kernel_map::{Chroma, KernelKey};
++use crate::kernel_map::{Chroma, KernelKey, StorageSlots};
+ use crate::reaper::{Free, Job};
+ use crate::ring::CHUNK;
+ use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr};
+@@ -1265,7 +1265,7 @@
+         let key = KernelKey {
+             pipeline: core.translator.compute_pipeline_key(descriptor),
+             required: descriptor.required_threads_per_threadgroup,
+-            srgb: [0; 2],
++            storage: Default::default(),
+             words: 0,
+             arrays: 0,
+             chroma: Chroma::default(),
+@@ -1273,7 +1273,7 @@
+         let compiled = match core.kernels.find(&key) {
+             Some(compiled) => compiled,
+             None => {
+-                let compiled = Arc::new(Compiled::of(core, descriptor, (0, 0, Chroma::default()))?);
++                let compiled = Arc::new(Compiled::of(core, descriptor, (StorageSlots::default(), 0, Chroma::default()))?);
+                 core.kernels.keep(key.clone(), compiled, &core.counters)
+             }
+         };
+@@ -1305,10 +1305,45 @@
+         .collect()
+ }
+ 
++impl StorageSlots {
++    /// Direct and alias views share the formatless descriptor arrays.
++    /// The translator includes the conversion in the on-disk shader key.
++    pub(crate) fn lower(self, stage: Stage, inputs: &mut LoweringInputs) {
++        use metal2vulkan::pipeline::{SampledType, StorageImageChoice, StorageImageClass};
++        inputs.srgb_storage = chroma_slots(stage, self.srgb & !self.bgra);
++        for slot in chroma_slots(stage, self.bgra) {
++            let class = if self.srgb & (1 << slot.index) != 0 {
++                StorageImageClass::SrgbEncodeBgra
++            } else {
++                StorageImageClass::SwizzleBgra
++            };
++            let mut choice = StorageImageChoice::new(metal2vulkan::vk::Format::UNDEFINED, class);
++            choice.numeric = Some(SampledType::Float);
++            inputs.storage_images.insert(slot, choice);
++        }
++    }
++}
++
++#[test]
++fn storage_alias_slots_keep_stage_and_conversion() {
++    use metal2vulkan::pipeline::StorageImageClass;
++    let slots = StorageSlots { srgb: (1 << 7) | (1 << 127), bgra: (1 << 2) | (1 << 127) };
++    let mut inputs = LoweringInputs::default();
++    slots.lower(Stage::Fragment, &mut inputs);
++    let key = |index| SlotRef { stage: Stage::Fragment, class: SlotClass::Texture, index };
++    assert!(!slots.contains(0));
++    assert!(slots.contains(127));
++    assert_eq!(inputs.srgb_storage, BTreeSet::from([key(7)]));
++    assert_eq!(inputs.storage_images.len(), 2);
++    assert_eq!(inputs.storage_images[&key(2)].class, StorageImageClass::SwizzleBgra);
++    assert_eq!(inputs.storage_images[&key(127)].class, StorageImageClass::SrgbEncodeBgra);
++    assert_ne!(slots, StorageSlots { srgb: slots.srgb, bgra: 0 });
++}
++
+ impl Compiled {
+     /// The translation of `descriptor`, every variant lowered, with the `VkPipeline`s whose key
+-    /// the descriptor holds; a function kernel's under its texture slots of `srgb` (bit `i` slot
+-    /// `i`) holding an 8-bit sRGB texture's UNORM twin (`LoweringInputs::srgb_storage`), its
++    /// the descriptor holds; a function kernel's under its texture slots of `storage` (bit `i` slot
++    /// `i`) holding a storage alias (`LoweringInputs::srgb_storage`), its
+     /// buffer slots of `words` bound at a multiple of 4 below their argument's alignment
+     /// (`LoweringInputs::word_bound_buffers`), and the 4:2:2 textures `chroma` reaches
+     /// (`LoweringInputs::chroma_pairs` of its first slots, `LoweringInputs::chroma_handles`) and
+@@ -1317,7 +1352,7 @@
+     fn of(
+         core: &Arc<Core>,
+         descriptor: &ComputePipelineDescriptor,
+-        (srgb, words, chroma): (u128, u32, Chroma),
++        (storage, words, chroma): (StorageSlots, u32, Chroma),
+     ) -> Result<Compiled, Error> {
+         let core = Arc::clone(core);
+         let budget = Budget::standard();
+@@ -1334,14 +1369,7 @@
+             StageSource::Function(function) => {
+                 let entries = &core.entries;
+                 let mut inputs = descriptor.lowering_inputs();
+-                inputs.srgb_storage = (0..TEXTURE_SLOTS)
+-                    .filter(|&index| srgb >> index & 1 == 1)
+-                    .map(|index| SlotRef {
+-                        stage: Stage::Kernel,
+-                        class: SlotClass::Texture,
+-                        index,
+-                    })
+-                    .collect();
++                storage.lower(Stage::Kernel, &mut inputs);
+                 inputs.word_bound_buffers = (0..BUFFER_SLOTS)
+                     .filter(|&index| words >> index & 1 == 1)
+                     .map(|index| SlotRef {
+@@ -2743,8 +2771,8 @@
+         self.source.as_ref().map(|(descriptor, _)| descriptor)
+     }
+ 
+-    /// The content of the state's kernel under its texture slots of `srgb` (bit `i` slot `i`)
+-    /// holding an 8-bit sRGB texture's UNORM twin, each write there encoded in the shader
++    /// The content of the state's kernel under its texture slots of `storage` (bit `i` slot `i`)
++    /// holding a storage alias, each write there encoded in the shader
+     /// (`LoweringInputs::srgb_storage`), and its buffer slots of `words` bound at a multiple of 4
+     /// below their argument's alignment, each held to what its accesses need
+     /// (`LoweringInputs::word_bound_buffers`), and its reads of the 4:2:2 textures `chroma`
+@@ -2762,14 +2790,14 @@
+     /// not.
+     pub(crate) fn variant(
+         &self,
+-        srgb: u128,
++        storage: StorageSlots,
+         words: u32,
+         chroma: Chroma,
+     ) -> Option<Result<Arc<Compiled>, Error>> {
+         let core = self.core();
+         let (descriptor, key) = self.source.as_ref()?;
+         let key = KernelKey {
+-            srgb: [srgb, 0],
++            storage: [storage, StorageSlots::default()],
+             words: u64::from(words),
+             chroma,
+             ..key.clone()
+@@ -2785,7 +2813,7 @@
+             core.counters.count(Metric::TwoPlaneContents);
+         }
+         let made =
+-            Compiled::of(core, descriptor, (srgb, words, chroma)).and_then(
++            Compiled::of(core, descriptor, (storage, words, chroma)).and_then(
+                 |compiled| match covers(&self.compiled.whole.interface, &compiled.whole.interface) {
+                     true => Ok(core.kernels.keep(key, Arc::new(compiled), &core.counters)),
+                     false => Err(gap(KernelInputKind::ConstexprSampler)),
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -90,12 +90,12 @@
+ use crate::counters::{Counters, FirstUse, Gauge, Metric};
+ use crate::depth_stencil::EVERY_FRAGMENT;
+ use crate::device::{lock, Core};
+-use crate::encoder::{BUFFER_SLOTS, TEXTURE_SLOTS};
++use crate::encoder::BUFFER_SLOTS;
+ use crate::error::{
+     DrawInputCause, Error, Gap, Refusal, RenderPipelineKind, StageGap, WorkGroupLimit,
+ };
+ use crate::hazard::Access;
+-use crate::kernel_map::{Chroma, KernelKey};
++use crate::kernel_map::{Chroma, KernelKey, StorageSlots};
+ use crate::pass::Pass;
+ use crate::pipeline::{
+     access, loaded, lower, made_through_cache, number_samplers, of_the_device,
+@@ -525,7 +525,7 @@
+     /// encodes sRGB writes at, as
+     /// [`Device::render_pipeline_state`](crate::Device::render_pipeline_state) takes them, which
+     /// its depth range twin is made for too.
+-    content: (u8, u64, [u128; 2], Chroma),
++    content: (u8, u64, [StorageSlots; 2], Chroma),
+     /// The content's depth range twin ([`RenderPipelineState::folded`]), made at the first draw
+     /// that needs it and held as long as the content: no map of its own keeps it. Or the
+     /// translator's refusal of it, which every later such draw answers without lowering again.
+@@ -1119,7 +1119,7 @@
+         let stages = std::iter::once(&descriptor.vertex).chain(&descriptor.fragment);
+         (self.render_pipeline_state(
+             descriptor,
+-            (0, 0, [0; 2], Chroma::default(), false),
++            (0, 0, Default::default(), Chroma::default(), false),
+             sampler_ids,
+         ))
+         .map_err(|error| error.of_stages(stages))
+@@ -1219,7 +1219,7 @@
+     /// function fetches those colours through an element holding a 2D array view
+     /// (`LoweringInputs::arrayed_fetches`), and with `words` (bit `i` the vertex function's buffer
+     /// slot `i`, bit `32 + i` the fragment function's), the content that holds those slots to
+-    /// what their accesses need (`LoweringInputs::word_bound_buffers`), and with `srgb` (bit `i`
++    /// what their accesses need (`LoweringInputs::word_bound_buffers`), and with `storage` (bit `i`
+     /// of its first the vertex function's texture slot `i`, of its second the fragment
+     /// function's), the content that encodes each write at those slots, which hold an 8-bit sRGB
+     /// texture's UNORM twin (`LoweringInputs::srgb_storage`), and with `chroma`, the content that
+@@ -1236,7 +1236,7 @@
+     fn render_pipeline_state(
+         &self,
+         descriptor: &RenderPipelineDescriptor,
+-        (arrays, words, srgb, chroma, encode): (u8, u64, [u128; 2], Chroma, bool),
++        (arrays, words, storage, chroma, encode): (u8, u64, [StorageSlots; 2], Chroma, bool),
+         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+     ) -> Result<RenderPipelineState, Error> {
+         refuse(descriptor)?;
+@@ -1244,7 +1244,7 @@
+         let key = KernelKey {
+             pipeline: core.translator.queried_render_descriptor_key(descriptor),
+             required: None,
+-            srgb,
++            storage,
+             words,
+             arrays,
+             chroma,
+@@ -1264,12 +1264,12 @@
+                     let content = key.pipeline.digest();
+                     // A content for a pass's 2D arrays or for its draws' bindings has no record of
+                     // its own.
+-                    let own = (arrays, words, srgb, chroma.any()) == (0, 0, [0; 2], false);
++                    let own = (arrays, words, storage, chroma.any()) == (0, 0, Default::default(), false);
+                     let record = match own {
+                         true => recorded(core, descriptor, content),
+                         false => None,
+                     };
+-                    let made_for = (arrays, words, srgb, chroma);
++                    let made_for = (arrays, words, storage, chroma);
+                     // The lowerings a record names, or those made now, which a content of its own
+                     // keeps in its record, its no inputs form's fragment lowering with them where
+                     // it needs one ([`Bare`]).
+@@ -1985,7 +1985,7 @@
+ /// `descriptor` with each `Function` stage lowered ([`lower_stages`]) under the translator's keys
+ /// of it, and under what the content is made for beside it ([`RenderCompiled::content`]): the
+ /// colours of `arrays` fetched through 2D array views, the buffer slots of `words` held to what
+-/// their accesses need and the texture slots of `srgb` encoding their writes
++/// their accesses need and the texture slots of `storage` encoding their writes
+ /// ([`Device::render_pipeline_state`](crate::Device)), and, where `fold`, the vertex function
+ /// folding the viewport's depth range into its position (`VariantKey::depth_range_fold`,
+ /// [`RenderPipelineState::folded`]); where `inputs`, on a device without the feedback loop, the
+@@ -1995,7 +1995,7 @@
+ fn lowered_content(
+     core: &Core,
+     descriptor: &RenderPipelineDescriptor,
+-    (arrays, words, srgb, chroma): (u8, u64, [u128; 2], Chroma),
++    (arrays, words, storage, chroma): (u8, u64, [StorageSlots; 2], Chroma),
+     (fold, inputs): (bool, bool),
+     budget: &Budget,
+ ) -> Result<(RenderPipelineDescriptor, Lowerings), Error> {
+@@ -2017,19 +2017,9 @@
+             })
+             .collect()
+     };
+-    let encoded = |stage, slots: u128| {
+-        (0..TEXTURE_SLOTS)
+-            .filter(|&index| slots >> index & 1 == 1)
+-            .map(|index| SlotRef {
+-                stage,
+-                class: SlotClass::Texture,
+-                index,
+-            })
+-            .collect()
+-    };
+     if let Some(inputs) = keys.vertex_inputs.as_mut() {
+         inputs.word_bound_buffers = word_bound(Stage::Vertex, 0);
+-        inputs.srgb_storage = encoded(Stage::Vertex, srgb[0]);
++        storage[0].lower(Stage::Vertex, inputs);
+         inputs.chroma_pairs = crate::pipeline::chroma_slots(Stage::Vertex, chroma.slots[0]);
+         inputs.chroma_handles = chroma.handles;
+         inputs.two_plane_slots = crate::pipeline::chroma_slots(Stage::Vertex, chroma.planes[0]);
+@@ -2038,7 +2028,7 @@
+     if let Some(inputs) = keys.fragment_inputs.as_mut() {
+         inputs.arrayed_fetches = (0..8).filter(|&color| arrays >> color & 1 == 1).collect();
+         inputs.word_bound_buffers = word_bound(Stage::Fragment, 32);
+-        inputs.srgb_storage = encoded(Stage::Fragment, srgb[1]);
++        storage[1].lower(Stage::Fragment, inputs);
+         inputs.chroma_pairs = crate::pipeline::chroma_slots(Stage::Fragment, chroma.slots[1]);
+         inputs.chroma_handles = chroma.handles;
+         inputs.two_plane_slots = crate::pipeline::chroma_slots(Stage::Fragment, chroma.planes[1]);
+@@ -2114,7 +2104,7 @@
+     /// colours its fragment function fetches through elements holding 2D array views
+     /// ([`Draws::arrays`]), the buffer slots it holds to 4 and the texture slots it encodes sRGB
+     /// writes at; none for a mesh descriptor's.
+-    made_for: (u8, u64, [u128; 2], Chroma),
++    made_for: (u8, u64, [StorageSlots; 2], Chroma),
+     /// Whether its fragment function may read `[[position]]`'s z or w
+     /// ([`RenderCompiled::reads_position_depth`]).
+     reads_position_depth: bool,
+@@ -2132,7 +2122,7 @@
+     fn of(
+         core: &Arc<Core>,
+         lowered: &RenderPipelineDescriptor,
+-        content: (u8, u64, [u128; 2], Chroma),
++        content: (u8, u64, [StorageSlots; 2], Chroma),
+         budget: &Budget,
+         bare: impl FnOnce() -> Result<RenderPipelineDescriptor, Error>,
+     ) -> Result<RenderCompiled, Error> {
+@@ -2193,7 +2183,7 @@
+             colors: (d.color_attachments).map(|color| color.map(|c| c.pixel_format)),
+             class: PrimitiveTopologyClass::Unspecified,
+             indirect: d.support_indirect_command_buffers,
+-            made_for: (0, 0, [0; 2], Chroma::default()),
++            made_for: (0, 0, Default::default(), Chroma::default()),
+             // A mesh state lowers no function apart from its compile, so a fragment function of
+             // its AIR is taken to read it.
+             reads_position_depth: match &d.fragment {
+@@ -3176,7 +3166,7 @@
+         let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
+         let state = device.render_pipeline_state(
+             &descriptor,
+-            (arrays, 0, [0; 2], Chroma::default(), true),
++            (arrays, 0, Default::default(), Chroma::default(), true),
+             |samplers| match samplers == numbered.0.as_slice() {
+                 true => Ok(numbered.1.clone()),
+                 false => Err(refused()),
+@@ -3287,7 +3277,7 @@
+ 
+     /// The state of this state's content for draws whose buffer slots of `words` (bit `i` the
+     /// vertex function's slot `i`, bit `32 + i` the fragment function's) are bound at a multiple
+-    /// of 4 below their argument's alignment, 8 or 16, and whose texture slots of `srgb` (bit `i`
++    /// of 4 below their argument's alignment, 8 or 16, and whose texture slots of `storage` (bit `i`
+     /// of its first the vertex function's slot `i`, of its second the fragment function's), each
+     /// written and not read there, hold an 8-bit sRGB texture's UNORM twin: its functions lowered
+     /// again with those buffer slots held to what their accesses need, 4, or 8 where a 64-bit
+@@ -3308,7 +3298,7 @@
+     pub(crate) fn for_draws(
+         &self,
+         device: &crate::Device,
+-        (words, srgb, chroma): (u64, [u128; 2], Chroma),
++        (words, storage, chroma): (u64, [StorageSlots; 2], Chroma),
+     ) -> Result<RenderPipelineState, Error> {
+         let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
+         let arrays = self.inner.compiled.draws.arrays;
+@@ -3319,7 +3309,7 @@
+         };
+         device.render_pipeline_state(
+             descriptor,
+-            (arrays, words, srgb, chroma, true),
++            (arrays, words, storage, chroma, true),
+             |samplers| match samplers == numbered.0.as_slice() {
+                 true => Ok(numbered.1.clone()),
+                 false => Err(crate::pipeline::gap(
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -116,7 +116,7 @@
+ use crate::hazard::Access;
+ use crate::indirect::{IndirectCommandBuffer, UNCHECKED_BOUNDS};
+ use crate::kept::{Handle, Lent, Uncounted};
+-use crate::kernel_map::Chroma;
++use crate::kernel_map::{Chroma, StorageSlots};
+ use crate::memory::BlockId;
+ use crate::mesh_draw::{self, Launch, MeshCall, MeshGrid};
+ use crate::over::{self, Reached};
+@@ -348,9 +348,9 @@
+ impl Facts {
+     /// The facts of a draw of `draws` with `tables` bound in `pass`, but the alignments, which the
+     /// draw checks after its attachment reads, and the encoder's `use_resource` declarations
+-    /// `declared`, through a content that encodes the writes at the texture slots of `srgb` (bit
++    /// `declared`, through a content that encodes the writes at the texture slots of `storage` (bit
+     /// `i` of its first the vertex function's slot `i`, of its second the fragment function's),
+-    /// which hold an 8-bit sRGB texture's UNORM twin ([`RenderPipelineState::for_draws`]).
++    /// which hold a storage alias ([`RenderPipelineState::for_draws`]).
+     ///
+     /// Err: [`Refusal::VertexBufferOffset`]; [`Refusal::NoBufferAtIndex`] for a vertex buffer the
+     /// vertex descriptor reads that is not bound; [`Gap::SwizzledReadWrite`];
+@@ -362,7 +362,7 @@
+         tables: &[Tables; TABLES],
+         pass: &Pass,
+         declared: &Declarations,
+-        srgb: [u128; 2],
++        storage: [StorageSlots; 2],
+         null_descriptors: bool,
+     ) -> Result<(), Error> {
+         self.vertex.clear();
+@@ -414,7 +414,7 @@
+         }
+         for &(table, slot, access) in &draws.textures {
+             // A twin's storage view the content encodes the writes of.
+-            if srgb[table] >> slot & 1 == 1 {
++            if storage[table].contains(slot) {
+                 continue;
+             }
+             let read = draws.storage_reads.contains(&(table, slot));
+@@ -894,7 +894,7 @@
+     words: u64,
+     /// The texture slots whose writes `pipeline`'s content encodes, as
+     /// [`RenderPipelineState::for_draws`] takes them; 0 where it is `base`.
+-    srgb: [u128; 2],
++    storage: [StorageSlots; 2],
+     /// The 4:2:2 textures `pipeline`'s content decodes, as [`RenderPipelineState::for_draws`]
+     /// takes them; none where it is `base`.
+     chroma: Chroma,
+@@ -1041,7 +1041,7 @@
+                     pipeline: None,
+                     base: None,
+                     words: 0,
+-                    srgb: [0; 2],
++                    storage: Default::default(),
+                     chroma: Chroma::default(),
+                     folded: false,
+                     factors: None,
+@@ -1339,7 +1339,7 @@
+         self.pipeline = Some(state.clone());
+         self.base = Some(state);
+         self.words = 0;
+-        self.srgb = [0; 2];
++        self.storage = Default::default();
+         self.chroma = Chroma::default();
+         self.folded = false;
+         self.route_draws();
+@@ -1455,14 +1455,13 @@
+         if chroma.plane_handles && !base.lowers_every_stage() {
+             return Err(unplaned());
+         }
+-        let mut srgb = [0u128; 2];
++        let mut storage = [StorageSlots::default(); 2];
+         for &(table, slot, access) in &draws.textures {
+-            let encodes = lowered[table]
+-                && access.writes()
+-                && !draws.storage_reads.contains(&(table, slot))
+-                && (self.tables[table].texture(slot)).is_some_and(|t| t.encodes());
+-            if encodes {
+-                srgb[table] |= 1 << slot;
++            let read = draws.storage_reads.contains(&(table, slot));
++            if lowered[table] && (access != Access::Read || read) {
++                if let Some(texture) = self.tables[table].texture(slot) {
++                    texture.storage_alias(read, slot, &mut storage[table]);
++                }
+             }
+         }
+         let mut words = 0;
+@@ -1480,16 +1479,16 @@
+             }
+         }
+         let words = words & lowers;
+-        if (words, srgb, chroma, self.fold) == (self.words, self.srgb, self.chroma, self.folded) {
++        if (words, storage, chroma, self.fold) == (self.words, self.storage, self.chroma, self.folded) {
+             return Ok(());
+         }
+-        let drawn = match (words, srgb, chroma.any()) {
+-            (0, [0, 0], false) => base,
++        let drawn = match (words, storage, chroma.any()) {
++            (0, slots, false) if slots == [StorageSlots::default(); 2] => base,
+             _ => {
+                 let device = &(self.building.as_ref())
+                     .expect("an encoder holds its command buffer's recording until it ends")
+                     .device;
+-                let made = base.for_draws(device, (words, srgb, chroma))?;
++                let made = base.for_draws(device, (words, storage, chroma))?;
+                 // SAFETY: the encoder holds the borrow, and it ends before its command buffer
+                 // commits.
+                 unsafe { self.building().lend_render_pipeline(&made) }
+@@ -1505,7 +1504,7 @@
+         };
+         self.pipeline = Some(drawn);
+         self.words = words;
+-        self.srgb = srgb;
++        self.storage = storage;
+         self.chroma = chroma;
+         self.folded = self.fold;
+         self.push_filled = false;
+@@ -3638,7 +3637,7 @@
+         if !self.facts.held {
+             self.facts
+                 .find(
+-                    draws, &self.tables, &self.pass, &self.declared, self.srgb,
++                    draws, &self.tables, &self.pass, &self.declared, self.storage,
+                     self.core.arrays.null_descriptors,
+                 )?;
+             // The Shared memory its bound slots write, once for the facts: the bindings are the
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -1292,13 +1292,16 @@
+ /// an element of the array without a format: the runtime holds such a texture's UNORM twin there.
+ pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
+     let storage = decl.usage == ImageUsage::Storage;
+-    let srgb = storage
+-        && decl.class == StorageImageClass::SrgbEncode
++    // Formatless UNORM aliases share the same descriptor array. Their
++    // conversions are performed in the shader at the specialized slot.
++    let alias = storage
++        && matches!(decl.class, StorageImageClass::SrgbEncode
++            | StorageImageClass::SwizzleBgra | StorageImageClass::SrgbEncodeBgra)
+         && decl.format == crate::spv::ImageFormat::Unknown;
+     let plain = !(decl.cube_as_array && !storage)
+         && decl.extended.is_none()
+         && !decl.x_channel
+-        && (decl.class == StorageImageClass::Identity || srgb);
++        && (decl.class == StorageImageClass::Identity || alias);
+     let dim = match decl.dim {
+         Dim::D1 => SymDim::D1,
+         Dim::D2 => SymDim::D2,

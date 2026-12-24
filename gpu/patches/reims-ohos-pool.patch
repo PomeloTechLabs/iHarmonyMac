@@ -1,0 +1,51 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+@@ -118,6 +118,39 @@
+ /// The log target.
+ const TARGET: &str = "reims_vgpu_vulkan::rt_swapchain";
+ 
++// Snapshot the existing runtime counters on active panels, with no new
++// worker or idle wakeups. The reserve is included in idle. Texture bytes
++// are a subset of the Private pool and must not be added to it.
++#[cfg(target_env = "ohos")]
++fn report_ohos_pool() {
++    use std::sync::{OnceLock, atomic::{AtomicU64, Ordering::Relaxed}};
++    use std::time::Instant;
++    static MODE: OnceLock<Option<(&'static str, Instant)>> = OnceLock::new();
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    let Some((mode, start)) = MODE.get_or_init(|| {
++        match std::env::var("MINE_PANEL_POOL").as_deref() {
++            Ok("compact") => Some(("compact", Instant::now())),
++            Ok("observe") => Some(("observe", Instant::now())),
++            _ => None,
++        }
++    }) else { return };
++    let now = start.elapsed().as_secs();
++    let next = NEXT.load(Relaxed);
++    if now < next || NEXT.compare_exchange(next, now + 3, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    if let Some(g) = super::device::gauges() {
++        log::info!(target: TARGET,
++            "OHOS pool mode={mode} privateKiB={}/{}/{}/{} sharedKiB={}/{}/{}/{} textureKiB={}/{} stagingKiB={} shadowKiB={}",
++            g.private_allocation_bytes >> 10, g.private_placed_bytes >> 10,
++            g.private_idle_bytes >> 10, g.private_reserve_bytes >> 10,
++            g.shared_allocation_bytes >> 10, g.shared_placed_bytes >> 10,
++            g.shared_idle_bytes >> 10, g.shared_reserve_bytes >> 10,
++            g.texture_block_bytes >> 10, g.texture_block_held_bytes >> 10,
++            g.staging_bytes >> 10, g.shadow_bytes >> 10);
++    }
++}
++
+ /// The call rt's refusals of a drawable's texture and of its acquire are counted under.
+ const NEXT_DRAWABLE: &str = "nextDrawable";
+ 
+@@ -757,6 +790,8 @@
+     /// frame ended without running, or rt's device is lost, as it is before any frame ends with
+     /// rt's error naming a lost device (the module doc, "A lost device").
+     pub fn present(&mut self, frame: Frame, command_buffer: &RtCommandBuffer) -> bool {
++        #[cfg(target_env = "ohos")]
++        report_ohos_pool();
+         let raw = command_buffer.rt().clone();
+         if matches!(
+             raw.status(),

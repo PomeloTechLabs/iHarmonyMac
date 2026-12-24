@@ -1,0 +1,64 @@
+--- a/idroid_audio.c
++++ b/idroid_audio.c
+@@ -27,16 +27,14 @@
+ #define kSampleRate 48000.0
+ #define kChannels 2
+ #define kBytesPerFrame (kChannels * 2)
+-// The device's clock: a time stamp every kPeriodFrames, counted from when IO started.
+-#define kPeriodFrames 4800
++// 250 ms at 48 kHz. macOS requires at least 10923 frames per timestamp.
++#define kPeriodFrames 12000
+ 
+ static os_log_t gLog;
+ static AudioServerPlugInHostRef gHost;
+ static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+ static UInt32 gRefCount;
+ static UInt32 gIOClients;          // guarded by gLock
+-static UInt64 gAnchorHostTime;     // guarded by gLock: host time of sample 0
+-static UInt64 gPeriods;            // guarded by gLock: time stamps given so far
+ static Float64 gHostTicksPerFrame;
+ static int gSpeaker = -1;          // /dev/idroid-audio
+ 
+@@ -143,6 +141,7 @@
+           return put_array(kRates, 1, sizeof(AudioValueRange), inSize, outSize, out);
+         }
+         case kAudioDevicePropertyIsHidden: PUT(UInt32, 0);
++        case kAudioDevicePropertyClockAlgorithm: PUT(UInt32, kAudioDeviceClockAlgorithmRaw);
+         case kAudioDevicePropertyZeroTimeStampPeriod: PUT(UInt32, kPeriodFrames);
+         case kAudioDevicePropertyPreferredChannelsForStereo: {
+           static const UInt32 kLeftRight[2] = {1, 2};
+@@ -333,10 +332,7 @@
+ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client) {
+   if (device != kObjDevice) return kAudioHardwareBadObjectError;
+   pthread_mutex_lock(&gLock);
+-  if (gIOClients++ == 0) {
+-    gPeriods = 0;
+-    gAnchorHostTime = mach_absolute_time();
+-  }
++  ++gIOClients;
+   UInt32 n = gIOClients;
+   pthread_mutex_unlock(&gLock);
+   os_log(gLog, "IO started (client %u, %u running)", client, n);
+@@ -353,18 +349,15 @@
+   return kAudioHardwareNoError;
+ }
+ 
+-// The clock: sample kPeriodFrames * n was at the anchor plus n periods of host time.
++// The virtual oscillator runs continuously across IO stops and starts.
+ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client,
+                                  Float64* outSampleTime, UInt64* outHostTime, UInt64* outSeed) {
+   if (device != kObjDevice) return kAudioHardwareBadObjectError;
+   const Float64 ticks_per_period = gHostTicksPerFrame * kPeriodFrames;
+-  pthread_mutex_lock(&gLock);
+-  UInt64 now = mach_absolute_time();
+-  if (gAnchorHostTime + (UInt64)((gPeriods + 1) * ticks_per_period) <= now) ++gPeriods;
+-  *outSampleTime = (Float64)(gPeriods * kPeriodFrames);
+-  *outHostTime = gAnchorHostTime + (UInt64)(gPeriods * ticks_per_period);
++  const UInt64 periods = (UInt64)(mach_absolute_time() / ticks_per_period);
++  *outSampleTime = (Float64)(periods * kPeriodFrames);
++  *outHostTime = (UInt64)(periods * ticks_per_period);
+   *outSeed = 1;
+-  pthread_mutex_unlock(&gLock);
+   return kAudioHardwareNoError;
+ }
+ 

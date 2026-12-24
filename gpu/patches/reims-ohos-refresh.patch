@@ -1,0 +1,35 @@
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -353,12 +353,30 @@
+ pub(crate) fn host_screens() -> Vec<HostScreen> {
+     let pixels = GIVEN.lock().pixels;
++    #[cfg(target_env = "ohos")]
++    let refresh = {
++        #[link(name = "native_display_manager")]
++        unsafe extern "C" {
++            fn OH_NativeDisplayManager_GetDefaultDisplayRefreshRate(rate: *mut u32) -> i32;
++        }
++        let mut hz = 0_u32;
++        // SAFETY: the OHOS API writes one u32 to this live stack variable.
++        let result = unsafe { OH_NativeDisplayManager_GetDefaultDisplayRefreshRate(&mut hz) };
++        // Do not let a temporary idle rate below 60 lower the desktop target.
++        let rate = if result == 0 && (60..=240).contains(&hz) {
++            f64::from(hz)
++        } else { REFRESH_HZ };
++        log::info!("OHOS display refresh {hz} Hz status {result} mode {rate} Hz");
++        rate
++    };
++    #[cfg(not(target_env = "ohos"))]
++    let refresh = REFRESH_HZ;
+     pixels
+         .map(|pixels| HostScreen {
+             id: 0,
+             pixels,
+             scale: 1.0,
+-            refresh_hz: REFRESH_HZ,
+-            rates_hz: vec![REFRESH_HZ],
++            refresh_hz: refresh,
++            rates_hz: vec![refresh],
+         })
+         .into_iter()
+         .collect()

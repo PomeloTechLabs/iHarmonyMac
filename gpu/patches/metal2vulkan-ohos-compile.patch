@@ -1,0 +1,119 @@
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1777,6 +1777,7 @@
+ pub(crate) fn made_through_cache(
+     core: &Core,
+     call: &'static str,
++    #[cfg(target_env = "ohos")] sizes: (usize, usize),
+     create: impl FnOnce(vk::PipelineCache) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
+ ) -> Result<vk::Pipeline, Error> {
+     let creation = cache::creation(core);
+@@ -1785,9 +1786,21 @@
+     // one pipeline, not the process.
+     let handle = creation.handle();
+     let made = crate::driver_guard::guarded(|| create(handle));
+-    core.counters
+-        .pipeline_creation(host_time().saturating_sub(began));
++    let elapsed = host_time().saturating_sub(began);
++    core.counters.pipeline_creation(elapsed);
+     drop(creation);
++    // Exclude waiting to acquire the cache. Never emit entry names, shader
++    // bytes, addresses or cache keys. Report only slow calls and failures.
++    #[cfg(target_env = "ohos")]
++    {
++        let ok = matches!(&made, Ok(Ok(_)));
++        if elapsed >= 50_000_000 || !ok {
++            log::info!(target: "reims_vgpu::pipeline",
++                "create graphics={} words={} fragment={} elapsed_us={} ok={}",
++                u8::from(call == "vkCreateGraphicsPipelines"), sizes.0, sizes.1,
++                elapsed / 1_000, u8::from(ok));
++        }
++    }
+     let made = match made {
+         Ok(made) => made,
+         Err(signal) => {
+@@ -3248,7 +3261,8 @@
+                 // fixed, for the features device creation enabled.
+                 let module = unsafe { core.device.create_shader_module(&info, None) }
+                     .map_err(Error::vulkan("vkCreateShaderModule"))?;
+-                let made = made_through_cache(core, "vkCreateComputePipelines", |cache| {
++                let made = made_through_cache(core, "vkCreateComputePipelines",
++                    #[cfg(target_env = "ohos")] (words.len(), 0), |cache| {
+                     create(module, cache, vk::PipelineCreateFlags::empty())
+                 });
+                 // SAFETY: the module is the device's, and the create that used it has returned; a
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -925,6 +925,8 @@
+ 
+ /// One stage's shader module and what a `VkPipeline` of it takes.
+ pub(crate) struct Module {
++    #[cfg(target_env = "ohos")]
++    words: usize,
+     pub(crate) module: vk::ShaderModule,
+     pub(crate) entry: CString,
+     pub(crate) stage: vk::ShaderStageFlags,
+@@ -2770,6 +2772,11 @@
+         let fixed = &self.fixed;
+         // A stage at the subgroup size the translator pins, as a kernel's is: one it pins none for
+         // runs at the device's own size.
++        #[cfg(target_env = "ohos")]
++        let sizes = (
++            stages.iter().map(|s| s.words).sum(),
++            stages.iter().filter(|s| s.stage == vk::ShaderStageFlags::FRAGMENT).map(|s| s.words).sum(),
++        );
+         let mut subgroups = subgroup_sizes(stages);
+         let stages = stage_infos(stages, &mut subgroups);
+         let mut divided = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
+@@ -2941,7 +2948,8 @@
+         if kept {
+             eprintln!("metal2vulkan: pipeline: {}", described());
+         }
+-        let made = made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
++        let made = made_through_cache(core, "vkCreateGraphicsPipelines",
++            #[cfg(target_env = "ohos")] sizes, |cache| {
+             // SAFETY: the modules, the layout and the cache are the device's; each module holds
+             // its constants fixed; the formats are the attachments' the translator maps for the
+             // device, for the features device creation enabled.
+@@ -3018,6 +3026,8 @@
+         let _ = std::fs::write(std::path::Path::new(&dir).join(name), bytes);
+     }
+     Ok(Module {
++        #[cfg(target_env = "ohos")]
++        words: words.len(),
+         module,
+         entry,
+         stage: kind,
+--- a/crates/metal2vulkan-runtime/src/own.rs
++++ b/crates/metal2vulkan-runtime/src/own.rs
+@@ -64,7 +64,8 @@
+         let info = vk::ComputePipelineCreateInfo::default()
+             .stage(stage)
+             .layout(core.layout);
+-        let pipeline = made_through_cache(core, "vkCreateComputePipelines", |cache| {
++        let pipeline = made_through_cache(core, "vkCreateComputePipelines",
++            #[cfg(target_env = "ohos")] (words.len(), 0), |cache| {
+             // SAFETY: the module, the layout and the cache are the device's.
+             unsafe { core.device.create_compute_pipelines(cache, &[info], None) }
+         });
+@@ -175,7 +176,8 @@
+             .dynamic_state(&dynamic)
+             .layout(core.layout)
+             .push_next(&mut rendering);
+-        let pipeline = made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
++        let pipeline = made_through_cache(core, "vkCreateGraphicsPipelines",
++            #[cfg(target_env = "ohos")] (words.vertex.len() + words.fragment.len(), words.fragment.len()), |cache| {
+             // SAFETY: the modules, the layout and the cache are the device's; the rendering's
+             // formats are the attachment's, which renders `key`'s samples.
+             unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
+--- a/crates/metal2vulkan-runtime/src/tests/subgroup_sizes.rs
++++ b/crates/metal2vulkan-runtime/src/tests/subgroup_sizes.rs
+@@ -35,6 +35,8 @@
+ #[test]
+ fn a_render_stage_is_made_at_the_subgroup_size_the_translator_pins() {
+     let module = |stage, subgroup_size| Module {
++        #[cfg(target_env = "ohos")]
++        words: 0,
+         module: vk::ShaderModule::null(),
+         entry: CString::new("main").expect("an entry point"),
+         stage,

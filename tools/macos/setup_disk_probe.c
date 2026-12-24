@@ -37,15 +37,23 @@ int main(void) {
     size = sizeof result;
     CHECK(IOConnectCallStructMethod(connection, 0, request, sizeof request, result, &size) == KERN_SUCCESS);
     uint64_t id = 0;
+    uint32_t created = 0;
     memcpy(&id, result, sizeof id);
-    CHECK(size == sizeof result && id);
+    memcpy(&created, result + 8, sizeof created);
+    CHECK(size == sizeof result && id > (1ull << 32) + 255 && created == 1);
     CHECK(IOConnectCallStructMethod(connection, 0, request, sizeof request, result, &size) == KERN_SUCCESS);
+    memcpy(&created, result + 8, sizeof created);
+    CHECK(size == sizeof result && !memcmp(result, &id, sizeof id) && created == 0);
     request[40] = 2;
     CHECK(IOConnectCallStructMethod(connection, 0, request, sizeof request, result, &size) != KERN_SUCCESS);
     io_service_t drive = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(id));
     CHECK(drive != IO_OBJECT_NULL);
     io_service_t dev = find_media();
     CHECK(dev != IO_OBJECT_NULL);
+    uint64_t drive_id = 0, media_id = 0;
+    CHECK(IORegistryEntryGetRegistryEntryID(drive, &drive_id) == KERN_SUCCESS && drive_id == id);
+    CHECK(IORegistryEntryGetRegistryEntryID(dev, &media_id) == KERN_SUCCESS &&
+          media_id > (1ull << 32) + 255 && media_id != drive_id);
     CHECK(!stat("/dev/disk9", &st) && S_ISBLK(st.st_mode));
     int fd = open("/dev/rdisk9", O_RDWR);
     CHECK(fd >= 0);

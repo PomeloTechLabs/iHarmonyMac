@@ -11,6 +11,41 @@
 #include <unistd.h>
 
 typedef int (^Callback)(int);
+extern void *objc_retainBlock(void *);
+extern void *objc_retain(void *);
+extern void objc_release(void *);
+
+static int test_helpers_and_dispatch(int base) {
+    // Exercise BLOCK_HAS_COPY_DISPOSE (nested stack Block capture) + retain/release
+    // + passing an objc_retainBlock-copied heap Block to dispatch_async.
+    Callback inner = ^(int x) { return base + x * 3; };
+    Callback outer = ^(int y) { return inner(y) + 5; };
+    Callback retained = (Callback)objc_retainBlock((void *)outer);
+    if (!retained || retained == outer) return 11;
+    // Extra retain/release cycle via libobjc must work cleanly on the signed ISA.
+    objc_retain((void *)retained);
+    objc_release((void *)retained);
+    int v1 = retained(4) - base;
+    printf("block helpers retained result %d\n", v1);
+    if (v1 != 17) return 12;
+    // Also exercise passing a heap-copied plain Block to dispatch_async.
+    __block int async_val = 0;
+    dispatch_queue_t q = dispatch_queue_create("dev.mine.block.helpers", DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_block_t work = (dispatch_block_t)objc_retainBlock((void *)^{
+        async_val = retained(6) - base;
+        dispatch_semaphore_signal(sem);
+    });
+    if (!work) return 13;
+    dispatch_async(q, work);
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2000000000))) return 14;
+    printf("block helpers async result %d\n", async_val);
+    Block_release(work);
+    Block_release(retained);
+    dispatch_release(sem);
+    dispatch_release(q);
+    return async_val != 23 ? 15 : 0;
+}
 
 #ifdef MINE_TEST_26B131_CALLOUT
 // The queued wrapper is private and the public API can choose other
@@ -118,22 +153,31 @@ __attribute__((noinline)) static int invoke(Callback f) {
     return result + 1;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc != 1 && (argc != 2 || (strcmp(argv[1], "copy") && strcmp(argv[1], "retain") && strcmp(argv[1], "helpers")))) return 64;
+    const int copy_only = argc == 2 && (!strcmp(argv[1], "copy") || !strcmp(argv[1], "retain"));
+    const int retain_path = argc == 2 && !strcmp(argv[1], "retain");
+    const int helpers_only = argc == 2 && !strcmp(argv[1], "helpers");
     setvbuf(stdout, NULL, _IONBF, 0);
     int base = getpid();
+    if (helpers_only) return test_helpers_and_dispatch(base);
     Callback stack = ^(int n) { return base + n; };
     printf("block stack result %d\n", invoke(stack) - base);
-    Class (*message)(id, SEL) = (Class (*)(id, SEL))objc_msgSend;
-    Class cls = message((id)stack, sel_registerName("class"));
-    printf("stack block class available %d\n", cls != NULL);
-    if (!cls) return 2;
-    Callback copy = Block_copy(stack);
+    if (!copy_only) {
+        Class (*message)(id, SEL) = (Class (*)(id, SEL))objc_msgSend;
+        Class cls = message((id)stack, sel_registerName("class"));
+        printf("stack block class available %d\n", cls != NULL);
+        if (!cls) return 2;
+    }
+    Callback copy = retain_path ? (Callback)objc_retainBlock((void *)stack) : Block_copy(stack);
     if (!copy || copy == stack) return 1;
     puts("block copy allocated");
     int value = invoke(copy) - base;
     printf("block copy result %d\n", value);
     Block_release(copy);
-    if (value != 3 || dispatch_callbacks()) return 1;
+    if (value != 3) return 1;
+    if (copy_only) return 0;
+    if (dispatch_callbacks()) return 1;
 #ifdef MINE_TEST_26B131_CALLOUT
     return test_release_callout();
 #else

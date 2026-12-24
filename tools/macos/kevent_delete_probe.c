@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 static int test(int fd, unsigned id, int oneshot) {
     struct kevent change, out;
@@ -89,6 +90,72 @@ static int test_mach(int fd) {
     return mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1) ? 8 : 0;
 }
 
+// Darwin still accepts this legacy subscription. Avoid deprecated enum
+// aliases when building the probe with a recent SDK.
+#define REAP_EVENT 0x10000000u
+
+static int test_process(void) {
+    int fd = kqueue(), gate[2];
+    if (fd < 0 || pipe(gate)) return 1;
+    pid_t child = fork();
+    if (child == -1) return 2;
+    if (!child) {
+        char c;
+        close(gate[1]);
+        read(gate[0], &c, 1);
+        _exit(23);
+    }
+    close(gate[0]);
+    struct kevent64_s watches[4] = {0}, out[5] = {0};
+    // The plain registration and two specific registrations with the
+    // same PID must coexist, even when two have the same user data.
+    EV_SET64(watches, child, EVFILT_PROC, EV_ADD | EV_CLEAR | EV_UDATA_SPECIFIC,
+             NOTE_EXIT | NOTE_EXITSTATUS | REAP_EVENT, 0, 7, 0, 0);
+    EV_SET64(watches + 1, child, EVFILT_PROC, EV_ADD | EV_CLEAR,
+             NOTE_EXIT, 0, 7, 0, 0);
+    EV_SET64(watches + 2, child, EVFILT_PROC, EV_ADD | EV_CLEAR | EV_UDATA_SPECIFIC,
+             NOTE_EXEC, 0, 8, 0, 0);
+    EV_SET64(watches + 3, child, EVFILT_PROC, EV_ADD | EV_CLEAR | EV_UDATA_SPECIFIC,
+             REAP_EVENT, 0, 8, 0, 0);
+    int rc = kevent64(fd, watches, 4, NULL, 0, 0, NULL);
+    close(gate[1]);
+    int exits = 0, reaps = 0, status = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass && (waitpid(child, &status, 0) != child ||
+                     !WIFEXITED(status) || WEXITSTATUS(status) != 23)) rc = 3;
+        for (int attempt = 0; attempt < 3 && !rc; ++attempt) {
+            struct timespec deadline = {1, 0};
+            int n = kevent64(fd, NULL, 0, out, 5, 0, &deadline);
+            if (n <= 0) break;
+            for (int i = 0; i < n; ++i) {
+                const struct kevent64_s *ev = out + i;
+                int end = ev->flags & (EV_EOF | EV_ONESHOT);
+                int specific = ev->flags & EV_UDATA_SPECIFIC;
+                if (ev->ident != (unsigned)child || ev->filter != EVFILT_PROC ||
+                    (ev->flags & EV_ERROR)) rc = 4;
+                else if (!pass && !specific && ev->udata == 7 &&
+                         ev->fflags == NOTE_EXIT && !ev->data &&
+                         end == (EV_EOF | EV_ONESHOT) && !(exits & 1)) exits |= 1;
+                else if (!pass && specific && ev->udata == 7 &&
+                         ev->fflags == (NOTE_EXIT | NOTE_EXITSTATUS) &&
+                         ev->data == (23 << 8) && !end && !(exits & 2)) exits |= 2;
+                else if (pass && specific && (ev->udata == 7 || ev->udata == 8) &&
+                         ev->fflags == REAP_EVENT && !ev->data &&
+                         end == (EV_EOF | EV_ONESHOT) &&
+                         !(reaps & (1 << (ev->udata - 7)))) reaps |= 1 << (ev->udata - 7);
+                else rc = 5;
+            }
+            if ((pass ? reaps : exits) == 3) break;
+        }
+    }
+    struct timespec poll = {0, 0};
+    if (kevent64(fd, NULL, 0, out, 5, 0, &poll) != 0) rc = 6;
+    close(fd);
+    printf("process events exits=%d reaps=%d status=%d error=%d\n",
+           exits, reaps, status, rc);
+    return rc || exits != 3 || reaps != 3;
+}
+
 int main(void) {
     int fd = kqueue();
     if (fd < 0) return 10;
@@ -97,5 +164,5 @@ int main(void) {
     int d = test_receipts(fd);
     printf("kevent deferred %d oneshot %d mach %d receipt %d\n", a, b, c, d);
     close(fd);
-    return a || b || c || d;
+    return a || b || c || d || test_process();
 }

@@ -1,0 +1,357 @@
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1597,9 +1597,6 @@
+     let mut missing = Vec::new();
+     let listed =
+         |extension: &CStr| (device.extensions.iter()).any(|name| name.as_c_str() == extension);
+-    if legacy12 && !listed(ash::khr::format_feature_flags2::NAME) {
+-        missing.push(Missing::Extension(ash::khr::format_feature_flags2::NAME));
+-    }
+     let dynamic_state = (!legacy12 || (
+         listed(ash::ext::extended_dynamic_state::NAME)
+             && device.features.extended_dynamic_state.extended_dynamic_state == vk::TRUE
+@@ -1639,7 +1636,7 @@
+             && !(legacy12 && matches!(feature.member,
+                 "shader_demote_to_helper_invocation" | "shader_terminate_invocation"
+                 | "shader_zero_initialize_workgroup_memory" | "subgroup_size_control"
+-                | "compute_full_subgroups"))
++                | "compute_full_subgroups" | "maintenance4" | "pipeline_creation_cache_control"))
+         {
+             missing.push(Missing::Feature {
+                 structure: feature.structure,
+@@ -1803,7 +1800,8 @@
+             .chain(MESH_EXTENSIONS.iter().filter(|_| mesh))
+             .copied()
+             .chain(promoted.extensions().filter(|_| legacy12))
+-            .chain(legacy12.then_some(ash::khr::format_feature_flags2::NAME))
++            .chain((legacy12 && listed(ash::khr::format_feature_flags2::NAME))
++                .then_some(ash::khr::format_feature_flags2::NAME))
+             .chain((legacy12 && dynamic_state).then_some(ash::ext::extended_dynamic_state2::NAME))
+             .collect(),
+         queue_family,
+@@ -1863,7 +1861,9 @@
+     capabilities: &Capabilities,
+ ) -> Result<MemoryTypes, BelowFloor> {
+     // SAFETY: the caller's contract.
+-    let usable = unsafe { buffer_memory_bits(device) };
++    let usable = unsafe {
++        query_buffer_memory_bits(device, capabilities.features.vulkan13.maintenance4 == vk::TRUE)
++    };
+     choose(&capabilities.memory, usable).map_err(|missing| BelowFloor { missing })
+ }
+ 
+@@ -1872,17 +1872,19 @@
+ /// # Safety
+ ///
+ /// `device` was created with the floor's features.
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+ pub(crate) unsafe fn buffer_memory_bits(device: &ash::Device) -> u32 {
++    unsafe { query_buffer_memory_bits(device, true) }
++}
++
++unsafe fn query_buffer_memory_bits(device: &ash::Device, maintenance4: bool) -> u32 {
+     let buffer = vk::BufferCreateInfo::default()
+         .size(65_536)
+         .usage(BUFFER_USAGE)
+         .sharing_mode(vk::SharingMode::EXCLUSIVE);
+-    let question = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
+-    let mut answer = vk::MemoryRequirements2::default();
+-    // SAFETY: the caller's contract; `BUFFER_USAGE`'s device addresses need
+-    // `bufferDeviceAddress`, which the floor requires.
+-    unsafe { device.get_device_buffer_memory_requirements(&question, &mut answer) };
+-    answer.memory_requirements.memory_type_bits
++    // SAFETY: the selected device enabled bufferDeviceAddress and the caller owns it.
++    unsafe { crate::ohos_vulkan12::buffer_requirements(device, &buffer, maintenance4) }
++        .map_or(0, |answer| answer.memory_type_bits)
+ }
+ 
+ /// For each of [`MemoryTypes`], the first memory type with its flags whose bit is set in `usable`,
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -283,6 +283,9 @@
+     pub(crate) dynamic_rendering: bool,
+     pub(crate) dynamic_state: bool,
+     pub(crate) bresenham_lines: bool,
++    pub(crate) maintenance4: bool,
++    pub(crate) format_flags2: bool,
++    pub(crate) pipeline_cache_control: bool,
+     /// `floor::Capabilities::raster_order`: a pass of the own inputs form takes the
+     /// rasterization-order flag on its subpass, and its pipelines the matching colour-blend flag,
+     /// so a draw's reads answer its own earlier fragments as Metal's do.
+@@ -701,7 +704,7 @@
+         // the device's queries offer that import: it changes no other path, as only that import
+         // makes a sparse buffer.
+         // SAFETY: as for the floor check.
+-        let sparse = unsafe {
++        let sparse = vulkan13.maintenance4 == vk::TRUE && unsafe {
+             crate::import::binds_dma_bufs(
+                 vk_instance,
+                 raw,
+@@ -714,6 +717,8 @@
+             ..core
+         };
+         let legacy12 = capabilities.api_version < floor::VERSION;
++        let uses_maintenance4 = vulkan13.maintenance4 == vk::TRUE;
++        let format_flags2 = !legacy12 || capabilities.extensions.contains(&ash::khr::format_feature_flags2::NAME);
+         let mut promoted = crate::ohos_vulkan12::Promoted::from_enabled(&vulkan13);
+         let mut dynamic_state2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default()
+             .extended_dynamic_state2(true);
+@@ -817,7 +822,7 @@
+             .map_err(Error::vulkan("vkCreateDevice"))?;
+         let device = if legacy12 {
+             // SAFETY: the profile has checked and enabled the corresponding extensions.
+-            match unsafe { crate::ohos_vulkan12::load(vk_instance, &device, capabilities.dynamic_rendering, capabilities.dynamic_state) } {
++            match unsafe { crate::ohos_vulkan12::load(vk_instance, &device, capabilities.dynamic_rendering, capabilities.dynamic_state, uses_maintenance4) } {
+                 Ok(loaded) => loaded,
+                 Err(err) => {
+                     unsafe { device.destroy_device(None) };
+@@ -839,14 +844,22 @@
+         let mut properties = vk::PhysicalDeviceProperties2::default()
+             .push_next(&mut vulkan11)
+             .push_next(&mut vulkan12);
+-        if legacy12 {
++        if !legacy12 {
++            properties = properties.push_next(&mut vulkan13);
++        } else if uses_maintenance4 {
+             properties = properties.push_next(&mut maintenance4);
+-        } else {
+-            properties = properties.push_next(&mut vulkan13);
+-        }
+-        // SAFETY: the legacy profile enabled KHR_maintenance4. Otherwise this is Vulkan 1.3.
++        }
++        // SAFETY: every property structure is exposed by this version or an enabled extension.
+         unsafe { vk_instance.get_physical_device_properties2(raw, &mut properties) };
+         answer(&mut properties.properties.limits);
++        let alignment = match memory::buffer_alignment(&device, uses_maintenance4) {
++            Ok(value) => value,
++            Err(error) => {
++                // SAFETY: no resources have been created on this device.
++                unsafe { device.destroy_device(None) };
++                return Err(error);
++            }
++        };
+         let max_allocations = properties.properties.limits.max_memory_allocation_count;
+         let granularity = properties.properties.limits.buffer_image_granularity;
+         let atom = properties.properties.limits.non_coherent_atom_size;
+@@ -961,7 +974,15 @@
+         let limits = &properties.properties.limits;
+         // The sampler arrays' two defaults count against the device's samplers too.
+         let sampler_cap = limits.max_sampler_allocation_count.saturating_sub(2);
+-        let max_buffer_size = if legacy12 { maintenance4.max_buffer_size } else { vulkan13.max_buffer_size };
++        let max_buffer_size = if !legacy12 {
++            vulkan13.max_buffer_size
++        } else if uses_maintenance4 {
++            maintenance4.max_buffer_size
++        } else {
++            // With no maxBufferSize property, bound requested blocks by the allocation
++            // cap. Buffer creation and the memory requirement query can still fail.
++            vulkan11.max_memory_allocation_size
++        };
+         let max_block_len = vulkan11.max_memory_allocation_size.min(max_buffer_size);
+         let texels = crate::texture::TexelLimits {
+             alignments: if legacy12 {
+@@ -1007,7 +1028,6 @@
+             .fold(0, |bits, (index, _)| bits | 1 << index);
+ 
+         let work = Work::new();
+-        let alignment = memory::buffer_alignment(&device);
+         let pool = Pool::new(
+             options.block_mappings,
+             counters.clone(),
+@@ -1038,6 +1058,9 @@
+             dynamic_rendering: capabilities.dynamic_rendering,
+             dynamic_state: capabilities.dynamic_state,
+             bresenham_lines: capabilities.features.line_rasterization.bresenham_lines == vk::TRUE,
++            maintenance4: uses_maintenance4,
++            format_flags2,
++            pipeline_cache_control: capabilities.features.vulkan13.pipeline_creation_cache_control == vk::TRUE,
+             raster_order: capabilities.raster_order,
+             render_passes,
+             fault,
+@@ -2060,17 +2083,10 @@
+         &self,
+         format: vk::Format,
+     ) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
+-        let mut three = vk::FormatProperties3::default();
+-        let mut properties = vk::FormatProperties2::default().push_next(&mut three);
+-        // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
+-        unsafe {
+-            (self.instance.vk()).get_physical_device_format_properties2(
+-                self.physical,
+-                format,
+-                &mut properties,
+-            )
+-        };
+-        (three.linear_tiling_features, three.optimal_tiling_features)
++        // SAFETY: the instance owns this physical device, and flags2 records its exposure.
++        unsafe { crate::ohos_vulkan12::format_features(
++            self.instance.vk(), self.physical, format, self.format_flags2,
++        ) }
+     }
+ 
+     pub(crate) fn memory_type(&self, class: MemoryClass) -> u32 {
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -3019,7 +3019,9 @@
+             return Err(KernelInputKind::DescriptorSet);
+         }
+         let stage = pipeline.stage;
+-        let heavy = Heavy::of(&stage);
++        // On a driver without cache control, use the normal compilation path.
++        // The staged path relies on FAIL_ON_PIPELINE_COMPILE_REQUIRED being legal.
++        let heavy = core.pipeline_cache_control.then(|| Heavy::of(&stage)).flatten();
+         // The translator's entry points hold no NUL; one that did would name no entry point.
+         let entry = CString::new(stage.entry_point).map_err(|_| KernelInputKind::EntryPoint)?;
+         let code = match heavy {
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1844,16 +1844,14 @@
+ }
+ 
+ /// The alignment of a buffer of the pool's usage on `device`, the same for every such buffer.
+-pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
++pub(crate) fn buffer_alignment(device: &ash::Device, maintenance4: bool) -> Result<u64, Error> {
+     let buffer = vk::BufferCreateInfo::default()
+         .size(GRANULE)
+         .usage(floor::BUFFER_USAGE)
+         .sharing_mode(vk::SharingMode::EXCLUSIVE);
+-    let of = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
+-    let mut needs = vk::MemoryRequirements2::default();
+-    // SAFETY: the device is live, and the create info valid.
+-    unsafe { device.get_device_buffer_memory_requirements(&of, &mut needs) };
+-    needs.memory_requirements.alignment
++    // SAFETY: the device is live and supports the floor's buffer usage.
++    unsafe { crate::ohos_vulkan12::buffer_requirements(device, &buffer, maintenance4) }
++        .map(|needs| needs.alignment)
+ }
+ 
+ /// Makes an allocation ahead of need of `class`, and has the consumer map it: the allocation, or
+@@ -2384,15 +2382,9 @@
+         .usage(floor::BUFFER_USAGE)
+         .sharing_mode(vk::SharingMode::EXCLUSIVE)
+         .push_next(&mut external);
+-    let of = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
+-    let mut needs = vk::MemoryRequirements2::default();
+-    // SAFETY: the device is live, and the create info valid: `len` is at most its
+-    // `maxBufferSize`, and its buffers import `handle` ([`crate::import`]).
+-    unsafe {
+-        core.device
+-            .get_device_buffer_memory_requirements(&of, &mut needs)
+-    };
+-    needs.memory_requirements
++    // SAFETY: the device is live and the caller has checked support for the handle.
++    unsafe { crate::ohos_vulkan12::buffer_requirements(&core.device, &buffer, core.maintenance4) }
++        .unwrap_or_default()
+ }
+ 
+ /// Why an import's block was not made.
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1629,13 +1629,13 @@
+         let (shape, plan, _) = self.prepare(descriptor)?;
+         plane_read(descriptor, &plan)?;
+         let core = self.core();
+-        let (own, dedicated) = image_requirements(core, descriptor, &shape, &plan);
++        let (own, dedicated) = image_requirements(core, descriptor, &shape, &plan)?;
+         // A texture with a second plane lies in the heap with it, after its own image
+         // ([`plane_offset`]).
+         let Some(second) = plan.second_of(descriptor) else {
+             return Ok((own, dedicated));
+         };
+-        let (plane, apart) = image_requirements(core, descriptor, &shape, &second);
++        let (plane, apart) = image_requirements(core, descriptor, &shape, &second)?;
+         let both = vk::MemoryRequirements {
+             size: plane_offset(&own, &plane) + plane.size,
+             alignment: own.alignment.max(plane.alignment),
+@@ -2200,8 +2200,8 @@
+             Some(second) => {
+                 let bind = match &source {
+                     Source::Heap(block, heap, offset) => {
+-                        let (own, _) = image_requirements(core, &d, &shape, &plan);
+-                        let (planed, _) = image_requirements(core, &d, &shape, &second);
++                        let (own, _) = image_requirements(core, &d, &shape, &plan)?;
++                        let (planed, _) = image_requirements(core, &d, &shape, &second)?;
+                         let at = plane_offset(&own, &planed);
+                         planed_end = Some(at.saturating_add(planed.size));
+                         Bind::Heap {
+@@ -4782,19 +4782,11 @@
+     d: &TextureDescriptor,
+     shape: &Shape,
+     plan: &Plan,
+-) -> (vk::MemoryRequirements, bool) {
++) -> Result<(vk::MemoryRequirements, bool), Error> {
+     let mut list = plan.format_list();
+     let info = image_info(d, shape, plan, &mut list);
+-    let mut dedicated = vk::MemoryDedicatedRequirements::default();
+-    let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+-    let query = vk::DeviceImageMemoryRequirements::default().create_info(&info);
+-    // SAFETY: the device is live, and `plan` was checked against its image format query.
+-    unsafe { (core.device).get_device_image_memory_requirements(&query, &mut needs) };
+-    let requirements = needs.memory_requirements;
+-    (
+-        requirements,
+-        dedicated.requires_dedicated_allocation != vk::FALSE,
+-    )
++    // SAFETY: the device is live and the plan passed the format and usage query.
++    unsafe { crate::ohos_vulkan12::image_requirements(&core.device, &info, core.maintenance4) }
+ }
+ 
+ /// Where a heap texture's second plane ([`Image`]'s `plane`) lies past the texture's own first
+--- a/crates/metal2vulkan-runtime/src/surface.rs
++++ b/crates/metal2vulkan-runtime/src/surface.rs
+@@ -384,6 +384,7 @@
+     instance: &'a ash::Instance,
+     physical: vk::PhysicalDevice,
+     handle: ExportHandle,
++    format_flags2: bool,
+     /// The device enabled `linearColorAttachment` (`Core::linear_attachments`).
+     linear_attachments: bool,
+ }
+@@ -396,6 +397,7 @@
+             physical: core.physical,
+             handle,
+             linear_attachments: core.linear_attachments,
++            format_flags2: core.format_flags2,
+         }
+     }
+ 
+@@ -463,18 +465,11 @@
+     /// ([`TilingFeatures`]; the modifier's are asked for a dma-buf alone, none for an opaque
+     /// handle), and in the optimal tiling.
+     fn tilings(&self, format: vk::Format) -> (TilingFeatures, vk::FormatFeatureFlags2) {
+-        let mut three = vk::FormatProperties3::default();
+-        let mut properties = vk::FormatProperties2::default().push_next(&mut three);
+-        // SAFETY: `physical` is `instance`'s, which is Vulkan 1.3.
+-        unsafe {
+-            (self.instance).get_physical_device_format_properties2(
+-                self.physical,
+-                format,
+-                &mut properties,
+-            )
+-        };
+-        let (linear, optimal) = (three.linear_tiling_features, three.optimal_tiling_features);
+-        if self.handle != ExportHandle::DmaBuf {
++        // SAFETY: the core owns this device and records its available format query.
++        let (linear, optimal) = unsafe { crate::ohos_vulkan12::format_features(
++            self.instance, self.physical, format, self.format_flags2,
++        ) };
++        if self.handle != ExportHandle::DmaBuf || !self.format_flags2 {
+             let modifier = vk::FormatFeatureFlags2::empty();
+             return (TilingFeatures { linear, modifier }, optimal);
+         }
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -194,7 +194,12 @@
+     assert!(crate::floor::decide_profile(&device, true).is_err());
+     device.features.vulkan13.synchronization2 = vk::TRUE;
+     device.legacy_dynamic_state2 = false;
+-    device.extensions.retain(|name| name.as_c_str() != ash::ext::line_rasterization::NAME);
++    device.features.vulkan13.maintenance4 = vk::FALSE;
++    device.features.vulkan13.pipeline_creation_cache_control = vk::FALSE;
++    device.extensions.retain(|name| ![
++        ash::ext::line_rasterization::NAME, ash::khr::format_feature_flags2::NAME,
++        ash::khr::maintenance4::NAME, ash::ext::pipeline_creation_cache_control::NAME,
++    ].contains(&name.as_c_str()));
+     device.features.line_rasterization.bresenham_lines = vk::FALSE;
+     let caps = crate::floor::decide_profile(&device, true).unwrap();
+     assert!(!caps.dynamic_state);

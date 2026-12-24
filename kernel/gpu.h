@@ -43,6 +43,8 @@ int32_t open(uint32_t type);
 void close(uint32_t type);
 // Forgets this process's context (exec: the address space is gone).
 void reset();
+// Start host teardown before returning a dying task's IOSurface pages.
+void disconnect_on_exit();
 // In a fork's child: the parent's client and context are not its own.
 void reset_after_fork();
 
@@ -75,6 +77,11 @@ void event_port_gone(uint64_t name);
 // The display's part in a swap (kernel/iokit.cpp), on the thread that shows swaps. Waits
 // until the event of port `name` is at least `value`: false where it is not after
 // `timeout_ms`.
+struct ClientTimes {
+  uint64_t methods, method_us, batches, batch_us, waits, wait_us, other, other_us;
+};
+ClientTimes client_times();
+
 bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms);
 // Sets the event of port `name` to `value`.
 void event_signal(uint64_t name, uint64_t value);
@@ -82,7 +89,9 @@ void event_signal(uint64_t name, uint64_t value);
 // link, kernel/display_link.h). False where the host shows nothing now. `*copied` (where
 // asked for): the picture is in the display's own buffer, and the surface may be drawn into
 // again though it is what the screen shows.
-bool present_surface(uint32_t surface, bool* copied = nullptr);
+// Optional timing reply for this call only: post, service, resume and draw ns, then swap count.
+bool present_surface(uint32_t surface, bool* copied = nullptr,
+                     uint64_t (*panel)[5] = nullptr, const uint64_t* video = nullptr);
 
 // ---- surfaces in place (with a host) -------------------------------------------------------------
 //
@@ -92,13 +101,17 @@ bool present_surface(uint32_t surface, bool* copied = nullptr);
 // host's device keeps a copy of the surface in the GPU's memory, which meets the pages at a
 // CPU's lock of the surface.
 //
-// The surface RAM's file, open in this process, and its size: false where the host has none.
+// The surface RAM's file (caller closes) and its size: false where the host has none.
 bool surface_ram(int* fd, uint64_t* size);
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 bool surface_lock(uint32_t id, bool read_only, bool require_ready = false);
+uint32_t surface_alignment();
+bool surface_refill();
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
-bool surface_gone(uint32_t id);
+// Only an explicit busy reply can be polled later. A transport or
+// device failure leaves the span quarantined.
+bool surface_gone(uint32_t id, bool poll, bool* busy);
 
 }  // namespace idroid::gpu

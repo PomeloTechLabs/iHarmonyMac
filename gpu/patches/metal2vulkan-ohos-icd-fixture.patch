@@ -1,0 +1,95 @@
+--- a/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
++++ b/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
+@@ -75,7 +75,7 @@
+                     slots: [0, *slots],
+                     ..Chroma::default()
+                 };
+-                let decoded = (state.for_draws(&device, (0, [0; 2], chroma)))
++                let decoded = (state.for_draws(&device, (0, Default::default(), chroma)))
+                     .unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
+                 let after = device.counters().metrics();
+                 let contents = after.chroma_contents - before.chroma_contents;
+--- a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
++++ b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
+@@ -539,7 +539,7 @@
+             .map(|name| name.to_string_lossy().into_owned())
+             .unwrap_or_default();
+         // SAFETY: as above.
+-        let Ok(capabilities) = (unsafe { check(entry, instance, physical) }) else {
++        let Ok(capabilities) = (unsafe { check(entry, instance, physical, crate::floor::VERSION) }) else {
+             continue;
+         };
+         // SAFETY: as above, at the floor's version, which the instance was created at or above.
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -2480,6 +2480,7 @@
+             mut robustness2,
+             mut portability,
+             mut feedback_loop,
++            mut raster_order,
+             mut divisor,
+             mut border_swizzle,
+             mut linear_attachment,
+@@ -2517,6 +2518,9 @@
+         }
+         if enabled(ash::khr::portability_subset::NAME) {
+             features = features.push_next(&mut portability);
++        }
++        if capabilities.raster_order {
++            features = features.push_next(&mut raster_order);
+         }
+         if capabilities.feedback_loop {
+             features = features.push_next(&mut feedback_loop);
+@@ -2604,7 +2608,7 @@
+             vk::api_version_patch(api)
+         );
+         // SAFETY: as above.
+-        let capabilities = match unsafe { check(entry, instance, physical) } {
++        let capabilities = match unsafe { check(entry, instance, physical, crate::floor::VERSION) } {
+             Ok(capabilities) => capabilities,
+             Err(refusal) => {
+                 below.push(format!("{name} ({version}, {info}): {refusal}"));
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -120,6 +120,12 @@
+         #[cfg(target_env = "ohos")]
+         let api_version = if option_env!("MINE_TEST_GPU_CEILING") == Some("12") {
+             log::info!(target: "reims_vgpu::startup", "test ceiling=Vulkan1.2");
++            api_version.min(vk::API_VERSION_1_2)
++        } else {
++            api_version
++        };
++        #[cfg(all(test, m2v_cpu_icd, not(target_env = "ohos")))]
++        let api_version = if crate::floor::test_legacy() {
+             api_version.min(vk::API_VERSION_1_2)
+         } else {
+             api_version
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1369,6 +1369,8 @@
+             generated_commands: crate::dgc::DgcProperties::default(),
+         };
+         let legacy = cfg!(target_env = "ohos") && version >= vk::API_VERSION_1_2;
++        #[cfg(all(test, m2v_cpu_icd))]
++        let legacy = legacy || (test_legacy() && version >= vk::API_VERSION_1_2);
+         if version < VERSION && !legacy {
+             return queried;
+         }
+@@ -1592,8 +1594,17 @@
+     )
+ }
+ 
++#[cfg(all(test, m2v_cpu_icd))]
++pub(crate) fn test_legacy() -> bool {
++    option_env!("MINE_TEST_GPU_CEILING") == Some("12")
++}
++
+ /// Decides from what [`query`] read.
+ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
++    #[cfg(all(test, m2v_cpu_icd))]
++    if test_legacy() {
++        return decide_profile(device, true);
++    }
+     decide_profile(device, cfg!(target_env = "ohos"))
+ }
+ 

@@ -1,0 +1,54 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1457,6 +1457,36 @@
+     true
+ }
+ 
++/// The GPU can only replace a byte that the CPU has left unchanged.
++///
++/// # Safety
++///
++/// `to` is 8 writable bytes, 8-aligned.
++#[inline]
++unsafe fn store_back(to: *mut u8, new: u64, was: u64, cpu: u64) -> u64 {
++    // Mark the high bit of each nonzero byte independently. The sum
++    // is at most 254 per byte, so no carry can enter the next byte.
++    const HIGH: u64 = 0x8080_8080_8080_8080;
++    let changed = |bits: u64| (((bits & !HIGH) + !HIGH) | bits) & HIGH;
++    let mut mask = changed(new ^ was) & !changed(cpu ^ was);
++    if mask == HIGH {
++        // SAFETY: the caller's.
++        unsafe { to.cast::<u64>().write(new) };
++        return 8;
++    }
++    let mut written = 0;
++    mask = mask.to_le();
++    let value = new.to_le();
++    while mask != 0 {
++        let shift = mask.trailing_zeros() & !7;
++        // SAFETY: exactly one eligible byte of the caller's word.
++        unsafe { to.add((shift / 8) as usize).write((value >> shift) as u8) };
++        written += 1;
++        mask &= mask - 1;
++    }
++    written
++}
++
+ /// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`
+ /// is given only those whose byte of `other` still is `was`'s: in one store where all 8 are, else
+ /// byte by byte. The bytes written.
+@@ -1465,9 +1495,12 @@
+ ///
+ /// `to` is 8 writable bytes, 8-aligned.
+ unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
++    if let Some(cpu) = other {
++        // SAFETY: the same eight writable bytes as the upload path.
++        return unsafe { store_back(to, new, was, cpu) };
++    }
+     let (n, w) = (new.to_ne_bytes(), was.to_ne_bytes());
+-    let o = other.map(u64::to_ne_bytes);
+-    let writes = |j: usize| n[j] != w[j] && o.is_none_or(|o| o[j] == w[j]);
++    let writes = |j: usize| n[j] != w[j];
+     if (0..8).all(&writes) {
+         // SAFETY: the caller's.
+         unsafe { to.cast::<u64>().write(new) };

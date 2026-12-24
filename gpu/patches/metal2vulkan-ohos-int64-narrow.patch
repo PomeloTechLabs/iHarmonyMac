@@ -1,0 +1,24 @@
+--- a/crates/metal2vulkan-runtime/src/ohos_int64.rs
++++ b/crates/metal2vulkan-runtime/src/ohos_int64.rs
+@@ -151,6 +151,21 @@
+             let inputs = inst.operands.as_slice();
+             let wide = |id| values.get(id).is_some_and(|ty| types.contains(ty));
+             match (inst.class.opcode, inputs) {
++                // SPIR-V integer narrowing keeps the low bits, even for
++                // signed output. The address pair is [low, high]. Never
++                // turn a width-preserving or vector conversion into this.
++                (Op::UConvert | Op::SConvert, [O::IdRef(input)])
++                    if wide(input) && inst.result_type.is_some_and(|ty| word_types.contains(&ty)) =>
++                {
++                    let lane = vec![O::IdRef(*input), O::LiteralBit32(0)];
++                    if inst.result_type == Some(uint) {
++                        out.push(Instruction::new(Op::CompositeExtract, Some(uint), inst.result_id, lane));
++                    } else {
++                        let low = emit(out, &mut next, Op::CompositeExtract, uint, lane);
++                        out.push(Instruction::new(Op::Bitcast, inst.result_type, inst.result_id,
++                                                  vec![O::IdRef(low)]));
++                    }
++                }
+                 (Op::SConvert | Op::UConvert, [O::IdRef(input)])
+                     if inst.result_type.is_some_and(|ty| types.contains(&ty))
+                         && values.get(input).is_some_and(|ty| word_types.contains(ty)) =>

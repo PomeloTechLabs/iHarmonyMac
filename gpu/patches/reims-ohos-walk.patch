@@ -1,0 +1,34 @@
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -2517,7 +2517,30 @@
+                 };
+                 (room + 1).min(most)
+             })
+-            .and_then(|most| deal(ops, self.deal_min_bytes(), self.deal_chunk_bytes(), most));
++            .and_then(|most| {
++                #[cfg(target_env = "ohos")]
++                {
++                    // Test smaller workloads on OHOS, keeping the upstream encoder,
++                    // dependency, queue-capacity and ordered-commit requirements.
++                    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                    if *SMALL.get_or_init(|| {
++                        std::env::var_os("MINE_PANEL_SMALL_BATCH").as_deref()
++                            == Some(std::ffi::OsStr::new("1"))
++                    }) {
++                        return deal(ops, 8 * 1024, 4 * 1024, most);
++                    }
++                }
++                deal(ops, self.deal_min_bytes(), self.deal_chunk_bytes(), most)
++            });
++        #[cfg(target_env = "ohos")]
++        if present::late_lines() {
++            let [_, encoders, _, _, _] = walk_counts(ops);
++            log::debug!(
++                target: present::TIMING,
++                "walk queue {queue_obj_id:#x} seqno {seqno} bytes {} encoders {encoders} eligible {} cuts {}",
++                ops.len(), split.is_some(), cuts.as_ref().map_or(0, Vec::len)
++            );
++        }
+         let walked = match cuts {
+             Some(cuts) => self.walk_dealt(
+                 ops,

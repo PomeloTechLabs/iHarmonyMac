@@ -1,0 +1,86 @@
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4016,6 +4016,55 @@
+     )
+ }
+ 
++// Missing nullDescriptor forbids using a mismatched element as a placeholder.
++// A sampled MS image uses the same descriptor kind but a different shader shape.
++// Depth comparisons require the depth aspect of a single-sample view.
++fn legacy_shape(
++    descriptor: &TextureDescriptor,
++    kind: TextureType,
++    sampled: metal2vulkan::pipeline::SampledType,
++    storage: bool,
++    compare: bool,
++) -> bool {
++    use TextureType as T;
++    let format = descriptor.pixel_format;
++    let ms = multisampled(kind);
++    kind == descriptor.texture_type
++        && matches!(kind, T::Type2D | T::Type2DArray | T::Type3D |
++            T::Type2DMultisample | T::Type2DMultisampleArray)
++        && (descriptor.sample_count > 1) == ms
++        && formats::sampled_type(format) == Some(sampled)
++        && !(storage && (ms || formats::is_depth_stencil(format)))
++        && (!compare || (!ms && matches!(kind, T::Type2D | T::Type2DArray)
++            && formats::aspects(format).is_some_and(|a| a.contains(metal2vulkan::vk::ImageAspectFlags::DEPTH))))
++}
++
++#[test]
++fn legacy_sampled_views_match_aspect_type_and_samples() {
++    use metal2vulkan::pipeline::SampledType::{Float, Uint};
++    use TextureType as T;
++    let mut d = TextureDescriptor::new(T::Type2D, PixelFormat::Depth32FloatStencil8, 8, 8);
++    assert!(legacy_shape(&d, T::Type2D, Float, false, true));
++    assert!(!legacy_shape(&d, T::Type2D, Float, true, false));
++    d.pixel_format = PixelFormat::RGBA8Unorm;
++    assert!(!legacy_shape(&d, T::Type2D, Float, false, true));
++    d.pixel_format = PixelFormat::Stencil8;
++    assert!(!legacy_shape(&d, T::Type2D, Uint, false, true));
++    d.sample_count = 4;
++    assert!(!legacy_shape(&d, T::Type2D, Uint, false, false));
++    for kind in [T::Type2DMultisample, T::Type2DMultisampleArray] {
++        d.texture_type = kind;
++        assert!(legacy_shape(&d, kind, Uint, false, false));
++        assert!(!legacy_shape(&d, kind, Float, false, false));
++        assert!(!legacy_shape(&d, kind, Uint, true, false));
++        assert!(!legacy_shape(&d, T::Type2D, Uint, false, false));
++        d.pixel_format = PixelFormat::Depth16Unorm;
++        assert!(legacy_shape(&d, kind, Float, false, false));
++        assert!(!legacy_shape(&d, kind, Float, false, true));
++        d.pixel_format = PixelFormat::Stencil8;
++    }
++}
++
+ /// Whether shaders reach a texture of `pf` and `usage` (Metal's unknown usage already its four
+ /// bits, and the private bit `BlockWritesOnly` its `ShaderWrite`: [`usage_taken`]), which takes an
+ /// index exactly where they do ([`Refusal::TextureIndex`]): it is read or written, or it is a
+@@ -6861,19 +6910,21 @@
+         .then_some(index)
+     }
+ 
+-    /// A direct texture slot can reach this live color image without a null descriptor.
++    /// A direct shader slot must name a live view of the declared shape and numeric class.
+     fn legacy_binding(&self, expected: metal2vulkan::pipeline::TextureSlot) -> bool {
+         let descriptor = self.descriptor();
+-        matches!(descriptor.texture_type, TextureType::Type2D | TextureType::Type2DArray | TextureType::Type3D)
+-            && descriptor.texture_type == expected.texture_type
+-            && !expected.depth_compare
+-            && metal2vulkan::metal::format::sampled_type(descriptor.pixel_format)
+-                == Some(expected.sampled_type)
++        let core = &self.object().core;
++        legacy_shape(descriptor, expected.texture_type, expected.sampled_type,
++                     expected.storage, expected.depth_compare)
++            && (!expected.depth_compare || !core.format_flags2 ||
++                core.format_features(self.format()).1
++                    .contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE_DEPTH_COMPARISON))
+             && !self.chroma_pairs()
+             && !self.two_plane()
+             && matches!(
+                 self.object().emulation,
+                 FormatEmulation::Direct | FormatEmulation::SwizzledView | FormatEmulation::AlphaInRed
++                    | FormatEmulation::DepthInCombined | FormatEmulation::StencilInCombined
+             )
+             && self.object().index.is_some_and(|id| {
+                 self.object().core.arrays.legacy_bound(id, expected.storage)

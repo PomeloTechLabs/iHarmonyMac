@@ -1,0 +1,14 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+@@ -660,7 +660,10 @@
+         static PIPELINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
+         static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
+         static SURFACES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
+-        let site = if sel == super::render_pipeline::WITH_DESCRIPTOR {
++        static DISPATCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
++        let site = if sel.starts_with("dispatch") {
++            Some(("dispatch", &DISPATCHES))
++        } else if sel == super::render_pipeline::WITH_DESCRIPTOR {
+             Some(("pipeline", &PIPELINES))
+         } else if sel == "newTextureWithDescriptor:iosurface:plane:" {
+             Some(("surface", &SURFACES))

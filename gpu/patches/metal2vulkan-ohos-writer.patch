@@ -1,0 +1,203 @@
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -161,6 +161,10 @@
+     pub(crate) queue: Arc<QueueInner>,
+     /// Its tag ([`CommandBuffer::set_tag`]), read at its commit.
+     tag: AtomicU64,
++    #[cfg(target_env = "ohos")]
++    pub(crate) relative_ns: AtomicU64,
++    #[cfg(target_env = "ohos")]
++    pub(crate) ohos_ticks: [AtomicU64; 12],
+     /// The pipeline states its encoders set, for the fault report (`crate::fault::Recent`).
+     binds: Binds,
+     state: Mutex<CbState>,
+@@ -507,6 +511,10 @@
+             inner: Arc::new(CbInner {
+                 queue,
+                 tag: AtomicU64::new(0),
++                #[cfg(target_env = "ohos")]
++                relative_ns: AtomicU64::new(0),
++                #[cfg(target_env = "ohos")]
++                ohos_ticks: Default::default(),
+                 binds: Binds::default(),
+                 state: Mutex::new(CbState {
+                     status: CommandBufferStatus::NotEnqueued,
+@@ -831,6 +839,8 @@
+             ..
+         } = building;
+         state.times.kernel_start = times::host_time();
++        #[cfg(target_env = "ohos")]
++        self.inner.ohos_ticks[0].store(state.times.kernel_start, Relaxed);
+         state.stamps = stamps;
+         // Its drawables are presented: the presentation engine's once it has run.
+         for (drawable, _) in &presents {
+@@ -983,6 +993,43 @@
+     /// nothing.
+     pub fn tag(&self) -> u64 {
+         self.inner.tag.load(Relaxed)
++    }
++
++    /// Diagnostic device-clock interval. Never a Metal host-clock timestamp.
++    #[cfg(target_env = "ohos")]
++    pub fn ohos_relative_ns(&self) -> u64 {
++        self.inner.relative_ns.load(std::sync::atomic::Ordering::Acquire)
++    }
++
++    /// Six consecutive host durations and the subset spent inside submit calls.
++    /// A group can carry more than one writer. Never sum this across buffers.
++    #[cfg(target_env = "ohos")]
++    pub fn ohos_writer_intervals(&self) -> [u64; 12] {
++        let t = &self.inner.ohos_ticks;
++        let handled = t[6].load(std::sync::atomic::Ordering::Acquire);
++        let mut from = t[0].load(Relaxed);
++        if from == 0 || handled == 0 { return [0; 12]; }
++        let mut ns = [0; 12];
++        for i in 0..6 {
++            let to = if i == 5 { handled } else { t[i + 1].load(Relaxed) };
++            let Some(diff) = to.checked_sub(from) else { return [0; 12] };
++            ns[i] = diff;
++            from = to;
++        }
++        ns[6] = t[7].load(Relaxed);
++        if ns[6] > ns[2] { return [0; 12]; }
++        // Last five durations partition return_to_seen only when the wait
++        // targeted this very semaphore value and the next check confirmed it.
++        let mut prev = t[3].load(Relaxed);
++        let mut waits = [0; 5];
++        for (step, index) in waits.iter_mut().zip([8, 9, 10, 11, 4]) {
++            let next = t[index].load(Relaxed);
++            let Some(diff) = next.checked_sub(prev) else { return ns };
++            *step = diff;
++            prev = next;
++        }
++        ns[7..].copy_from_slice(&waits);
++        ns
+     }
+ 
+     /// Its open encoder set the pipeline state tagged `tag`, a render one where `render`
+@@ -2299,6 +2346,14 @@
+         counters.stage(Stage::GpuEndToHandler, span);
+         counters.handler_steps(span, round.steps(end, retiring, handled));
+     }
++    #[cfg(target_env = "ohos")]
++    {
++        let handled = times::host_time();
++        // With an origin of zero the first step is the host observation tick.
++        inner.ohos_ticks[4].store(round.steps(0, retiring, handled)[0], Relaxed);
++        inner.ohos_ticks[5].store(retiring, Relaxed);
++        inner.ohos_ticks[6].store(handled, std::sync::atomic::Ordering::Release);
++    }
+     let handle = CommandBuffer { inner };
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     let (scheduled, completed, mut at) = (handlers.scheduled.len(), handlers.completed.len(), 0);
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -3393,6 +3393,10 @@
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         (core.work.asking).store(true, Ordering::SeqCst);
+         let queue = lock(&core.queues.runtime);
++        #[cfg(target_env = "ohos")]
++        let acquired = times::host_time();
++        #[cfg(target_env = "ohos")]
++        let mut submitting = 0u64;
+         (core.counters).queue_lock_wait(times::host_time().saturating_sub(asked));
+         // A bind of an import over several dma-bufs since the last submission: this one waits for
+         // it, and every later command, in this submission and after it, is ordered after that
+@@ -3446,6 +3450,8 @@
+             ok = unsafe { device.queue_submit2(*queue, &infos, vk::Fence::null()) }
+                 .map_err(DeviceLoss::of("vkQueueSubmit2"));
+             let nanos = times::host_time().saturating_sub(began);
++            #[cfg(target_env = "ohos")]
++            { submitting = submitting.saturating_add(nanos); }
+             core.counters.submit_call(nanos);
+             if call.met_free() {
+                 if !call.entered_in_free() {
+@@ -3459,6 +3465,17 @@
+             }
+         }
+         drop(queue);
++        #[cfg(target_env = "ohos")]
++        {
++            let submitted = times::host_time();
++            for (cb, _, _) in &finished {
++                use std::sync::atomic::Ordering::Relaxed;
++                cb.ohos_ticks[1].store(asked, Relaxed);
++                cb.ohos_ticks[2].store(acquired, Relaxed);
++                cb.ohos_ticks[3].store(submitted, Relaxed);
++                cb.ohos_ticks[7].store(submitting, Relaxed);
++            }
++        }
+     }
+     match ok {
+         Ok(()) => {
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -728,9 +728,15 @@
+     let mut spans = Spans::new();
+     // A value the counter read and the host wait then reported not reached: the next wait is for
+     // it, so the thread sleeps until the wait agrees rather than reading the counter again.
++    #[cfg(target_env = "ohos")]
++    let mut previous_wait = None;
+     let mut behind: Option<u64> = None;
+     let mut state = done.lock();
+     loop {
++        // Consume once. A host wake, event-only wake, timeout, loss, or
++        // round with no matching completion cannot supply a later sample.
++        #[cfg(target_env = "ohos")]
++        let waited: Option<(u64, u64, u64, u64)> = previous_wait.take();
+         let mut retire = std::mem::take(&mut state.ended);
+         let fired = std::mem::take(&mut state.fire);
+         let mut fire: Vec<(Listener, u64)> = Vec::new();
+@@ -772,6 +778,8 @@
+                 // that wait is the one call; with more, the counter read finds the highest value
+                 // reached and the wait confirms it.
+                 let (front, back) = (front.value, back.value);
++                #[cfg(target_env = "ohos")]
++                let checking = times::host_time();
+                 let seen = match front == back {
+                     true => reached_by_wait(device, done.progress, front)
+                         .map(|by| Seen::Reached(if by { front } else { 0 })),
+@@ -793,6 +801,22 @@
+                     Ok(Seen::Reached(reached)) => {
+                         seen_at = Some(times::host_time());
+                         behind = None;
++                        #[cfg(target_env = "ohos")]
++                        if let Some((target, began, woke, locked)) = waited {
++                            if target == front && reached >= front {
++                                // A WAIT_ANY return need not be due to progress. Count
++                                // only commands with the exact value confirmed here.
++                                for entry in state.flight.iter().take_while(|e| e.value == target) {
++                                    if let Item::Command { cb, .. } = &entry.item {
++                                        for (slot, tick) in cb.ohos_ticks[8..].iter()
++                                            .zip([began, woke, locked, checking])
++                                        {
++                                            slot.store(tick, Ordering::Relaxed);
++                                        }
++                                    }
++                                }
++                            }
++                        }
+                         // Before the submit thread's mark is read (`Work::completed`).
+                         done.completed.fetch_max(reached, Ordering::SeqCst);
+                         while state
+@@ -995,12 +1019,20 @@
+             .flags(vk::SemaphoreWaitFlags::ANY)
+             .semaphores(&semaphores)
+             .values(&values);
++        #[cfg(target_env = "ohos")]
++        let began = times::host_time();
+         // SAFETY: every semaphore is a timeline semaphore of the device, live while the state
+         // holds its event or the core lives.
+         let result = unsafe { device.wait_semaphores(&wait, u64::MAX) };
++        #[cfg(target_env = "ohos")]
++        let woke = times::host_time();
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         core.counters.event_read(crate::counters::event_step::WAKE);
+         state = done.lock();
++        #[cfg(target_env = "ohos")]
++        if result.is_ok() {
++            previous_wait = target.map(|value| (value, began, woke, times::host_time()));
++        }
+         state.waiting = Waiting::Not;
+         // The round reads every change, an owed wake's among them.
+         state.owed = false;

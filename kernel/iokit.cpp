@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "setup_disk.h"
+#include "desktop_profile.h"
+#include "mac_hardware.h"
+#include "mac_link.h"
+#include "mac_drag.h"
+#include "mac_video.h"
 #include "iokit.h"
 #include "trap.h"
 
@@ -18,7 +23,9 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <new>
 #include <string>
 #include <utility>
@@ -34,6 +41,7 @@
 #include "proc.h"
 #include "signals.h"
 #include "vm.h"
+#include "commpage.h"
 
 namespace idroid::iokit {
 namespace {
@@ -414,11 +422,14 @@ struct Node {
   Value props;
   int parent = -1;
   std::vector<int> children;
+  uint16_t apfs_role = 0;
+  uint32_t apfs_index = 0;
 };
 
 std::vector<Node> g_nodes;
 int g_dt_root = -1;
-bool g_loaded = false;
+std::atomic<bool> g_loaded{};
+std::mutex g_registry_lock;
 int setup_drive = -1, setup_driver = -1, setup_medium = -1;
 bool published(int i) {
   return (i != setup_drive && i != setup_driver && i != setup_medium) || setup_disk::active();
@@ -481,6 +492,15 @@ void add_accelerator() {
                   {"IOMatchCategory", str(macos ? "IOAccelerator" : gpu::kServiceClass)},
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")}};
+  if (macos && !mine::hardware::profile.gpu.empty()) {
+    const auto& name = mine::hardware::profile.gpu;
+    Value model;
+    model.t = Value::kData;
+    model.s = name + '\0';
+    n.props.dict.emplace_back("model", model);
+    n.props.dict.emplace_back("IOAcceleratorName", str(name.c_str()));
+    n.props.dict.emplace_back("IOGPUName", str(name.c_str()));
+  }
   n.parent = platform;
   g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
   g_nodes.push_back(std::move(n));
@@ -509,8 +529,47 @@ void add_macos_display() {
   // IOMobileFramebuffer counts the internal display pipes under /arm-io,
   // then matches the framebuffer service as disp0.
   g_dt_root = 0;
+  const auto& hw = mine::hardware::profile;
+  auto data = [&](std::string value) { return text(Value::kData, value + '\0'); };
+  auto& tree = g_nodes[0].props;
+  tree.t = Value::kDict;
+  tree.dict = {{"model", data(hw.model)}, {"manufacturer", data(hw.vendor)},
+               {"product-name", data(hw.product)}, {"soc-name", data(hw.chip)}};
+  tree.dict.emplace_back("model-number", data(hw.model));
+  tree.dict.emplace_back("regulatory-model-number", data(hw.model));
+  if (hw.serial[0]) {
+    tree.dict.emplace_back("serial-number", data(hw.serial));
+    tree.dict.emplace_back("IOPlatformSerialNumber", text(Value::kString, hw.serial));
+    tree.dict.emplace_back("IOPlatformUUID", text(Value::kString, hw.uuid));
+  }
+  auto& platform = append(0, "AppleARMPE", "AppleARMPE", 1);
+  platform.chain = {"AppleARMPE", "IOPlatformExpertDevice", "IOService", "IORegistryEntry", "OSObject"};
+  platform.props = g_nodes[0].props;
+  platform.props.dict.emplace_back("IOClass", text(Value::kString, "AppleARMPE"));
+  // The compact About panel also requests sub-product-type. Publish the
+  // host variant on /product with its display name, separately from the board.
+  const auto soc = hw.gpu.empty() || hw.chip == hw.gpu ? hw.chip : hw.chip + " / " + hw.gpu;
+  auto& product = append(0, "product", "IORegistryEntry", 2);
+  product.props.dict = {{"product-name", data(hw.product)}, {"product-description", data(hw.product)},
+                        {"product-soc-name", data(soc)}, {"soc-name", data(hw.chip)},
+                        {"product-model", data(hw.model)}, {"sub-product-type", data(hw.model)}};
+  // Supply the AppKit color properties on the fallback registry only.
+  // A firmware-provided registry.bin remains authoritative.
+  auto& chosen = append(0, "chosen", "IORegistryEntry", 2);
+  chosen.props.dict.emplace_back("display-scale", text(Value::kData, std::string("\2\0\0\0", 4)));
+  auto add_bytes = [&](const char* key, const auto& bytes) {
+    chosen.props.dict.emplace_back(key, text(Value::kData,
+        std::string(reinterpret_cast<const char*>(bytes), sizeof bytes)));
+  };
+  add_bytes("housing-color", mine::desktop::housing);
+  add_bytes("syscfg-v2-data", mine::desktop::syscfg);
   const int arm_io = static_cast<int>(g_nodes.size());
-  append(0, "arm-io", "AppleARMIODevice", 3);
+  append(0, "arm-io", "AppleARMIODevice", 3).props.dict.emplace_back(
+      "soc-generation", text(Value::kData, std::string("H10\0", 4)));
+  if (!hw.gpu.empty()) {
+    auto& gpu = append(arm_io, "gpu", "AppleARMIODevice", 3);
+    gpu.props.dict = {{"model", data(hw.gpu)}, {"device_type", data("gpu")}};
+  }
   const int pipe = static_cast<int>(g_nodes.size());
   auto& device = append(arm_io, "disp0", "AppleARMIODevice", 3);
   device.props.dict.emplace_back("device_type", text(Value::kData, std::string("display-subsystem\0", 18)));
@@ -537,23 +596,88 @@ Value string_property(const char* value) {
   return property;
 }
 
+bool macos_volume_role(const Node& container, uint32_t index, uint16_t* role) {
+  for (int child : container.children) {
+    const Node& volume = g_nodes[child];
+    if (volume.apfs_role && volume.apfs_index == index) {
+      *role = volume.apfs_role;
+      return true;
+    }
+  }
+  return false;
+}
+
 void add_macos_volumes() {
   // Only registry metadata and volume roles are supported. These services
   // expose no raw I/O, crypto operations, snapshots or image management.
+  // mounted_volume only publishes internal APFS members. Resolve the icon
+  // in the guest's IOStorageFamily, without copying artwork to the Data volume.
+  Value icon;
+  icon.t = Value::kDict;
+  icon.dict = {{"CFBundleIdentifier", string_property("com.apple.iokit.IOStorageFamily")},
+               {"IOBundleResourceFile", string_property("Internal.icns")}};
+  Value yes, no;
+  yes.t = no.t = Value::kBool;
+  yes.b = true;
+  // Match the leaf media declared by apfs.fs, not the physical-store GUID.
+  const Value volume_type = string_property("41504653-0000-11AA-AA11-00306543ECAC");
   int container = -1;
   for (size_t i = 0; i < 4; ++i) {
     trap::MountedVolume v{};
     if (!trap::mounted_volume(i, &v)) continue;
     if (container < 0) {
+      // Disk Arbitration walks ancestors until it finds the storage device.
+      // This virtual provider has no BSD node and exposes no backing disk.
+      Node device;
+      const int provider = static_cast<int>(g_nodes.size());
+      device.id = provider;
+      device.parent = 0;
+      device.name = device.cls = "VirtualVolumeDevice";
+      device.chain = {device.cls, "IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"};
+      device.planes = 1;
+      Value protocol;
+      protocol.t = Value::kDict;
+      protocol.dict = {{"Physical Interconnect", string_property("Virtual Interface")},
+                       {"Physical Interconnect Location", string_property("Internal")}};
+      device.props.t = Value::kDict;
+      device.props.dict = {{"IOClass", string_property(device.cls.c_str())},
+                           {"Protocol Characteristics", protocol}, {"IOMediaIcon", icon}};
+      g_nodes[0].children.push_back(provider);
+      g_nodes.push_back(std::move(device));
+      // Unit zero is the shared, non-leaf backing of the logical mounts.
+      // Never sum their sizes or claim a real partition table. The whole
+      // device is metadata only; individual directory mounts remain writable.
+      Node whole;
+      const int medium = static_cast<int>(g_nodes.size());
+      whole.id = medium;
+      whole.parent = provider;
+      whole.name = "disk0";
+      whole.cls = "IOMedia";
+      whole.chain = {whole.cls, "IOStorage", "IOService", "IORegistryEntry", "OSObject"};
+      whole.planes = 1;
+      whole.props.t = Value::kDict;
+      whole.props.dict = {{"IOClass", string_property("IOMedia")}, {"IOIcon", icon},
+        {"BSD Name", string_property(whole.name.c_str())},
+        {"BSD Major", Value{Value::kNumber, 1, 32}}, {"BSD Minor", Value{Value::kNumber, 0, 32}},
+        {"BSD Unit", Value{Value::kNumber, 0, 32}}, {"Base", Value{Value::kNumber, 0, 64}},
+        {"Whole", yes}, {"Leaf", no}, {"Writable", no}, {"Removable", no}, {"Ejectable", no},
+        {"Content", string_property("Apple_APFS")}, {"Content Hint", string_property("")}};
+      if (v.capacity) {
+        whole.props.dict.emplace_back("Size", Value{Value::kNumber, v.capacity, 64});
+        whole.props.dict.emplace_back("Preferred Block Size", Value{Value::kNumber, v.block_size, 64});
+      }
+      g_nodes[provider].children.push_back(medium);
+      g_nodes.push_back(std::move(whole));
       Node parent;
       parent.id = container = static_cast<int>(g_nodes.size());
-      parent.parent = 0;
+      parent.parent = medium;
       parent.name = parent.cls = "AppleAPFSContainer";
       parent.chain = {parent.cls, "IOService", "IORegistryEntry", "OSObject"};
       parent.planes = 1;
       parent.props.t = Value::kDict;
       parent.props.dict.emplace_back("IOClass", string_property(parent.cls.c_str()));
-      g_nodes[0].children.push_back(container);
+      parent.props.dict.emplace_back("IOMediaIcon", icon);
+      g_nodes[medium].children.push_back(container);
       g_nodes.push_back(std::move(parent));
     }
     Node volume;
@@ -561,6 +685,8 @@ void add_macos_volumes() {
     volume.id = id;
     volume.parent = container;
     volume.name = v.bsd;
+    volume.apfs_role = v.apfs_role;
+    volume.apfs_index = v.apfs_index;
     volume.cls = "AppleAPFSVolume";
     volume.chain = {volume.cls, "IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"};
     volume.planes = 1;
@@ -570,12 +696,101 @@ void add_macos_volumes() {
     const uint32_t dev = static_cast<uint32_t>(v.fsid);
     volume.props.t = Value::kDict;
     volume.props.dict = {{"IOClass", string_property(volume.cls.c_str())},
+      {"IOIcon", icon},
+      {"Content", volume_type}, {"Content Hint", volume_type},
+      {"Base", Value{Value::kNumber, 0, 64}}, {"Whole", no}, {"Leaf", yes},
+      {"Removable", no}, {"Ejectable", no},
       {"BSD Name", string_property(v.bsd)}, {"UUID", string_property(v.uuid)},
       {"BSD Major", Value{Value::kNumber, dev >> 24, 32}},
       {"BSD Minor", Value{Value::kNumber, dev & 0xffffffu, 32}},
       {"BSD Unit", Value{Value::kNumber, 0, 32}}, {"Writable", writable}};
+    if (v.capacity) {
+      volume.props.dict.emplace_back("Size", Value{Value::kNumber,v.capacity,64});
+      volume.props.dict.emplace_back("Preferred Block Size", Value{Value::kNumber,v.block_size,64});
+    }
     g_nodes[container].children.push_back(id);
     g_nodes.push_back(std::move(volume));
+  }
+}
+
+// configd opens this service before it publishes InterfaceNamer readiness.
+// A socket stack exists even when there is no active or supported adapter.
+void add_macos_network_stack() {
+  Node stack;
+  stack.cls=stack.name="IONetworkStack";
+  stack.chain={"IOService","IORegistryEntry","OSObject"};
+  stack.id=static_cast<int>(g_nodes.size());
+  stack.parent=0;
+  stack.planes=1;
+  stack.props.t=Value::kDict;
+  stack.props.dict={{"IOClass",string_property("IONetworkStack")}};
+  g_nodes[0].children.push_back(stack.id);
+  g_nodes.push_back(std::move(stack));
+}
+
+// Identity of a shared host adapter only. Link changes and addresses come
+// from the live route list and configd, never from this per-process registry.
+void add_macos_network_devices(const ifaddrs* list) {
+  unsigned count=0;
+  for (auto* p=list; p && count<16; p=p->ifa_next) {
+    const auto* name=p->ifa_name;
+    if (!name || (p->ifa_flags & (IFF_LOOPBACK|IFF_POINTOPOINT)) ||
+        !p->ifa_addr || p->ifa_addr->sa_family!=AF_PACKET) continue;
+    const auto* packet=reinterpret_cast<const sockaddr_ll*>(p->ifa_addr);
+    if (packet->sll_ifindex<=0 || packet->sll_ifindex>UINT16_MAX ||
+        packet->sll_hatype!=1 /* ARPHRD_ETHER */) continue;
+    const auto type=maclink::functional_type(name,p->ifa_flags);
+    if (type!=2 && type!=3) continue;
+    const bool wifi=type==3;
+    const unsigned prefix=wifi ? 4 : 3;
+    const auto length=strnlen(name,IFNAMSIZ);
+    if (length<=prefix || length==IFNAMSIZ || (name[prefix]=='0' && length>prefix+1)) continue;
+    unsigned unit=0;
+    bool valid=true;
+    for (size_t i=prefix; i<length; ++i) {
+      if (name[i]<'0' || name[i]>'9' || unit>6553) { valid=false; break; }
+      unit=unit*10+(name[i]-'0');
+    }
+    if (!valid || unit>UINT16_MAX) continue;
+    bool duplicate=false;
+    for (const auto& n:g_nodes) {
+      const auto* bsd=n.props.get("BSD Name");
+      if (bsd && bsd->s==name) { duplicate=true; break; }
+    }
+    if (duplicate) continue;
+
+    // SCNetworkInterfaceCopyAll matches IONetworkInterface, reads IFT_ETHER
+    // and determines wireless capability from the immediate IOService parent.
+    // No radio control, synthetic hardware address or persisted preference.
+    const int parent=static_cast<int>(g_nodes.size());
+    Node controller;
+    controller.name=std::string("host-")+name;
+    controller.cls=wifi ? "IO80211Controller" : "IOEthernetController";
+    controller.chain={"IOEthernetController","IONetworkController","IOService","IORegistryEntry","OSObject"};
+    controller.id=parent;
+    controller.planes=1;
+    controller.parent=0;
+    controller.children.push_back(parent+1);
+    controller.props.t=Value::kDict;
+    controller.props.dict={{"IOClass",string_property(controller.cls.c_str())}};
+    Node iface;
+    iface.name=name;
+    iface.cls=wifi ? "IO80211Interface" : "IOEthernetInterface";
+    iface.chain={"IOEthernetInterface","IONetworkInterface","IOService","IORegistryEntry","OSObject"};
+    iface.id=parent+1;
+    iface.planes=1;
+    iface.parent=parent;
+    iface.props.t=Value::kDict;
+    iface.props.dict={{"IOClass",string_property(iface.cls.c_str())},
+                      {"IOProviderClass",string_property(controller.cls.c_str())},
+                      {"BSD Name",string_property(name)},
+                      {"IOInterfaceNamePrefix",string_property(std::string(name,prefix).c_str())},
+                      {"IOInterfaceUnit",Value{Value::kNumber,unit,32}},
+                      {"IOInterfaceType",Value{Value::kNumber,6,32}}};
+    g_nodes[0].children.push_back(parent);
+    g_nodes.push_back(std::move(controller));
+    g_nodes.push_back(std::move(iface));
+    ++count;
   }
 }
 
@@ -615,9 +830,7 @@ void add_macos_input_service(const char* name, const char* product, uint32_t pag
   g_nodes.push_back(std::move(node));
 }
 
-void load() {
-  if (g_loaded) return;
-  g_loaded = true;
+void build_registry() {
   char hp[path::kMax];
   path::resolve("/System/Library/Caches/idroid/registry.bin", true, hp);
   int fd = open(hp, O_RDONLY | O_CLOEXEC);
@@ -654,7 +867,7 @@ void load() {
         n.name = n.cls = "AppleDiskImagesController";
         n.chain = {n.cls, "IOService", "IORegistryEntry", "OSObject"};
         n.planes = 1;
-        n.id = g_nodes.size();
+        n.id = setup_disk::enabled() ? setup_disk::registry_id(g_nodes.size()) : g_nodes.size();
         n.parent = resources;
         n.props.t = Value::kDict;
         g_nodes[resources].children.push_back(static_cast<int>(g_nodes.size()));
@@ -663,7 +876,8 @@ void load() {
           // Stable node numbers in every process, published by the shared
           // device state only after attachment.
           Node drive;
-          drive.id = setup_drive = static_cast<int>(g_nodes.size());
+          setup_drive = static_cast<int>(g_nodes.size());
+          drive.id = setup_disk::registry_id(setup_drive);
           drive.parent = setup_drive - 1;
           drive.planes = 1;
           drive.name = drive.cls = "AppleDiskImageDevice";
@@ -673,7 +887,8 @@ void load() {
           g_nodes[drive.parent].children.push_back(setup_drive);
           g_nodes.push_back(std::move(drive));
           Node driver;
-          driver.id = setup_driver = static_cast<int>(g_nodes.size());
+          setup_driver = static_cast<int>(g_nodes.size());
+          driver.id = setup_disk::registry_id(setup_driver);
           driver.parent = setup_drive;
           driver.planes = 1;
           driver.name = driver.cls = "IOBlockStorageDriver";
@@ -683,7 +898,8 @@ void load() {
           g_nodes[setup_drive].children.push_back(setup_driver);
           g_nodes.push_back(std::move(driver));
           Node medium;
-          medium.id = setup_medium = static_cast<int>(g_nodes.size());
+          setup_medium = static_cast<int>(g_nodes.size());
+          medium.id = setup_disk::registry_id(setup_medium);
           medium.parent = setup_driver;
           medium.planes = 1;
           medium.name = "Setup RAM Disk Media";
@@ -712,6 +928,14 @@ void load() {
       add_macos_input_service("container-mouse", "Container Mouse", kDesktopUsagePage, kMouseUsage);
       add_macos_input_service("container-touchscreen", "Container Touchscreen", 0x0d, 0x04);
       add_accelerator();
+      if (getenv("MINE_DESKTOP_NET")) {
+        ifaddrs* interfaces=nullptr;
+        if (!getifaddrs(&interfaces)) {
+          add_macos_network_devices(interfaces);
+          freeifaddrs(interfaces);
+        }
+        add_macos_network_stack();
+      }
     }
     return;
   }
@@ -727,6 +951,16 @@ void load() {
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
+// A second caller must not see a partial registry or nodes still moving.
+void load() {
+  if (g_loaded.load(std::memory_order_acquire)) return;
+  std::lock_guard lock(g_registry_lock);
+  if (!g_loaded.load(std::memory_order_relaxed)) {
+    build_registry();
+    g_loaded.store(true, std::memory_order_release);
+  }
+}
+
 bool conforms(const Node& n, const std::string& cls) {
   for (const auto& c : n.chain)
     if (c == cls) return true;
@@ -740,6 +974,27 @@ std::vector<int> children_in(int i, int bit) {
   for (int c : g_nodes[i].children)
     if (published(c) && (g_nodes[c].planes & bit)) r.push_back(c);
   return r;
+}
+
+// kIORegistryIterateParents (2) selects the direction independently of
+// kIORegistryIterateRecursively (1). Never leave the requested plane.
+std::vector<int> registry_items(int start, int bit, uint32_t options) {
+  std::vector<int> items;
+  if (start < 0 || !(g_nodes[start].planes & bit)) return items;
+  if (options & 2) {
+    for (int p = g_nodes[start].parent; p >= 0; p = g_nodes[p].parent) {
+      if (!published(p) || !(g_nodes[p].planes & bit)) break;
+      items.push_back(p);
+      if (!(options & 1)) break;
+    }
+  } else {
+    items = children_in(start, bit);
+    if (options & 1) {
+      for (size_t i = 0; i < items.size(); ++i)
+        for (int c : children_in(items[i], bit)) items.push_back(c);
+    }
+  }
+  return items;
 }
 
 bool name_matches(const Node& n, const std::string& want) {
@@ -892,14 +1147,17 @@ std::vector<int> match_all(const Value& m) {
 
 // ---- per-process objects ----------------------------------------------------------------------
 
-struct Iterator {
-  std::vector<int> items;
-  size_t pos = 0;
-};
-std::vector<Iterator> g_iters;
 struct Connection {
-  int node;
-  uint32_t type;
+  Connection(int n, uint32_t t) : node(n), type(t) {}
+  const int node;
+  const uint32_t type;
+  // Mutable resources are used only by legacy HID and TimeSync.
+  std::mutex resources;
+  // Only the thread removing this client from the table sets retired.
+  // Its strong reference prevents destruction until publication is done.
+  // Dropping inherited table entries after fork never closes parent state.
+  bool retired = false;
+  ~Connection();
   uint64_t hid_memory = 0;
   bool hid_events_enabled = false;
   bool hid_cursor_enabled = false;
@@ -907,6 +1165,45 @@ struct Connection {
   std::array<uint64_t, 8> timesync_reference{};
   std::vector<int32_t> timesync_processes;
 };
+
+// A MIG dispatch runs outside the IPC lock. Keep each open connection
+// alive until the last reader returns. Detaching a name is atomic with
+// lookup. Never call the GPU, VM or IPC with the table lock held.
+class Clients {
+  std::unordered_map<uint64_t, std::shared_ptr<Connection>> open;
+ public:
+  std::mutex lock;
+  bool add(uint64_t token, int node, uint32_t type) {
+    auto entry = std::make_shared<Connection>(node, type);
+    std::lock_guard hold(lock);
+    return open.emplace(token, std::move(entry)).second;
+  }
+  std::vector<uint64_t> snapshot() {
+    std::lock_guard hold(lock);
+    std::vector<uint64_t> result;
+    result.reserve(open.size());
+    for (const auto& item : open) result.push_back(item.first);
+    return result;
+  }
+  std::shared_ptr<Connection> find(uint64_t name) {
+    std::lock_guard hold(lock);
+    const auto it = open.find(name);
+    return it == open.end() ? nullptr : it->second;
+  }
+  std::shared_ptr<Connection> detach(uint64_t name) {
+    std::lock_guard hold(lock);
+    const auto it = open.find(name);
+    if (it == open.end()) return {};
+    auto entry = std::move(it->second);
+    open.erase(it);
+    entry->retired = true;
+    return entry;
+  }
+  void reset() {
+    new (&lock) std::mutex();
+    open.clear();
+  }
+} g_clients;
 
 // EvOffsets and EvGlobals version 4, as laid out by the ARM64 macOS SDK.
 // The serialized event record is 88 bytes and follows the queue index and lock.
@@ -937,6 +1234,15 @@ static_assert(offsetof(LegacyHidGlobals, entries) == 224);
 static_assert(sizeof(LegacyHidGlobals) == 23264);
 static_assert(offsetof(LegacyHidMemory, globals) == 8);
 
+// An in-flight call pins the connection and its backing resources. Both
+// explicit close and the final send-right drop detach exactly once.
+Connection::~Connection() {
+  if (!retired) return;
+  if (timesync_wake_port) ipc::port_deallocate(timesync_wake_port);
+  if (hid_memory) vm::deallocate(hid_memory, vm::round_up(sizeof(LegacyHidMemory)));
+  if (conforms(g_nodes[node], gpu::kServiceClass)) gpu::close(type);
+}
+
 int allocate_legacy_hid(Connection& connection) {
   const auto size = vm::round_up(sizeof(LegacyHidMemory));
   if (vm::map_anon(&connection.hid_memory, size, 0, 1, PROT_READ | PROT_WRITE) != 0)
@@ -951,16 +1257,14 @@ int allocate_legacy_hid(Connection& connection) {
     mapped->globals.entries[i].next = (i + 1) % count;
   return 0;
 }
-std::vector<Connection> g_conns;
 
 uint32_t object_port(int node) {
   if (node < 0) return 0;
   return ipc::kobject_port(Kobj::kIoObject, static_cast<uint64_t>(node));
 }
 
-uint32_t iterator_port(std::vector<int> items) {
-  g_iters.push_back({std::move(items), 0});
-  return ipc::kobject_port(Kobj::kIoIterator, g_iters.size() - 1);
+uint32_t iterator_port(const std::vector<int>& items) {
+  return ipc::io_iterator_port(items.data(), items.size());
 }
 
 // ---- request reading ----------------------------------------------------------------------
@@ -1079,7 +1383,8 @@ std::atomic<bool> g_front_on_host{false};
 
 // `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
 // reads the surface no more.
-void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr) {
+void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
+             uint64_t (*panel)[5] = nullptr, const uint64_t* video = nullptr) {
   if (copied) *copied = false;
   if (surface_id != g_front.id) {
     iosurface::Props lay;
@@ -1109,9 +1414,9 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
     logf("framebuffer first scanout: swap %u surface %u", swap_id, surface_id);
   hostlink::set_scanout(front_lock, front_unlock);
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
-  const bool on_host = by_host && gpu::present_surface(surface_id, copied);
+  const bool on_host = by_host && gpu::present_surface(surface_id, copied, panel, video);
   g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
+  hostlink::changed(on_host);
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
@@ -1128,6 +1433,9 @@ struct SwapEvent {
   uint64_t value;
 };
 struct Swap {
+  drag_meter::Frame timing{};
+  mac_video::Layer movie{};
+  bool update_desktop = false;
   uint32_t id = 0;
   uint32_t surface = 0;
   std::vector<SwapEvent> waits, signals;
@@ -1180,7 +1488,38 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms, uint64_t ready_ms) {
   since = now, shown = queued = waited = longest = event_waited = 0;
 }
 
+// Input and swap threads share only counters. An idle desktop is normal.
+// Correlate repeated interaction without a completed swap, without logging
+// pointer coordinates or typed text. No timer, lock or forced presentation.
+struct DisplayProgress {
+  std::atomic<uint64_t> submitted{0}, taken{0}, ready{0}, presented{0}, done{0};
+  std::atomic<uint32_t> id{0}, releases{0};
+} g_display_progress;
+
+// Enabled only by the panel timing test. One writer (show_swaps) and one
+// reader (pointer_from_host, under g_hid_lock). Sample completed swaps,
+// including any in flight at the start, excluding those unfinished on up.
+bool drag_timing() {
+  static const bool enabled = getenv("MINE_TEST_DRAG_TIMING") != nullptr;
+  return enabled;
+}
+
+struct DragTotals {
+  uint64_t swaps, queued, event, present, release;
+};
+struct DragCounters {
+  std::atomic<uint64_t> swaps{0}, queued{0}, event{0}, present{0}, release{0};
+  DragTotals snapshot() const {
+    return {swaps.load(std::memory_order_relaxed), queued.load(std::memory_order_relaxed),
+            event.load(std::memory_order_relaxed), present.load(std::memory_order_relaxed),
+            release.load(std::memory_order_relaxed)};
+  }
+} g_drag;
+drag_meter::Timeline g_timeline;
+
 void* show_swaps(void*) {
+  uint64_t generation = 0;
+  uint32_t movie_desktop = 0;
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
   for (;;) {
@@ -1205,18 +1544,73 @@ void* show_swaps(void*) {
     }
     if (swap.blank) {
       // The GPU's host shows the surface no longer, so the compositor may let go of it.
+      movie_desktop = 0;
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
       continue;
     }
+    auto& f = swap.timing;
+    if (f.down) f.take = drag_meter::nanos(CLOCK_MONOTONIC);
     const uint64_t taken_ms = frames_now_ms();
+    if (loader::macos_profile()) g_display_progress.taken.store(taken_ms, std::memory_order_relaxed);
+    bool ready_for_upload = true;
     for (const SwapEvent& e : swap.waits)
-      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
+      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) {
+        ready_for_upload = false;
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
+      }
     const bool measure = log_on(Log::kFrames);
-    const uint64_t ready_ms = measure ? frames_now_ms() : 0;
+    const bool desktop = loader::macos_profile();
+    const uint64_t ready_ms = (measure || desktop) ? frames_now_ms() : 0;
+    if (desktop) g_display_progress.ready.store(ready_ms, std::memory_order_relaxed);
     bool copied = false;
-    if (swap.surface) present(swap.id, swap.surface, true, &copied);
+    if (f.down) f.ready = drag_meter::nanos(CLOCK_MONOTONIC);
+    // Only the swapping thread changes the desktop generation. Separate
+    // video presents reuse its GPU snapshot, never a released client buffer.
+    const bool keep_video = swap.update_desktop && !swap.movie.id && movie_desktop;
+    if (swap.surface) {
+      ++generation;
+      movie_desktop = 0;
+    }
+    bool composed = false;
+    const uint32_t screen = swap.surface ? swap.surface : movie_desktop;
+    auto& layer = swap.movie;
+    if (screen && layer.id && ready_for_upload) {
+      iosurface::Props props{};
+      void* base = nullptr;
+      if (iosurface::hold(layer.id, &props, &base)) {
+        uint64_t video[13]{}, offset = 0;
+        composed = iosurface::panel_offset(layer.id, props.alloc_size, &offset) &&
+                   mac_video::describe(props, layer, offset, screen, generation, swap.surface != 0, video) &&
+                   iosurface::cpu_reads(layer.id, true);
+        if (composed) {
+          present(swap.id, screen, true, &copied, f.down ? &f.panel : nullptr, video);
+          if (swap.surface && copied) movie_desktop = screen;
+        }
+#if defined(__OHOS__) && !defined(NDEBUG)
+        if ((swap.id % 24 == 0 || swap.surface) && getenv("MINE_TEST_PANEL_LAYERS"))
+          ILOG(kLoad, "macOS layer video seq=%u screen=%u fmt=%08x planes=%u pitch=%llu/%llu bounds=%ux%u valid=%d copied=%d",
+               swap.id, screen, props.pixel_format, props.plane_count,
+               (unsigned long long)props.planes[0].bytes_per_row, (unsigned long long)props.planes[1].bytes_per_row,
+               layer.src[2], layer.src[3], int(composed), int(copied));
+#endif
+        iosurface::unhold(layer.id);
+      }
+    }
+    if (keep_video) {
+      // The same underlay remains on the glass. Keep its host-owned image
+      // while WindowServer changes only the desktop above it (e.g. controls).
+      uint64_t retain[13]{};
+      retain[0] = screen;
+      retain[12] = (generation << 1) | 1;
+      present(swap.id, screen, true, &copied, f.down ? &f.panel : nullptr, retain);
+      if (copied) movie_desktop = screen;
+    } else if (!composed && swap.surface) {
+      present(swap.id, swap.surface, true, &copied, f.down ? &f.panel : nullptr);
+    }
+    if (f.down) f.returned = drag_meter::nanos(CLOCK_MONOTONIC);
+    const uint64_t presented_ms = desktop ? frames_now_ms() : 0;
+    if (desktop) g_display_progress.presented.store(presented_ms, std::memory_order_relaxed);
     if (measure) frames_note(taken_ms, swap.queued_ms, ready_ms);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
@@ -1230,6 +1624,35 @@ void* show_swaps(void*) {
     if (copied) {
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
+    }
+    if (loader::macos_profile()) {
+      g_display_progress.releases.store(shown.size(), std::memory_order_relaxed);
+      const uint64_t done_ms = frames_now_ms();
+      g_display_progress.done.store(done_ms, std::memory_order_relaxed);
+#if defined(__OHOS__) && !defined(NDEBUG)
+      // Only the swap thread writes these samples. Keep boot and slow cases.
+      static unsigned samples = 0;
+      if (samples < 16 || (samples < 32 && done_ms - taken_ms >= 100)) {
+        ++samples;
+        ILOG(kLoad, "macOS panel swap id=%u surface=%u queued=%llu event=%llu present=%llu release=%llu held=%zu copied=%d",
+             swap.id, screen, (unsigned long long)(taken_ms - swap.queued_ms),
+             (unsigned long long)(ready_ms - taken_ms), (unsigned long long)(presented_ms - ready_ms),
+             (unsigned long long)(done_ms - presented_ms), shown.size(), int(copied));
+      }
+#endif
+      if (drag_timing()) {
+        if (f.down) {
+          f.done_work = drag_meter::ClientWork::sample(gpu::client_times());
+          f.done = drag_meter::nanos(CLOCK_MONOTONIC);
+          f.done_cpu = drag_meter::main_cpu(getpid());
+          g_timeline.finish(f);
+        }
+        g_drag.queued.fetch_add(taken_ms - swap.queued_ms, std::memory_order_relaxed);
+        g_drag.event.fetch_add(ready_ms - taken_ms, std::memory_order_relaxed);
+        g_drag.present.fetch_add(presented_ms - ready_ms, std::memory_order_relaxed);
+        g_drag.release.fetch_add(done_ms - presented_ms, std::memory_order_relaxed);
+        g_drag.swaps.fetch_add(1, std::memory_order_relaxed);
+      }
     }
     settle = true;
   }
@@ -1254,10 +1677,11 @@ uint64_t swap_event_name(uint32_t port) {
 }
 
 void swap_end(Swap swap) {
+  if (loader::macos_profile() && !swap.surface && !swap.movie.id && swap.waits.empty() && swap.signals.empty()) return;
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
-    if (swap.waits.empty() && swap.signals.empty()) {
+    if (!loader::macos_profile() && swap.waits.empty() && swap.signals.empty()) {
       hold.unlock();
       if (swap.surface) present(swap.id, swap.surface);
       return;
@@ -1274,13 +1698,43 @@ void swap_end(Swap swap) {
     g_swaps_pid = getpid();
   }
   swap.queued_ms = frames_now_ms();
-  g_swaps.push_back(std::move(swap));
+  if (loader::macos_profile()) {
+    if (drag_timing() && g_timeline.active.load())
+      swap.timing = g_timeline.submit(swap.id, swap.surface, drag_meter::nanos(CLOCK_MONOTONIC));
+    g_display_progress.id.store(swap.id, std::memory_order_relaxed);
+    g_display_progress.submitted.store(swap.queued_ms, std::memory_order_relaxed);
+  }
+  // On macOS eventless swaps may outrun presentation. Retain the newest
+  // pending frame, never coalesce swaps that own a wait or release signal.
+  if (loader::macos_profile() && !g_swaps.empty() && !g_swaps.back().blank &&
+      swap.surface && !swap.update_desktop && !g_swaps.back().update_desktop &&
+      !swap.movie.id && !g_swaps.back().movie.id && swap.waits.empty() && swap.signals.empty() &&
+      g_swaps.back().waits.empty() && g_swaps.back().signals.empty())
+    g_swaps.back() = std::move(swap);
+  else
+    g_swaps.push_back(std::move(swap));
   g_swaps_changed.notify_all();
 }
 
 }  // namespace
 
+// Fork takes a coherent snapshot of process-local containers. A newly
+// spawned task starts without the parent's user clients. Shared GPU
+// events use tagged kobjects and do not live in either container.
+pid_t fork_clients(pid_t (*run)()) {
+  std::unique_lock registry(g_registry_lock);
+  std::unique_lock clients(g_clients.lock);
+  const pid_t pid = run();
+  if (!pid) {
+    clients.release();
+    registry.release();
+  }
+  return pid;
+}
+
 void reset_after_fork() {
+  new (&g_registry_lock) std::mutex();
+  g_clients.reset();
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_swaps_changed) std::condition_variable();
@@ -1339,12 +1793,7 @@ HidService* hid_service_for_page(uint32_t page, uint32_t usage = 0) {
   return nullptr;
 }
 
-uint64_t mach_time_now() {
-  uint64_t t, off;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-  memcpy(&off, reinterpret_cast<void*>(vm::kCommpage + 0x88), 8);
-  return t + off;
-}
+uint64_t mach_time_now() { return commpage::absolute_time(); }
 
 // The mach time of a moment of the host's monotonic clock, for an input event that says
 // when it happened (0, or a time that cannot be one: now). Never before the one given
@@ -1356,8 +1805,7 @@ uint64_t mach_time_of(uint64_t host_ns) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t now_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-    uint64_t rate;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(rate));
+    const uint64_t rate = commpage::frequency();
     // An app that was held up hands on what it has late: a quarter of a second is believed.
     if (host_ns <= now_ns && now_ns - host_ns < 250000000ull) at -= (now_ns - host_ns) * rate / 1000000000ull;
   }
@@ -1371,8 +1819,7 @@ uint64_t mach_time_of(uint64_t host_ns) {
 // millisecond of the one before, and the longest gap. Lock held.
 void touches_note(uint64_t arrived, uint64_t stamped) {
   static uint64_t since = 0, moves = 0, last[2], close[2], longest[2];
-  uint64_t rate;
-  asm volatile("mrs %0, cntfrq_el0" : "=r"(rate));
+  const uint64_t rate = commpage::frequency();
   const uint64_t at[2] = {arrived, stamped};
   if (moves && arrived - last[0] > rate / 4) moves = 0;  // another touch: its first sample has no gap
   if (!moves) since = arrived, close[0] = close[1] = longest[0] = longest[1] = 0;
@@ -1392,11 +1839,12 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 }
 
 // IOSharedDataQueue::enqueue. Lock held.
-void hid_enqueue(HidService& d, const void* data, uint32_t size) {
-  if (!d.queue) return;
+bool hid_enqueue(HidService& d, const void* data, uint32_t size, uint32_t* pending = nullptr) {
+  if (!d.queue) return false;
   uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
   uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
   uint8_t* entries = reinterpret_cast<uint8_t*>(d.queue + 3);
+  if (pending) *pending = tail >= head ? tail - head : kHidQueueSize - head + tail;
   uint32_t entry = size + 4, new_tail;
   if (tail >= head) {
     if (tail + entry <= kHidQueueSize) {
@@ -1409,14 +1857,14 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
       memcpy(entries + 4, data, size);
       new_tail = entry;
     } else {
-      return;  // full: the event is lost
+      return false;  // full: the event is lost
     }
   } else if (head - tail > entry) {
     memcpy(entries + tail, &size, 4);
     memcpy(entries + tail + 4, data, size);
     new_tail = tail + entry;
   } else {
-    return;
+    return false;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
   const bool notify = tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE) && d.notify_port;
@@ -1432,6 +1880,7 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
          g_nodes[d.node].name.c_str(), size, head, tail, new_tail, notify,
          static_cast<unsigned long long>(result));
   }
+  return true;
 }
 
 struct HidEventHeader {
@@ -1469,31 +1918,235 @@ static_assert(sizeof(HidPointerEventData) == 48);
 
 constexpr uint32_t kHidOptAbsolute = 1;
 
+void note_display_input(HidService& service) {
+  if (!service.queue || !log_on(Log::kLoad)) return;
+  static uint64_t last_done, first, logged;
+  static unsigned count;
+  const auto& d = g_display_progress;
+  const uint64_t done = d.done.load(std::memory_order_relaxed);
+  const uint64_t now = frames_now_ms();
+  if (!done || last_done != done) {
+    last_done = done;
+    first = now;
+    count = 1;
+    return;
+  }
+  if (++count < 2 || now - first < 2000 || now - logged < 3000) return;
+  logged = now;
+  auto age = [now](const std::atomic<uint64_t>& stamp) {
+    const auto t = stamp.load(std::memory_order_relaxed);
+    return static_cast<unsigned long long>(t && t < now ? now - t : 0);
+  };
+  logf("macOS HID display idle pid %d presses %u swap %u ms submitted %llu taken %llu ready %llu presented %llu done %llu retained %u queue %u/%u",
+       getpid(), count, d.id.load(), age(d.submitted), age(d.taken), age(d.ready), age(d.presented), age(d.done),
+       d.releases.load(), __atomic_load_n(&service.queue[1], __ATOMIC_ACQUIRE),
+       __atomic_load_n(&service.queue[2], __ATOMIC_ACQUIRE));
+}
+
+struct HidButtonEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t buttons, pressure;  // 16.16 fixed point, unlike pointer coordinates
+  uint8_t number, state, pad[2];
+  uint32_t clicks;
+};
+static_assert(sizeof(HidButtonEventData) == 32);
+
+struct HidPointerReport {
+  HidEventHeader header;
+  HidPointerEventData event;
+  struct Child {
+    HidEventHeader header;
+    HidButtonEventData button;
+  } __attribute__((packed)) children[3];
+} __attribute__((packed));
+static_assert(offsetof(HidPointerReport, children) == 76);
+static_assert(sizeof(HidPointerReport::Child) == 60);
+
 struct {
   int source = -1;
   float x = 0, y = 0;
   uint32_t buttons = 0;
 } g_pointer;
 
+// Store no input payload. Peak is the unread ring extent in bytes before
+// enqueue, including wrap padding. Never wait for the reader or the display.
+void drag_input(uint32_t buttons, uint32_t changed, uint32_t pending, bool enqueued, bool disconnected) {
+  static struct DragInput {
+    uint64_t down, first, last, gap;
+    unsigned moves, lost, peak;
+    DragTotals begin;
+    gpu::ClientTimes client;
+  } drag{};
+  const uint64_t now = frames_now_ms();
+  if (buttons && changed == buttons) {
+    drag = {};
+    drag_meter::meter.main.store(0, std::memory_order_release);
+    drag.down = now;
+  }
+  if (!drag.down) return;
+  if (!enqueued) ++drag.lost;
+  drag.peak = std::max(drag.peak, pending);
+  if (buttons && !changed) {
+    if (!drag.moves) {
+      drag.first = now;
+      drag.begin = g_drag.snapshot();
+      drag.client = gpu::client_times();
+      g_timeline.start(drag.down);
+      drag_meter::meter.begin(getpid());
+    } else {
+      drag.gap = std::max(drag.gap, now - drag.last);
+    }
+    ++drag.moves;
+    if (enqueued) g_timeline.enqueue(drag.moves,drag_meter::nanos(CLOCK_MONOTONIC));
+    drag.last = now;
+  }
+  if (buttons) return;
+  if (drag.moves) {
+    drag_meter::Stats st{};
+    const bool have_main = drag_meter::meter.end(st);
+    const auto end = g_drag.snapshot();
+    const drag_meter::Frame* previous=nullptr;
+    g_timeline.stop([&](const drag_meter::Frame& f) {
+      // Match by consecutive host swap numbers. IPC waits are clipped to
+      // this wall interval only. CPU can overlap them and is not additive.
+      const auto& history=drag_meter::meter.history;
+      if (previous && have_main && history.covers(previous->done) && previous->panel[4] &&
+          f.panel[4]==previous->panel[4]+1 && f.begin>previous->done &&
+          previous->done_cpu && f.begin_cpu>=previous->done_cpu) {
+        const auto w=history.between(previous->done,f.begin);
+        const auto& a = previous->done_work;
+        const auto& b = f.begin_work;
+        char worker[128] = {};
+        if (w.local.mode)
+          snprintf(worker, sizeof worker, " worker %u %llu %llu %llu %llu %llu",w.local.mode,
+                   (unsigned long long)w.local.prior, (unsigned long long)w.local.in_call,
+                   (unsigned long long)w.local.since_return, (unsigned long long)w.local.wall,
+                   (unsigned long long)w.local.cpu);
+        char local[96] = {};
+        if (w.local.sampled)
+          snprintf(local, sizeof local, " self %llu %llu %llu %llu",
+                   (unsigned long long)w.local.until_send, (unsigned long long)w.local.lock_wait,
+                   (unsigned long long)w.local.inside, (unsigned long long)w.local.after);
+        char work[128] = {};
+        if (b.covers(a))
+          snprintf(work, sizeof work, " client %llu %llu %llu %llu",
+                   (unsigned long long)(b.calls-a.calls), (unsigned long long)(b.us-a.us),
+                   (unsigned long long)(b.batches-a.batches), (unsigned long long)(b.batch_us-a.batch_us));
+        logf("macOS drag gap pid %d down %llu swap %u previous %u ns %llu %llu %llu %llu count %u peak %llu sender %d id %u timers %u %llu %llu%s%s%s",
+             getpid(), (unsigned long long)f.down, f.swap, previous->swap,
+             (unsigned long long)(f.begin-previous->done), (unsigned long long)(f.begin_cpu-previous->done_cpu),
+             (unsigned long long)w.before, (unsigned long long)w.after, w.count,
+             (unsigned long long)w.longest,w.sender,w.id,w.timers,
+             (unsigned long long)w.timer_wait,(unsigned long long)w.timer_late,local,worker,work);
+      }
+      previous=&f;
+      logf("macOS drag frame pid %d down %llu move %u swap %u surface %u ns %llu %llu %llu %llu %llu %llu begin %llu panel %llu %llu %llu %llu %llu",
+           getpid(), (unsigned long long)f.down, f.move, f.swap, f.surface,
+           (unsigned long long)f.input, (unsigned long long)f.submit, (unsigned long long)f.take,
+           (unsigned long long)f.ready, (unsigned long long)f.returned, (unsigned long long)f.done,
+           (unsigned long long)f.begin, (unsigned long long)f.panel[0], (unsigned long long)f.panel[1],
+           (unsigned long long)f.panel[2], (unsigned long long)f.panel[3], (unsigned long long)f.panel[4]);
+    });
+    const auto& b = drag.begin;
+    const auto t = gpu::client_times();
+    const auto& c = drag.client;
+    logf("macOS drag pid %d down %llu first %llu last %llu up %llu moves %u gap %llu peak %u lost %u "
+         "disconnect %d swaps %llu queued %llu event %llu present %llu release %llu "
+         "methods %llu method_us %llu batches %llu batch_us %llu waits %llu wait_us %llu other %llu other_us %llu",
+         getpid(), (unsigned long long)drag.down, (unsigned long long)drag.first,
+         (unsigned long long)drag.last, (unsigned long long)now, drag.moves,
+         (unsigned long long)drag.gap, drag.peak, drag.lost, disconnected,
+         (unsigned long long)(end.swaps - b.swaps), (unsigned long long)(end.queued - b.queued),
+         (unsigned long long)(end.event - b.event), (unsigned long long)(end.present - b.present),
+         (unsigned long long)(end.release - b.release),
+         (unsigned long long)(t.methods - c.methods), (unsigned long long)(t.method_us - c.method_us),
+         (unsigned long long)(t.batches - c.batches), (unsigned long long)(t.batch_us - c.batch_us),
+         (unsigned long long)(t.waits - c.waits), (unsigned long long)(t.wait_us - c.wait_us),
+         (unsigned long long)(t.other - c.other), (unsigned long long)(t.other_us - c.other_us));
+    if (have_main) {
+      using namespace drag_meter;
+      const auto calls = [&](Kind k) { return (unsigned long long)st.count[k]; };
+      const auto micros = [&](Kind k) { return (unsigned long long)st.ns[k] / 1000; };
+      logf("macOS drag main pid %d down %llu first %llu up %llu cpu_us %llu "
+           "send %llu/%llu recv %llu/%llu rpc %llu/%llu wait %llu/%llu io %llu/%llu "
+           "mach %llu/%llu bsd %llu/%llu protect %llu/%llu max %llu/%llu copy %llu/%llu "
+           "limits %llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
+           "wake %llu/%llu timeout %llu/%llu longest %d/%llu",
+           getpid(), (unsigned long long)drag.down, (unsigned long long)drag.first,
+           (unsigned long long)now, (unsigned long long)st.cpu_ns / 1000,
+           calls(Send), micros(Send), calls(Receive), micros(Receive), calls(Rpc), micros(Rpc),
+           calls(Wait), micros(Wait), calls(IO), micros(IO), calls(Mach), micros(Mach),
+           calls(Bsd), micros(Bsd), calls(Protect), micros(Protect), calls(Maximum), micros(Maximum),
+           calls(Copy), micros(Copy),
+           (unsigned long long)st.limits[0], (unsigned long long)st.limits[1],
+           (unsigned long long)st.limits[2], (unsigned long long)st.limits[3],
+           (unsigned long long)st.limits[4], (unsigned long long)st.limits[5],
+           (unsigned long long)st.limits[6], (unsigned long long)st.limits[7],
+           calls(Wake), micros(Wake), calls(TimedOut), micros(TimedOut),
+           st.longest_call, (unsigned long long)st.longest_ns / 1000);
+      // One bounded record after release. No port names, payloads or
+      // per-message logging in the IPC critical section.
+      auto& a = st.arrivals;
+      std::sort(a.slots, a.slots + 24, [](const Delivery& x, const Delivery& y) {
+        return x.total() > y.total();
+      });
+      char summary[304]{};
+      size_t used = 0;
+      for (auto& d : a.slots) {
+        if (!d.count) continue;
+        int n = snprintf(summary + used, sizeof summary - used, " %d/%u/%u/%llu/%llu",
+                         d.sender, d.id, d.count, (unsigned long long)d.before / 1000,
+                         (unsigned long long)d.after / 1000);
+        if (n > 0 && size_t(n) < sizeof summary - used) {
+          used += n;
+        } else {
+          summary[used] = 0;
+          a.missing += d.count;
+          a.missing_ns += d.total();
+        }
+      }
+      logf("macOS drag IPC pid %d down %llu first %llu up %llu guest %d other %u/%llu%s",
+           getpid(), (unsigned long long)drag.down, (unsigned long long)drag.first,
+           (unsigned long long)now, proc::self_pid(), a.missing,
+           (unsigned long long)a.missing_ns / 1000, summary);
+    }
+  }
+  drag = {};
+}
+
+// A relative scroll is a separate event on the current mouse service.
+// The desktop queue uses signed 16.16 axes even with a double-precision
+// absolute pointer. See the synthetic serialization in hid_report_probe.c.
+struct HidWheelReport {
+  HidEventHeader header;
+  uint32_t size, type, options, depth_reserved;
+  int32_t x, y, z;
+} __attribute__((packed));
+static_assert(sizeof(HidWheelReport) == 56);
+
 void pointer_from_host(HidService& service, const hostlink::Input& in) {
-  uint32_t buttons;
-  if (in.kind == hostlink::Input::kDisconnected) {
-    if (in.source != g_pointer.source || !g_pointer.buttons) return;
-    buttons = 0;
+  const bool disconnected = in.kind == hostlink::Input::kDisconnected;
+  uint32_t buttons = 0;
+  if (disconnected) {
+    if (in.source != g_pointer.source) return;
+    if (!g_pointer.buttons) { g_pointer = {}; return; }
   } else {
     if (g_pointer.buttons && g_pointer.source != in.source) return;
     if (!(in.x >= 0 && in.x <= 1 && in.y >= 0 && in.y <= 1)) return;
+    // Scroll packets never own a button transition or release a drag.
+    if (in.b && (in.a & 7) != g_pointer.buttons) return;
+    if (g_pointer.source != in.source) g_pointer = {};
     g_pointer.source = in.source;
     g_pointer.x = in.x;
     g_pointer.y = in.y;
     buttons = in.a & 7;
   }
-  g_pointer.buttons = buttons;
-  struct {
-    HidEventHeader header;
-    HidPointerEventData event;
-  } __attribute__((packed)) report{};
-  report.header.timestamp = mach_time_of(0);
+  const uint32_t changed = g_pointer.buttons ^ buttons;
+  if (changed & buttons) note_display_input(service);
+  HidPointerReport report{};
+  const uint64_t now = mach_time_of(0);
+  report.header.timestamp = now;
   report.header.sender = g_nodes[service.node].id;
   report.header.options = kHidOptAbsolute;
   report.header.event_count = 1;
@@ -1503,7 +2156,46 @@ void pointer_from_host(HidService& service, const hostlink::Input& in) {
   report.event.x = g_pointer.x;
   report.event.y = g_pointer.y;
   report.event.buttons = buttons;
-  hid_enqueue(service, &report, sizeof report);
+  uint32_t bytes = offsetof(HidPointerReport, children);
+  for (unsigned i = 0; i < 3; ++i) {
+    const unsigned bit = 1u << i;
+    // Absolute input: WindowServer counts a button child as a click.
+    // Report releases through the parent mask to avoid counting twice.
+    if (!(changed & buttons & bit)) continue;
+    // Queue format: each child has its own header and subtree count.
+    auto& child = report.children[report.header.event_count - 1];
+    child.header = report.header;
+    child.header.event_count = 1;
+    child.button.size = sizeof child.button;
+    child.button.type = 2;  // kIOHIDEventTypeButton
+    child.button.depth = 1;
+    child.button.options = kHidOptAbsolute;
+    child.button.buttons = buttons;
+    child.button.pressure = 0x10000;
+    child.button.number = i + 1;
+    child.button.state = 1;
+    child.button.clicks = 1;
+    ++report.header.event_count;
+    bytes += sizeof child;
+  }
+  g_pointer.buttons = buttons;
+  if (disconnected) g_pointer = {};
+  uint32_t pending = 0;
+  const bool trace = drag_timing() && (buttons || changed);
+  const bool sent = hid_enqueue(service, &report, bytes, trace ? &pending : nullptr);
+  if (sent && (changed & buttons)) proc::desktop_action();
+  if (trace) drag_input(buttons, changed, pending, sent, disconnected);
+  if (sent && !disconnected && in.b) {
+    HidWheelReport wheel{};
+    wheel.header.timestamp = mach_time_of(0);
+    wheel.header.sender = report.header.sender;
+    wheel.header.event_count = 1;
+    wheel.size = sizeof wheel - sizeof wheel.header;
+    wheel.type = 6;  // kIOHIDEventTypeScroll
+    wheel.x = static_cast<int16_t>(in.b) * 256;
+    wheel.y = static_cast<int16_t>(in.b >> 16) * 256;
+    hid_enqueue(service, &wheel, sizeof wheel, nullptr);
+  }
 }
 
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
@@ -1599,7 +2291,7 @@ void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down
   q.e.usage = static_cast<uint16_t>(usage);
   q.e.down = down;
   q.e.press_count = 1;
-  hid_enqueue(d, &q, sizeof q);
+  if (hid_enqueue(d, &q, sizeof q) && down && usage_page==7) proc::desktop_action();
 }
 
 // Keep each key with the panel connection that pressed it. A window close
@@ -1672,9 +2364,17 @@ uint64_t num_of(const Value& d, const char* key) {
   return v && v->t == Value::kNumber ? v->num : 0;
 }
 
-bool surface_props(const std::string& ser, iosurface::Props* p) {
+int32_t surface_props(const std::string& ser, iosurface::Props* p) {
   Value d;
-  if (!parse_matching(ser, &d) || d.t != Value::kDict) return false;
+  if (!parse_matching(ser, &d) || d.t != Value::kDict) return kIOReturnBadArgument;
+  // IOSurfaceAddress requests the caller's existing storage. Our allocator
+  // only creates new pages. Returning success here gives Core Image a blank
+  // source. Let it upload to an ordinary GPU surface instead. Never follow
+  // a guest address or substitute a one-time copy for a shared mapping.
+  if (const auto* address = d.get("IOSurfaceAddress")) {
+    if (address->t != Value::kNumber) return kIOReturnBadArgument;
+    if (address->num) return kIOReturnUnsupported;
+  }
   *p = {};
   p->width = num_of(d, "IOSurfaceWidth");
   p->height = num_of(d, "IOSurfaceHeight");
@@ -1699,7 +2399,7 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
       o.element_height = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementHeight"));
     }
   }
-  return true;
+  return 0;
 }
 
 }  // namespace
@@ -1709,8 +2409,9 @@ bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
   if (*raw) ++name;
   if (strncmp(name, "disk", 4) != 0) return false;
   load();
-  for (const Node& n : g_nodes) {
-    if (!published(static_cast<int>(n.id))) continue;
+  for (size_t index = 0; index < g_nodes.size(); ++index) {
+    if (!published(static_cast<int>(index))) continue;
+    const Node& n = g_nodes[index];
     // The media object: the node with the device number (drivers above it repeat the name).
     const Value* bsd = n.props.get("BSD Name");
     const Value* major = n.props.get("BSD Major");
@@ -1722,12 +2423,33 @@ bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
   return false;
 }
 
+void reap_clients() {
+  // No IPC call with the client lock held. A newer connection in the
+  // same port slot has a different token and cannot be detached here.
+  unsigned removed = 0;
+  for (auto key : g_clients.snapshot())
+    if (!ipc::io_client_alive(key) && g_clients.detach(key)) ++removed;
+#if defined(__OHOS__) && !defined(NDEBUG)
+  if (removed && getenv("MINE_TEST_PORT_LIFECYCLE")) {
+    static std::atomic<unsigned> total{};
+    unsigned old = total.fetch_add(removed, std::memory_order_relaxed);
+    if (!old || (old >> 6) != ((old + removed) >> 6))
+      ILOG(kLoad, "macOS IOKit detached pid=%d abandoned=%u", proc::self_pid(), old + removed);
+  }
+#else
+  (void)removed;
+#endif
+}
+
 uint64_t user_client_trap(const uint64_t* a) {
   load();
   uint64_t data = 0;
-  if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != Kobj::kIoConnect || data >= g_conns.size())
+  if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != Kobj::kIoConnect)
     return static_cast<uint32_t>(kIOReturnBadArgument);
-  const std::string& cls = g_nodes[g_conns[data].node].cls;
+  const auto client = g_clients.find(data);
+  if (!client || static_cast<size_t>(client->node) >= g_nodes.size())
+    return static_cast<uint32_t>(kIOReturnBadArgument);
+  const std::string& cls = g_nodes[client->node].cls;
   if (cls == "IOSurfaceRoot") return iosurface::trap(static_cast<uint32_t>(a[1]), a + 2);
   ILOG(kMissing, "IOConnectTrap %s index %llu", cls.c_str(), (unsigned long long)a[1]);
   return static_cast<uint32_t>(kIOReturnUnsupported);
@@ -1754,6 +2476,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   if (setup_disk::enabled() && macos_identity_observer &&
       !strcmp(macos_identity_observer, "diskimagesiod") && said_before(0xd1800000ull + rq.id) == false)
     ILOG(kLoad, "macOS setup disk daemon pid %d first IOKit request %d", proc::self_pid(), rq.id);
+  // Acquire exactly once per call, before parsing any payload. The
+  // close winner removes the entry before releasing its resources.
+  std::shared_ptr<Connection> client;
+  if (kind == Kobj::kIoConnect && !(rq.kobj_data & gpu::kEventPortTag)) {
+    client = rq.id == 2816 ? g_clients.detach(rq.kobj_data) : g_clients.find(rq.kobj_data);
+    if (client && static_cast<size_t>(client->node) >= g_nodes.size()) {
+      out.ret = kIOReturnBadArgument;
+      return true;
+    }
+  }
   Reader rd(rq);
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
@@ -1790,26 +2522,30 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2802: {  // io_iterator_next
-      int item = -1;
-      if (kind == Kobj::kIoIterator && rq.kobj_data < g_iters.size()) {
-        Iterator& it = g_iters[rq.kobj_data];
-        if (it.pos < it.items.size()) item = it.items[it.pos++];
-      }
+      const int item = kind == Kobj::kIoIterator ? ipc::io_iterator_next(rq.kobj_data) : -1;
       out.ports.push_back(object_port(item));
       return true;
     }
     case 2803:  // io_iterator_reset
-      if (kind == Kobj::kIoIterator && rq.kobj_data < g_iters.size()) g_iters[rq.kobj_data].pos = 0;
+      if (kind != Kobj::kIoIterator || !ipc::io_iterator_reset(rq.kobj_data))
+        out.ret = kIOReturnBadArgument;
       return true;
     case 2834:  // io_iterator_is_valid
-      out.u32(1);
+      out.u32(kind == Kobj::kIoIterator && ipc::io_iterator_valid(rq.kobj_data));
       return true;
     case 2844: case 2882: {  // io_service_match_property_table(_bin): does this entry match?
       if (!need_node()) return true;
       std::string ms = rq.id == 2844 ? rd.cstr() : rd.inband();
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
-      out.u32(matches(node, m) ? 1 : 0);
+      const bool match = matches(node, m);
+#ifndef NDEBUG
+      if (g_nodes[node].apfs_role && m.get("Content Hint") &&
+          !said_before(0x4441505200000000ull + uint64_t(node)*2 + match))
+        ILOG(kLoad, "macOS media probe pid=%d index=%u match=%d",
+             proc::self_pid(), g_nodes[node].apfs_index, int(match));
+#endif
+      out.u32(match ? 1 : 0);
       return true;
     }
     case 2873: case 2804: case 2880: case 2881: {
@@ -1835,6 +2571,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (parse_matching(ms, &m) && (type == "IOServiceFirstPublish" || type == "IOServicePublish" ||
                                      type == "IOServiceFirstMatch" || type == "IOServiceMatched"))
         found = match_all(m);
+#ifndef NDEBUG
+      if (const auto* provider = m.get("IOProviderClass"); provider && provider->s == "IOMedia")
+        ILOG(kLoad, "macOS media notification %.64s count=%zu", type.c_str(), found.size());
+#endif
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
       out.ports.push_back(iterator_port(found));
       return true;
@@ -1883,7 +2623,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2826: {  // io_registry_entry_get_path(plane)
       if (!need_node()) return true;
-      std::string p = path_of(node, rd.cstr());
+      const std::string plane = rd.cstr();
+      if (!(g_nodes[node].planes & plane_bit(plane))) { out.ret = kIOReturnNotFound; return true; }
+      std::string p = path_of(node, plane);
       out.cstr(p.c_str(), p.size() + 1);
       return true;
     }
@@ -1899,23 +2641,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // child / parent iterator (plane), create_iterator(plane, options), registry_create_iterator
       std::string plane = rd.cstr();
       int bit = plane_bit(plane);
-      std::vector<int> items;
-      if (rq.id == 2813 && node >= 0) items = children_in(node, bit);
-      if (rq.id == 2814 && node >= 0 && g_nodes[node].parent >= 0) items.push_back(g_nodes[node].parent);
-      if (rq.id == 2833 || rq.id == 2806) {
-        uint32_t options = rd.u32();
-        int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
-        if (start >= 0) {
-          std::vector<int> stack = children_in(start, bit);
-          while (!stack.empty()) {
-            int c = stack.front();
-            stack.erase(stack.begin());
-            items.push_back(c);
-            if (options & 1)
-              for (int k : children_in(c, bit)) stack.push_back(k);
-          }
-        }
-      }
+      const uint32_t options = rq.id == 2813 ? 0u : rq.id == 2814 ? 2u : rd.u32();
+      const int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
+      auto items = registry_items(start, bit, options);
+#ifndef NDEBUG
+      if (start >= 0 && g_nodes[start].apfs_role && (options & 2) &&
+          !said_before(0x4441504100000000ull + uint64_t(start) * 8 + (options & 3)))
+        ILOG(kLoad, "macOS media parents %s options=%u count=%zu", g_nodes[start].name.c_str(), options, items.size());
+#endif
       out.ports.push_back(iterator_port(items));
       return true;
     }
@@ -2011,12 +2744,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2863: {  // io_connect_map_memory_into_task(memory_type, task, address, size, flags)
-      if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size() || rd.u32() != 0) {
+      if (!client || rd.u32() != 0) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      Connection& connection = g_conns[rq.kobj_data];
+      Connection& connection = *client;
       if (g_nodes[connection.node].cls == "IOHIDSystem") {
+        std::lock_guard guard(connection.resources);
         if (connection.type != 0 || !connection.hid_memory) {
           out.ret = static_cast<int32_t>(0xe00002cd);  // kIOReturnNotOpen
           return true;
@@ -2031,7 +2765,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       // The event queue.
       std::lock_guard<std::mutex> hold(g_hid_lock);
-      HidService* h = hid_service(g_conns[rq.kobj_data].node);
+      HidService* h = hid_service(client->node);
       if (!h->queue) {
         uint64_t addr = 0;
         if (vm::map_anon(&addr, kHidQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
@@ -2050,10 +2784,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2864:  // io_connect_unmap_memory_from_task: the queue stays (one client, one mapping)
       return true;
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
-      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-          conforms(g_nodes[g_conns[rq.kobj_data].node], "IOHIDEventService")) {
+      if (client &&
+          conforms(g_nodes[client->node], "IOHIDEventService")) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        HidService* h = hid_service(g_conns[rq.kobj_data].node);
+        HidService* h = hid_service(client->node);
         h->notify_port = rq.nports ? rq.ports[0] : 0;
         if (loader::macos_profile())
           ILOG(kLoad, "macOS HID %s: notification port %#x", g_nodes[h->node].name.c_str(), h->notify_port);
@@ -2062,23 +2796,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
       // set_properties, connect_set_properties,
       // service_close, wait_quiet(_with_options), acknowledge_notification
-      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-          conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass))
-        gpu::close(g_conns[rq.kobj_data].type);
-      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) {
-        Connection& connection = g_conns[rq.kobj_data];
-        if (connection.timesync_wake_port) {
-          ipc::port_deallocate(connection.timesync_wake_port);
-          connection.timesync_wake_port = 0;
-          connection.timesync_processes.clear();
-        }
-        if (connection.hid_memory) {
-          vm::deallocate(connection.hid_memory, vm::round_up(sizeof(LegacyHidMemory)));
-          connection.hid_memory = 0;
-          connection.hid_events_enabled = false;
-          connection.hid_cursor_enabled = false;
-        }
-      }
       if (rq.id == 2828 || rq.id == 2821) out.u32(0);  // result
       return true;
     case 2831:  // io_service_get_busy_state
@@ -2113,7 +2830,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      g_conns.push_back({node, type});
       if (conforms(g_nodes[node], "IOHIDEventService")) {
         if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
         std::lock_guard<std::mutex> hold(g_hid_lock);
@@ -2121,7 +2837,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
       }
-      out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, g_conns.size() - 1));
+      uint64_t handle;
+      bool sweep;
+      const uint32_t port = ipc::io_client_port(&handle, &sweep);
+      if (sweep) reap_clients();
+      if (!port || !g_clients.add(handle, node, type)) {
+        if (port) ipc::port_deallocate(port);
+        if (conforms(g_nodes[node], gpu::kServiceClass)) gpu::close(type);
+        out.ret = kIOReturnNoMemory;
+        return true;
+      }
+      out.ports.push_back(port);
       out.u32(0);  // result
       return true;
     }
@@ -2129,28 +2855,28 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // The GPU bundle asks its own connection whether a port it was handed is a shared
       // event's port of the accelerator's, before it calls on it.
       uint64_t data = 0;
-      const bool ours = kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-                        g_conns[rq.kobj_data].type == gpu::kBundleClient &&
-                        conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass);
+      const bool ours = client &&
+                        client->type == gpu::kBundleClient &&
+                        conforms(g_nodes[client->node], gpu::kServiceClass);
       if (!ours || !rq.nports || ipc::kobject_of(rq.ports[0], &data) != Kobj::kIoConnect ||
           !(data & gpu::kEventPortTag))
         out.ret = kIOReturnBadArgument;
       return true;
     }
     case 2817: {  // io_connect_get_service
-      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size())
-        out.ports.push_back(object_port(g_conns[rq.kobj_data].node));
+      if (client)
+        out.ports.push_back(object_port(client->node));
       else out.ret = kIOReturnBadArgument;
       return true;
     }
     case 2865: case 2866: {  // io_connect_method, io_connect_async_method
       // The GPU bundle's calls are every frame's: in the log only with the traps.
       const bool event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag);
-      const bool gpu_call = (event_port || (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-                                            g_conns[rq.kobj_data].type == gpu::kBundleClient &&
-                                            conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass))) &&
+      const bool gpu_call = (event_port || (client &&
+                                            client->type == gpu::kBundleClient &&
+                                            conforms(g_nodes[client->node], gpu::kServiceClass))) &&
                             !log_on(Log::kTrap);
-      if (kind != Kobj::kIoConnect || (!event_port && rq.kobj_data >= g_conns.size())) {
+      if (!event_port && !client) {
         out.ret = kIOReturnBadArgument;
         return true;
       }
@@ -2192,7 +2918,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(0);  // ool_output_size
         return true;
       }
-      Connection& cn = g_conns[rq.kobj_data];
+      Connection& cn = *client;
       const std::string& cls = g_nodes[cn.node].cls;
       if (setup_drive >= 0 && cn.node == setup_drive)
         ILOG(kLoad, "macOS setup disk service pid %d selector %u in %zu/%zu out %u/%u",
@@ -2203,14 +2929,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
              (unsigned long long)ool_out);
         if (selector == 0 && cn.type == 0 && !async && scalars.empty() && !scalar_out &&
             inband_out == 12 && !ool_out && setup_drive >= 0) {
-          const int err = setup_disk::attach(inband);
-          ILOG(kLoad, "macOS setup disk attach result %d", err);
+          uint32_t created = 0;
+          const int err = setup_disk::attach(inband, created);
+          ILOG(kLoad, "macOS setup disk attach result %d created=%u", err, created);
           if (err) {
             out.ret = err == EBUSY ? static_cast<int32_t>(0xe00002d5) : kIOReturnUnsupported;
             return true;
           }
           uint8_t result[12] = {};
           memcpy(result, &g_nodes[setup_drive].id, 8);
+          memcpy(result + 8, &created, 4);
           out.inband(result, sizeof result);
           out.u32(0);
           out.u64(0);
@@ -2238,12 +2966,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
       if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
-        // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
+        // volume role (APFS_VOL_ROLE_*, u16) by 0-based APFS volume index
         uint32_t idx;
         memcpy(&idx, inband.data(), 4);
-        static const uint16_t kRoles[] = {0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140};
-        if (idx >= 7) { out.ret = kIOReturnNotFound; return true; }
-        memcpy(obytes.data(), &kRoles[idx], 2);
+        uint16_t role;
+        if (loader::macos_profile()) {
+          if (!macos_volume_role(g_nodes[cn.node], idx, &role)) { out.ret = kIOReturnNotFound; return true; }
+        } else {
+          static const uint16_t kRoles[] = {0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140};
+          if (idx >= 7) { out.ret = kIOReturnNotFound; return true; }
+          role = kRoles[idx];
+        }
+        memcpy(obytes.data(), &role, sizeof role);
       } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
         std::vector<uint8_t> so;
         int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
@@ -2271,10 +3005,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         ILOG(kMissing, "IOSurface async method %u: accepted", selector);
       } else if (cls == "IOSurfaceRoot") {
         iosurface::Props props;
-        bool have = selector == 0 && surface_props(inband, &props);
-        if (selector == 0 && !have) { out.ret = kIOReturnBadArgument; return true; }
+        if (selector == 0) {
+          out.ret = surface_props(inband, &props);
+          if (out.ret) return true;
+        }
         std::vector<uint8_t> so;
-        int32_t r = iosurface::method(selector, scalars, inband, have ? &props : nullptr, oscal, so);
+        int32_t r = iosurface::method(selector, scalars, inband, selector == 0 ? &props : nullptr, oscal, so);
+#if defined(__OHOS__) && !defined(NDEBUG)
+        static const bool trace_layers = getenv("MINE_TEST_PANEL_LAYERS") != nullptr;
+        if (trace_layers && r && !said_before(0x701000000ULL + selector))
+          ILOG(kLoad, "macOS layer unsupported pid=%d selector=%u in=%zu/%zu out=%zu/%u kr=%#x",
+               getpid(), selector, scalars.size(), inband.size(), oscal.size(), inband_out, unsigned(r));
+#endif
         if (r) {
           if (!frame_call) ILOG(kMissing, "IOSurface method %u -> %#x", selector, r);
           out.ret = r;
@@ -2287,9 +3029,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
       } else if (cls == "IOMobileFramebufferShim") {
         const bool macos = loader::macos_profile();
-        const uint32_t width = macos ? kMacPanelWidth : kPanelWidth;
-        const uint32_t height = macos ? kMacPanelHeight : kPanelHeight;
-        const uint32_t ppi = macos ? kMacPanelPpi : kPanelPpi;
+        const bool small = macos && getenv("MINE_MACOS_PANEL_SMALL");
+        const uint32_t width = macos ? (small ? 1536 : kMacPanelWidth) : kPanelWidth;
+        const uint32_t height = macos ? (small ? 1024 : kMacPanelHeight) : kPanelHeight;
+        const uint32_t ppi = macos ? (small ? kMacPanelPpi * 4 / 5 : kMacPanelPpi) : kPanelPpi;
         if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
           oscal[0] = width;
           oscal[1] = height;
@@ -2305,8 +3048,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
           oscal[0] = g_panel_on;
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
-          static uint32_t swap_id = 0;
+          static std::atomic<uint32_t> swap_id{0};
           oscal[0] = ++swap_id;
+          if (macos && drag_timing() && g_timeline.active.load()) {
+            const auto now = drag_meter::nanos(CLOCK_MONOTONIC);
+            const auto cpu = drag_meter::main_cpu(getpid());
+            g_timeline.begin(oscal[0], now, cpu, drag_meter::ClientWork::sample(gpu::client_times()));
+          }
         } else if (selector == 5 && inband.size() >= 0xac) {  // SwapEnd(swap state)
           uint32_t ids[5];
           memcpy(ids, inband.data() + 0x98, sizeof ids);
@@ -2330,9 +3078,61 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           Swap swap;
           swap.id = ids[0];
           if (macos) {
-            // macOS updates the cursor on layer 1, often without a new primary frame.
-            // Keep the previous scanout when only the cursor layer changes.
+            // A secondary surface can be a small cursor or the full desktop
+            // covering a separate YUV plane. Never promote a cursor to the screen.
             swap.surface = ids[1];
+#if defined(__OHOS__)
+            if (!ids[1] && ids[3] && !ids[4] && inband.size() >= 0x13c) {
+              swap.movie.id = ids[3];
+              swap.movie.width = width;
+              swap.movie.height = height;
+              memcpy(swap.movie.src, inband.data() + 0xcc, sizeof swap.movie.src);
+              memcpy(swap.movie.dst, inband.data() + 0x12c, sizeof swap.movie.dst);
+            }
+            if (!ids[1] && ids[2] && !ids[4] && inband.size() >= 0x12c) {
+              // A cursor can use this slot too. Check destination geometry
+              // before mapping it, then check its actual storage.
+              uint32_t rect[4];
+              memcpy(rect, inband.data() + 0x11c, sizeof rect);
+              if (!rect[0] && !rect[1] && rect[2] == width && rect[3] == height) {
+                iosurface::Props props{};
+                void* base = nullptr;
+                if (iosurface::hold(ids[2], &props, &base)) {
+                  if (props.width == width && props.height == height && props.bytes_per_element == 4 &&
+                      props.plane_count <= 1) {
+                    swap.surface = ids[2];
+                    swap.update_desktop = true;
+                  }
+                  iosurface::unhold(ids[2]);
+                }
+              }
+            }
+#endif
+#if defined(__OHOS__) && !defined(NDEBUG)
+            static const bool layers = getenv("MINE_TEST_PANEL_LAYERS") != nullptr;
+            if (layers) {
+              static std::atomic<unsigned> primary{0}, secondary{0}, empty{0};
+              // The rectangles immediately after the layer IDs. Do not log
+              // frame bytes, port names or any guest pointers.
+              if ((ids[3] || ids[4]) && (ids[2] || (ids[0] & 31) == 1) && inband.size() >= 0x160) {
+                char record[600]{};
+                size_t pos = 0;
+                for (size_t at = 0xac; at < 0x160 && pos + 24 < sizeof record; at += 4) {
+                  uint32_t v;
+                  memcpy(&v, inband.data() + at, 4);
+                  if (v) pos += snprintf(record + pos, sizeof record - pos, " %zx=%x", at, v);
+                }
+                ILOG(kLoad, "macOS layer bounds seq=%u chosen=%u%s", ids[0], swap.surface, record);
+              }
+              if (ids[1]) ++primary;
+              else if (ids[2] || ids[3] || ids[4]) ++secondary;
+              else ++empty;
+              if ((ids[0] & 7) == 0 || ids[3] || ids[4])
+                ILOG(kLoad, "macOS layer swap pid=%d seq=%u ids=%u/%u/%u/%u totals=%u/%u/%u",
+                     getpid(), ids[0], ids[1], ids[2], ids[3], ids[4],
+                     primary.load(), secondary.load(), empty.load());
+            }
+#endif
             if (log_on(Log::kFrames) && (ids[0] <= 4 || ids[0] % 240 == 0))
               logf("macOS layers swap %u primary %u cursor %u extra %u %u", ids[0], ids[1], ids[2], ids[3], ids[4]);
           } else {
@@ -2390,6 +3190,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // hang waiting for the next wake instead of activating immediately.
         oscal[0] = 1;
       } else if (cls == "IOTimeSyncDaemonService" && cn.type == 42) {
+        std::lock_guard guard(cn.resources);
         if (selector != 0) { out.ret = kIOReturnUnsupported; return true; }
         if (!inband.empty() || inband_out || ool_out) {
           out.ret = kIOReturnBadArgument;
@@ -2426,6 +3227,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
         }
       } else if (cls == "IOHIDSystem" && cn.type == 0) {
+        std::lock_guard guard(cn.resources);
         if (selector > 2) { out.ret = kIOReturnUnsupported; return true; }
         if (scalars.size() != 1 || scalar_out || inband_out || !inband.empty()) {
           out.ret = kIOReturnBadArgument;

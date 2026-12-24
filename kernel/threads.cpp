@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "threads.h"
+#include "loader.h"
+#include "proc.h"
 
 #include <linux/futex.h>
 #include <pthread.h>
@@ -13,6 +15,7 @@
 #include <climits>
 #include <cstring>
 #include <ctime>
+#include <cstdlib>
 
 #include "darwin.h"
 #include "log.h"
@@ -23,6 +26,7 @@
 #include "kevent.h"
 
 
+namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::threads {
 
 Registration g_reg;
@@ -39,15 +43,44 @@ struct Start {
   uint32_t port;
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
+  bool suspended = false;
+  bool publish_port = false;
 };
-void park_until_request(Worker* w);
+bool park_until_request(Worker* w);
+void exit_worker(Worker* w, bool reuse, GuestRegs* r);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 
+// Only the handoff is bounded, not the lifetime of a pthread. A child of
+// fork can reclaim inherited slots because no other parent thread survives.
+// After an in-place exec a pending starter still owns its slot until copied.
+struct StartSlot {
+  std::atomic<pid_t> owner{0};
+  std::atomic<int> published{0};
+  Start value;
+};
+StartSlot g_starts[kWorkqueueMaxThreads];
+
+StartSlot* claim_start(const Start& start) {
+  const pid_t me = getpid();
+  for (auto& slot : g_starts) {
+    pid_t old = slot.owner.load(std::memory_order_relaxed);
+    if (old == me || !slot.owner.compare_exchange_strong(old, me, std::memory_order_acquire)) continue;
+    if (start.publish_port) slot.published.store(0, std::memory_order_relaxed);
+    slot.value = start;
+    return &slot;
+  }
+  return nullptr;
+}
+
 void* host_thread_main(void* arg) {
-  Start s = *static_cast<Start*>(arg);
-  delete static_cast<Start*>(arg);
+  auto* slot = static_cast<StartSlot*>(arg);
+  Start s = slot->value;
+  if (!s.publish_port) slot->owner.store(0, std::memory_order_release);
   ThreadHost* th = thread_prepare();
-  th->thread_port = s.port;
+  if (s.suspended) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  // An immediate thread_info must see both the port and its guest TSD.
+  if (s.publish_port) th->tsd = s.regs.x18;
+  __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
   // XNU writes the thread's port into its TSD slot along with the TSD base.
   auto set_port_slot = [&](const GuestRegs& r) {
@@ -55,17 +88,48 @@ void* host_thread_main(void* arg) {
   };
   if (s.worker) {
     // A new workqueue thread: build its upcall here, where waiting is allowed.
-    bool first = true;
     while (!wq_start_regs(s.worker, s.kevent_flags, &s.regs)) {
-      park_until_request(s.worker);
-      first = false;
+      if (!park_until_request(s.worker)) {
+        exit_worker(s.worker, false, &s.regs);
+        break;
+      }
       s.kevent_flags = 0;
     }
-    (void)first;
   }
-  th->tsd = s.regs.x18;
+  if (!s.publish_port) th->tsd = s.regs.x18;
   set_port_slot(s.regs);
+  if (s.publish_port) {
+    // The creator can immediately resume this port. Publish the initial
+    // hold first. A resume before park consumes it without losing a wake.
+    slot->published.store(1, std::memory_order_release);
+    futex(&slot->published, FUTEX_WAKE_PRIVATE, 1);
+    if (s.suspended) stop_if_suspended(th, nullptr);
+  }
   idroid_enter_guest_regs(&s.regs.x[0]);
+}
+
+// pthread_create publishes the initialized record to the new thread.
+// Darwin callers may query a new pthread as soon as creation returns.
+// Keep its slot on the creator until the port is live. Workqueue and
+// raw Mach starts keep their asynchronous handoff on the child.
+int launch_thread(const Start& start) {
+  auto* slot = claim_start(start);
+  if (!slot) return EAGAIN;
+  pthread_attr_t attr;
+  int err = pthread_attr_init(&attr);
+  if (!err) {
+    err = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (!err) err = pthread_attr_setstacksize(&attr, 64 * 1024);
+    pthread_t t;
+    if (!err) err = create_host_thread(&t, &attr, host_thread_main, slot);
+    pthread_attr_destroy(&attr);
+  }
+  if (!err && start.publish_port) {
+    while (!slot->published.load(std::memory_order_acquire))
+      futex(&slot->published, FUTEX_WAIT_PRIVATE, 0);
+  }
+  if (err || start.publish_port) slot->owner.store(0, std::memory_order_release);
+  return err;
 }
 
 // ---- workqueue ------------------------------------------------------------------
@@ -92,6 +156,7 @@ struct Worker {
   Worker* next_idle = nullptr;
   uint64_t serving_wl = 0;
   bool constrained = false;  // counted in g_constrained while it runs its request
+  bool active = false;       // serving an assigned request, under g_wq_lock
 };
 
 Lock g_wq_lock;
@@ -106,6 +171,7 @@ int g_nworkers = 0;
 // item that keeps re-queueing itself while others block starts a thread each time.
 constexpr int kMaxConstrained = 64;
 int g_constrained = 0;
+unsigned g_narrow_calls = 0, g_narrow_yes = 0;
 constexpr int kMaxPending = 1024;
 Request g_pending[kMaxPending];
 int g_npending = 0;
@@ -114,14 +180,136 @@ bool is_constrained(const Request& rq) {
   return !(rq.upcall_flags & (0x00010000 /*OVERCOMMIT*/ | kFlagKevent | kFlagWorkloop | kFlagManager));
 }
 
-uint32_t upcall_from_priority(uint64_t pp) {
-  uint32_t qos_bits = static_cast<uint32_t>((pp >> 8) & 0x3fff);
-  uint32_t qos = qos_bits ? static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1 : 4;  // default
+// Work handed straight from one cooperative worker to another can circulate
+// across threads. Measure re-requests per process, independently of thread
+// reuse. Never postpone the first request or a kevent handoff.
+struct CoopBurst {
+  uint64_t last = 0;
+  unsigned score = 0;
+  uint64_t window = 0;
+  unsigned chain = 0;
+  bool sustained = false;
+  uint64_t sustained_since = 0;
+  // A short burst still gets the original 3 ms pacing. Only back off
+  // once peer traffic has persisted for seconds. Keep the existing
+  // per-call maximum, including any reservations by concurrent workers.
+  unsigned interval(uint64_t now) const {
+    const uint64_t elapsed = now - sustained_since;
+    return elapsed >= 20000000000ull ? 12000000u :
+           elapsed >= 5000000000ull ? 6000000u : 3000000u;
+  }
+  uint64_t next_slot = 0;
+  unsigned kept = 0;
+  // Only a service can become sustained. A busy LIFO pool may leave its
+  // older workers untouched just long enough to retire and recreate them
+  // on each burst. Keep a bounded reserve while the service is still hot.
+  bool keep_warm(int count, uint64_t now) {
+    if (!sustained || count > 10 || count < 2 || now - last >= 100000000) return false;
+    ++kept;
+    return true;
+  }
+  // A single service can ask its own workers to wake one another forever.
+  // A normal incoming request must not pay for peer traffic or erase the
+  // rate history of concurrent peer requests. Decay after a genuine lull.
+  unsigned wait_ns(uint64_t now, bool peer, bool service, unsigned qos) {
+    if (now-last > 100000000) {
+      chain=0;
+      next_slot=0;
+      sustained_since=0;
+      sustained=false;
+    }
+    if (!peer || qos>4) return 0;
+    const auto base = admit_later(now) ? 500000u : 0u;
+    if (!service) return base;
+    if (!sustained) {
+      if (!chain || now-window>2000000000) {
+        window=now;
+        chain=0;
+      }
+      sustained=++chain>=1024;
+      if (sustained) sustained_since=now;
+    }
+    if (!sustained) return base;
+    // Multiple workers can overlap individual sleeps. Bound the process
+    // handoff rate too, without delaying an external/interactive wake.
+    const uint64_t earliest = next_slot > now ? next_slot : now;
+    const uint64_t ceiling = now + 12000000;
+    const uint64_t reserved = earliest + interval(now);
+    next_slot = reserved < ceiling ? reserved : ceiling;
+    return unsigned(next_slot - now);
+  }
+  bool admit_later(uint64_t now) {
+    const auto gap = now-last;
+    last=now;
+    if (gap>20000000) score=0;
+    else if (gap<300000) { if (score<1024) ++score; }
+    else if (gap>3000000 && score) --score;
+    return score>=512;
+  }
+};
+// Called under g_wq_lock. Only count assigned cooperative work; idle
+// workers still carry the previous request. An in-flight peer can be
+// waiting on the submitting worker to finish a libdispatch handoff.
+template <class W>
+static unsigned handoff_delay(CoopBurst& burst, unsigned delay, W* const* pool,
+                              int count, uint32_t caller) {
+  if (delay < 3000000 || !caller) return delay;
+  for (int i=0; i<count; ++i) {
+    const W& peer = *pool[i];
+    if (!peer.active || peer.port == caller || !(peer.req.upcall_flags & 0x01000000)) continue;
+    // A reserved slot was not consumed. Do not leave it as debt for
+    // the next solitary worker, which retains the normal backoff.
+    burst.next_slot = 0;
+    // An already-running peer can be waiting for dispatch to finish
+    // submitting. Avoid a timed sleep while that peer is spinning.
+    return 0;
+  }
+  return delay;
+}
+CoopBurst g_coop;
+thread_local bool g_serving_coop;
+std::atomic<uint64_t> g_peer_activity{0};
+
+// Only the six requested QoS bits are a class. A scheduler priority
+// and an event-manager priority have a different representation.
+static unsigned requested_qos(uint64_t priority) {
+  if (priority & (0x20000000u | 0x02000000u)) return 0;
+  return static_cast<unsigned>(__builtin_ffs(int((priority >> 8) & 0x3fu)));
+}
+
+// Query only, under g_wq_lock. The current request must not count
+// against itself. Without host scheduler callbacks we use the scheduled
+// constrained set as an estimate of runnable and recently busy workers.
+// An idle worker's saved request is stale even if its priority is high.
+template<class W>
+static int narrow_at_qos(W* const* workers, int n, uint32_t port, unsigned qos, unsigned capacity) {
+  if (!qos || qos > 6 || !capacity) return -1;
+  bool valid = false;
+  unsigned peers = 0;
+  for (int i = 0; i < n; ++i) {
+    const W& w = *workers[i];
+    if (!w.active) continue;
+    const uint32_t flags = w.req.upcall_flags;
+    if (w.port == port) {
+      if (flags & 0x00010000u) return -1;
+      valid = true;
+    } else if (w.constrained && (flags & 0xfffu) >= qos) {
+      ++peers;
+    }
+  }
+  return valid ? int(peers >= capacity) : -1;
+}
+
+uint32_t upcall_from_priority(uint64_t pp, bool cooperative) {
+  const unsigned requested = requested_qos(pp);
+  uint32_t qos = requested ? requested : 4;
   uint32_t f = 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | (qos & 0xfff);
   if (pp & 0x80000000ull) f |= 0x00010000;  // OVERCOMMIT
   // The cooperative pool (Swift concurrency): the worker must come up marked as such,
   // or libdispatch drains the ordinary root queue of that QoS and the tasks never run.
-  if (pp & 0x08000000ull) f |= 0x01000000;  // _PTHREAD_PRIORITY_COOPERATIVE_FLAG -> WQ_FLAG_THREAD_COOPERATIVE
+  // WQOPS_QUEUE_REQTHREADS2 designates the cooperative pool even when
+  // libpthread omits the cooperative priority bit.
+  if (cooperative || (pp & 0x08000000ull)) f |= 0x01000000;
   return f;
 }
 
@@ -131,6 +319,7 @@ uint32_t upcall_from_priority(uint64_t pp) {
 // upcall finds nothing to deliver.
 bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64_t changes = 0,
              int nchanges = 0) {
+  g_serving_coop = (flags & 0x01000000) != 0;
   uint64_t self = w.stack_base + kWqStackSize + vm::kPage + kPthreadTOffset;
   GuestRegs r{};
   r.pc = g_reg.wqthread;
@@ -229,6 +418,7 @@ void start_worker(const Request& rq) {
   if (Worker* w = g_idle) {
     g_idle = w->next_idle;
     w->constrained = constrained;
+    w->active = true;
     w->req = rq;
     w->wake.store(1, std::memory_order_release);
     futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
@@ -240,18 +430,20 @@ void start_worker(const Request& rq) {
     logf("ikernel: workqueue: no worker available");
     return;
   }
-  auto* s = new Start{{}, w->port};
-  s->kevent_flags = rq.upcall_flags;
-  s->worker = w;
   w->constrained = constrained;
+  w->active = true;
   w->req = rq;
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  pthread_attr_setstacksize(&attr, 64 * 1024);
-  pthread_t t;
-  if (create_host_thread(&t, &attr, host_thread_main, s) != 0) logf("ikernel: workqueue: thread failed");
-  pthread_attr_destroy(&attr);
+  if (int err = launch_thread(Start{{}, w->port, rq.upcall_flags, w})) {
+    // new_worker appended the last entry under g_wq_lock.
+    g_workers[--g_nworkers] = nullptr;
+    if (constrained) --g_constrained;
+    ipc::kobject_destroy(w->port);
+    ipc::port_deallocate(w->port);
+    vm::deallocate(w->stack_base, kWqStackSize + vm::kPage + kPthreadTOffset + g_reg.pthread_size);
+    delete w;
+    logf("ikernel: workqueue: thread failed %d", err);
+    return;
+  }
   ILOG(kTrap, "  workq: new worker port %#x flags %#x", w->port, rq.upcall_flags);
 }
 
@@ -262,8 +454,16 @@ Worker* worker_of(uint32_t port) {
   return nullptr;
 }
 
-// Blocks until start_worker hands this worker a request (w->req).
-void park_until_request(Worker* w) {
+// Hand cleanup back to libpthread, including TSD destructors and
+// bsdthread_terminate. Even a worker with no first delivery needs setup.
+void exit_worker(Worker* w, bool reuse, GuestRegs* r) {
+  wq_regs(*w, 0x00040000 | 0x00004000 | 4, reuse, r);
+  r->x[5] = UINT32_MAX;  // WORKQ_EXIT_THREAD_NKEVENT (-1)
+  delete w;
+}
+
+// Return false only after removing the idle worker from both lists.
+bool park_until_request(Worker* w) {
   {
     Hold h(g_wq_lock);
     if (w->constrained) {
@@ -279,13 +479,47 @@ void park_until_request(Worker* w) {
       --g_npending;
       if (c) ++g_constrained;
       w->constrained = c;
-      return;
+      return true;
     }
+    w->active = false;
     w->wake.store(0);
     w->next_idle = g_idle;
     g_idle = w;
   }
-  while (w->wake.load(std::memory_order_acquire) == 0) futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+#if defined(__OHOS__)
+  // Keep one worker warm through short gaps. Hundreds of otherwise dormant
+  // desktop services should not each retain a worker for the entire boot.
+  const timespec idle{2, 0};
+  const auto* timeout = getenv("MINE_TEST_VIRTUAL_DISPLAY") ? &idle : nullptr;
+#else
+  const timespec* timeout = nullptr;
+#endif
+  unsigned lone_timeouts = 0;
+  while (!w->wake.load(std::memory_order_acquire)) {
+    if (futex(&w->wake, FUTEX_WAIT_PRIVATE, 0, timeout) != -1 || errno != ETIMEDOUT) continue;
+    Hold h(g_wq_lock);
+    // A concurrent handoff owns the worker even when the wait timed out.
+    if (w->wake.load(std::memory_order_acquire)) return true;
+    // Never leave a pending handoff without a worker. A new request after
+    // removal takes the same lock and creates a worker through start_worker.
+    if (!g_idle || (!g_idle->next_idle && (g_npending || ++lone_timeouts < 3))) continue;
+    if (g_coop.sustained) {
+      timespec now{};
+      if (!clock_gettime(CLOCK_MONOTONIC, &now) &&
+          g_coop.keep_warm(g_nworkers, uint64_t(now.tv_sec) * 1000000000 + now.tv_nsec)) continue;
+    }
+    Worker** link = &g_idle;
+    while (*link && *link != w) link = &(*link)->next_idle;
+    if (!*link) fatal("workqueue: missing idle worker");
+    int i = 0;
+    while (i < g_nworkers && g_workers[i] != w) ++i;
+    if (i == g_nworkers) fatal("workqueue: unregistered idle worker");
+    *link = w->next_idle;
+    g_workers[i] = g_workers[--g_nworkers];
+    g_workers[g_nworkers] = nullptr;
+    return false;
+  }
+  return true;
 }
 
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
@@ -319,7 +553,7 @@ void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     }
     w->serving_wl = 0;
     while (true) {
-      park_until_request(w);
+      if (!park_until_request(w)) { exit_worker(w, true, &r); break; }
       if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
     }
     restart(c, r);
@@ -335,13 +569,17 @@ void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     wq_regs(*w, 0, true, &ignored, changes, nchanges);
   }
   while (true) {
-    park_until_request(w);
+    if (!park_until_request(w)) { exit_worker(w, true, &r); break; }
     if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
   }
   restart(c, r);
 }
 
 }  // namespace
+
+uint64_t cooperative_service_activity() {
+  return g_peer_activity.load(std::memory_order_relaxed);
+}
 
 void workloop_request(uint64_t id, int32_t qos) {
   // Called with the kevent lock held; one request per idle workloop (it is marked as
@@ -358,16 +596,24 @@ void workloop_request(uint64_t id, int32_t qos) {
 void reset_after_fork() {
   new (&g_wq_lock) Lock();
   g_idle = nullptr;
+  g_coop = {};
+  g_peer_activity.store(0, std::memory_order_relaxed);
+  g_serving_coop = false;
   g_nworkers = 0;
   g_constrained = 0;
+  g_narrow_calls = g_narrow_yes = 0;
   g_npending = 0;
   g_kevent_requested[0].store(false);
   g_kevent_requested[1].store(false);
+  // The parent's event manager is absent from this new workqueue.
+  // A stale busy flag would suppress every subsequent manager request.
+  g_manager_busy.store(false);
   threads_retired_reset();
 }
 
 void kill_others() {
-  ILOG(kMissing, "execve: other threads of the old image are not stopped");
+  if (loader::macos_profile()) retire_previous_image_threads();
+  else ILOG(kMissing, "execve: other threads of the old image are not stopped");
 }
 
 void kevent_request(bool manager) {
@@ -381,20 +627,15 @@ void kevent_request(bool manager) {
                                : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
-void spawn(const GuestRegs& r, uint32_t port) {
-  auto* s = new Start{r, port};
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  pthread_attr_setstacksize(&attr, 64 * 1024);
-  pthread_t t;
-  create_host_thread(&t, &attr, host_thread_main, s);
-  pthread_attr_destroy(&attr);
+int spawn(const GuestRegs& r, uint32_t port) {
+  return launch_thread(Start{r, port});
 }
 
 // bsdthread_create(func, func_arg, stack, pthread, flags)
 trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   uint32_t flags = static_cast<uint32_t>(a[4]);
+  const bool publish_port = loader::macos_profile();
+  const bool suspended = publish_port && (flags & 0x20000000u);
   if (!(flags & 0x01000000)) return trap::Sys::fail(darwin::EINVAL_);  // PTHREAD_START_CUSTOM
   flags &= ~0x20000000u;                                               // SUSPENDED
   flags |= 0x10000000;                                                 // TSD_BASE_SET
@@ -404,6 +645,26 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x[0] = a[3];  // pthread_t
   r.x[1] = port;
   r.x[2] = a[0];  // func
+#if defined(__OHOS__) && defined(__aarch64__)
+  // Darwin 26 libpthread in the arm64e cache uses an authenticated
+  // pthread start routine. Plain arm64 clients supply a C function pointer.
+  // Adapt only the matching, unsigned callback in the new pthread record.
+  if (loader::arm64_application() && vm::range_in_guest(a[3], 0xa0)) {
+    auto* routine = reinterpret_cast<uint64_t*>(a[3] + 0x90);
+    const uint64_t fn = *routine;
+    static std::atomic<unsigned> samples;
+    if (samples.fetch_add(1, std::memory_order_relaxed) < 3)
+      ILOG(kLoad, "macOS pthread pid %d exact %d plain %d argument %d", proc::self_pid(),
+           fn == a[0], vm::in_guest(fn), routine[1] == a[1]);
+    // Resolve the owner of the entry point, not just the process ABI.
+    // Leave native library entries and unknown callbacks to libpthread.
+    if (fn == a[0] && routine[1] == a[1] && loader::application_text(fn)) {
+      uint64_t callback = fn;
+      asm volatile(".arch_extension pauth\n paciza %0" : "+r"(callback));
+      *routine = r.x[2] = callback;
+    }
+  }
+#endif
   r.x[3] = a[1];  // arg
   r.x[4] = a[2];  // stack
   r.x[5] = flags;
@@ -411,8 +672,14 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x18 = a[3] + g_reg.tsd_offset;
   // The port is in the new thread's TSD before the call returns: pthread_join reads it
   // to tell a running thread from an exited one.
-  *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = port;
-  spawn(r, port);
+  auto* port_slot = reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset);
+  *port_slot = port;
+  if (launch_thread(Start{r, port, 0, nullptr, suspended, publish_port})) {
+    *port_slot = 0;
+    ipc::kobject_destroy(port);
+    ipc::port_deallocate(port);
+    return trap::Sys::fail(darwin::EAGAIN_);
+  }
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
   return trap::Sys::ok(a[3]);
@@ -442,9 +709,44 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
   uint32_t op = static_cast<uint32_t>(a[0]);
   switch (op) {
     case 0x020:  // WQOPS_QUEUE_REQTHREADS(n = a[2], priority = a[3])
-    case 0x030: {
+    case 0x030: {  // WQOPS_QUEUE_REQTHREADS2
       int n = static_cast<int>(a[2]);
-      Request rq{upcall_from_priority(a[3])};
+      if (n <= 0 || n > 65535 || (loader::macos_profile() && !requested_qos(a[3])))
+        return trap::Sys::fail(darwin::EINVAL_);
+      const bool cooperative = op == 0x030;
+      if (cooperative && n > 1) return trap::Sys::fail(darwin::ENOTSUP_);
+      if (cooperative && (a[3] & 0x80000000ull)) return trap::Sys::fail(darwin::EINVAL_);
+      Request rq{upcall_from_priority(a[3],cooperative)};
+#if defined(__OHOS__)
+      if (cooperative && loader::macos_profile()) {
+        const bool service = !strncmp(g_exe_path, "/usr/libexec/", 13) && !trap::has_terminal();
+        unsigned ns;
+        {
+          Hold h(g_wq_lock);
+          timespec now{};
+          clock_gettime(CLOCK_MONOTONIC,&now);
+          ns = g_coop.wait_ns(uint64_t(now.tv_sec)*1000000000+now.tv_nsec,
+                              g_serving_coop,service,rq.upcall_flags & 0xfff);
+          if (service && g_serving_coop) {
+            static uint32_t requests, paced, overlap;
+            if (ns >= 3000000) {
+              ns = handoff_delay(g_coop, ns, g_workers, g_nworkers, c.th->thread_port);
+              if (!ns) ++overlap;
+              else { ++paced; g_peer_activity.store(g_coop.last, std::memory_order_relaxed); }
+
+            }
+            if (++requests >= 1024 && !(requests & (requests - 1)) && requests <= 524288)
+              ILOG(kLoad, "macOS cooperative service %s qos %u requests %u paced %u workers %d overlap %u kept %u interval_us %u",
+                   g_exe_path, rq.upcall_flags & 0xfff, requests, paced, g_nworkers, overlap, g_coop.kept,
+                   g_coop.sustained ? g_coop.interval(g_coop.last) / 1000 : 0);
+          }
+        }
+        if (ns) {
+          const timespec delay{0,static_cast<long>(ns)};
+          nanosleep(&delay,nullptr);
+        }
+      }
+#endif
       Hold h(g_wq_lock);
       for (int i = 0; i < n; ++i) start_worker(rq);
       return trap::Sys::ok();
@@ -462,8 +764,28 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
     case 0x080:  // SET_EVENT_MANAGER_PRIORITY
     case 0x400:  // SETUP_DISPATCH
       return trap::Sys::ok();
-    case 0x200:  // SHOULD_NARROW
-      return trap::Sys::ok(0);
+    case 0x200: { // WQOPS_SHOULD_NARROW, priority in arg2
+      if (!loader::macos_profile()) return trap::Sys::ok(0);
+      const auto qos = requested_qos(a[2]);
+      if (!qos) return trap::Sys::fail(darwin::EINVAL_);
+      static const unsigned capacity = [] {
+        const long n = sysconf(_SC_NPROCESSORS_ONLN);
+        return unsigned(n > 0 && n < kMaxConstrained ? n : kMaxConstrained);
+      }();
+      unsigned count, shrinks;
+      int decision;
+      {
+        Hold h(g_wq_lock);
+        decision = narrow_at_qos(g_workers, g_nworkers, c.th->thread_port, qos, capacity);
+        if (decision < 0) return trap::Sys::fail(darwin::EINVAL_);
+        count = ++g_narrow_calls;
+        shrinks = g_narrow_yes += unsigned(decision);
+      }
+      if (count == 1 || (count >= 1024 && !(count & (count - 1))) || (decision && shrinks == 1))
+        ILOG(kLoad, "macOS cooperative narrow %s calls %u yes %u capacity %u", g_exe_path,
+             count, shrinks, capacity);
+      return trap::Sys::ok(decision);
+    }
     default:
       ILOG(kMissing, "workq_kernreturn op %#x", op);
       return trap::Sys::fail(darwin::ENOTSUP_);

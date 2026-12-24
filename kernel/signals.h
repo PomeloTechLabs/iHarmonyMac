@@ -28,9 +28,10 @@ struct ThreadHost {
   uint64_t tmp_x16;     // +72: fast-svc scratch for guest x16 (entry.S / trampoline)
   alignas(16) uint64_t fast_q[64];  // +80: saved guest q0..q31 (512 bytes)
   alignas(16) ucontext_t fast_uc;   // +592: guest register frame for userspace fast svc
-  // Mach thread_suspend from another thread of the process (thread_suspend_port): the
+  // Mach thread_suspend within the process (thread_suspend_port): the
   // suspends outstanding, and whether the thread stands still for them, with the guest
   // registers it stands with. Futex words.
+  uint32_t exec_epoch;
   int32_t suspend_count;
   int32_t stopped;
   ucontext_t* stopped_uc;
@@ -55,6 +56,7 @@ ThreadHost* thread_prepare(bool disable_address_pac = true);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
+void retire_previous_image_threads();
 void threads_retired_reset();  // in a forked child
 ThreadHost* current_thread();  // valid inside the signal handler
 
@@ -70,6 +72,7 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 // call's guest registers and stops where the call returns to guest code, so it never stops
 // inside the kernel holding a lock.
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
+bool thread_port_live(uint32_t port);
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into

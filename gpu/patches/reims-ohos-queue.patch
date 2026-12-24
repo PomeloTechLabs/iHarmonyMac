@@ -1,0 +1,26 @@
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -5652,5 +5652,23 @@
+     /// The loop of a queue's service thread: take, then sleep, until the queue or the device ends.
+     fn queue_loop(&self, queue: &Arc<QueueShared>, poster: &CompletionPoster) {
++        // Each graphics queue owns a dedicated thread. Only the OHOS panel
++        // experiment opts in. Never change the submitter or guest threads.
++        #[cfg(target_env = "ohos")]
++        if std::env::var_os("MINE_PANEL_QUEUE_QOS").as_deref() == Some(std::ffi::OsStr::new("1")) {
++            #[link(name = "qos")]
++            unsafe extern "C" {
++                fn OH_QoS_SetThreadQoS(level: i32) -> i32;
++                fn OH_QoS_GetThreadQoS(level: *mut i32) -> i32;
++            }
++            const QOS_USER_INTERACTIVE: i32 = 5; // qos/qos.h, API 12
++            let mut actual = -1;
++            // SAFETY: both APIs operate on this dedicated thread and the
++            // getter writes one QoS_Level to valid storage.
++            let (set, get) = unsafe {
++                (OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE), OH_QoS_GetThreadQoS(&mut actual))
++            };
++            log::info!("OHOS panel queue QoS set={set} get={get} actual={actual}");
++        }
+         while !self.ending() && !queue.ended() {
+             if self.quiesced.load(Ordering::Acquire) {
+                 queue.wake.sleep_for(None, Some(Duration::from_millis(20)));

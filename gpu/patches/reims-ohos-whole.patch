@@ -1,0 +1,21 @@
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -2496,7 +2496,17 @@
+                 parts: None,
+-                whole: false,
++                // The short tail of a frame still uses the ordinary
++                // single-threaded walk. Avoid timed intermediate submits
++                // only for these small buffers. Leave the parallel deal,
++                // dependencies and ordered final commit unchanged.
++                whole: {
++                    static SHORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                    cfg!(target_env = "ohos") && ops.len() < DEAL_MIN_BYTES
++                        && self.deal_min_bytes() == DEAL_MIN_BYTES
++                        && *SHORT.get_or_init(|| std::env::var_os("MINE_PANEL_SHORT_WHOLE").as_deref()
++                            == Some(std::ffi::OsStr::new("1")))
++                },
+                 events: waits_at_begin,
+                 rate: Arc::clone(&rate),
+                 marks: Arc::clone(&marks),
+                 paced: true,
+             });

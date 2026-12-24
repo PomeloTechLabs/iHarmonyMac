@@ -1,0 +1,77 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1139,8 +1139,7 @@
+             let was = &mut base[chunk];
+             let at = chunk * CHUNK;
+             // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
+-            unsafe { read_chunk(self.home.as_ptr().add(at), &mut now) };
+-            if now == *was {
++            if !unsafe { read_changed(self.home.as_ptr().add(at), was, &mut now) } {
+                 continue;
+             }
+             for (i, (now, was)) in now.iter().zip(was.iter_mut()).enumerate() {
+@@ -1217,8 +1216,7 @@
+             let was = &mut base[chunk];
+             let at = chunk * CHUNK;
+             // SAFETY: the chunk lies in the copy's first bytes, the length of the pages.
+-            unsafe { read_chunk(self.copy.as_ptr().add(at), &mut gpu) };
+-            if gpu == *was {
++            if !unsafe { read_changed(self.copy.as_ptr().add(at), was, &mut gpu) } {
+                 continue;
+             }
+             // SAFETY: the chunk lies in the pages, mapped until the copy goes.
+@@ -1263,6 +1261,54 @@
+ unsafe fn read_chunk(from: *const u8, into: &mut [u64; WORDS]) {
+     // SAFETY: the caller's, and `into` is `CHUNK` bytes of the caller's own.
+     unsafe { std::ptr::copy_nonoverlapping(from, into.as_mut_ptr().cast::<u8>(), CHUNK) };
++}
++
++/// Compare every word without materializing unchanged pages. Use raw
++/// unaligned loads: home may have arbitrary alignment and may be updated
++/// independently. No borrow of shared bytes survives this check.
++///
++/// # Safety
++///
++/// `from` exposes CHUNK readable bytes, just as for read_chunk.
++#[cfg(target_env = "ohos")]
++#[inline]
++unsafe fn page_matches(from: *const u8, base: &[u64; WORDS]) -> bool {
++    // An OR reduction of the XORs preserves every difference, including
++    // repeated identical changes. Stop between 1 KiB groups on dirty pages.
++    for (part, words) in base.chunks_exact(128).enumerate() {
++        let mut delta = 0u64;
++        for (i, &word) in words.iter().enumerate() {
++            // SAFETY: each word lies entirely in the current chunk.
++            let ptr = unsafe { from.add((part * 128 + i) * 8) };
++            delta |= word ^ unsafe { ptr.cast::<u64>().read_unaligned() };
++        }
++        if delta != 0 {
++            return false;
++        }
++    }
++    true
++}
++
++/// A differing page still goes through the original snapshot and merge.
++/// Never apply changes from the comparison pass itself.
++///
++/// # Safety
++///
++/// `from` exposes CHUNK readable bytes.
++#[inline]
++unsafe fn read_changed(from: *const u8, base: &[u64; WORDS], into: &mut [u64; WORDS]) -> bool {
++    #[cfg(target_env = "ohos")]
++    {
++        static COMPARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let compare = *COMPARE.get_or_init(|| std::env::var_os("MINE_PANEL_SNAPSHOT_ALL").is_none());
++        // SAFETY: same bounds as read_chunk. The caller holds the base lock.
++        if compare && unsafe { page_matches(from, base) } {
++            return false;
++        }
++    }
++    // SAFETY: forwarded from caller.
++    unsafe { read_chunk(from, into) };
++    into != base
+ }
+ 
+ /// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`

@@ -176,15 +176,28 @@ void park(ThreadHost* th, ucontext_t* uc) {
   errno = saved;
 }
 
+// Guest exec replaces the mappings without a host exec. A worker blocked
+// in read() must never re-enter userspace on its old, now unmapped stack.
+std::atomic<uint32_t> image_epoch{1};
+inline void check_exec_epoch(ThreadHost* th) {
+  if (th->exec_epoch == image_epoch.load(std::memory_order_acquire)) return;
+  ILOG(kLoad, "macOS PTY retired thread on exec tid %d", th->host_tid);
+  if (gettid() == getpid()) { while (true) pause(); }
+  thread_retire();
+  pthread_exit(nullptr);
+}
+
 // The system call a thread is in: entered, and left (where it stops if suspended meanwhile).
 // call_state is 1 in a call, 2 once a suspender has taken the call's registers as the
 // thread's (the thread is then stopped without a signal, which would interrupt the call).
 inline void call_enter(ThreadHost* th, ucontext_t* uc) {
+  check_exec_epoch(th);
   th->in_call = uc;
   __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
 }
 
 inline void call_leave(ThreadHost* th, ucontext_t* uc) {
+  check_exec_epoch(th);
   int32_t was = __atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST);
   if (was == 2 || load(&th->suspend_count) > 0) park(th, uc);
   th->in_call = nullptr;
@@ -196,14 +209,24 @@ void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
   if (load(&th->suspend_count) > 0) park(th, uc);
 }
 
+bool thread_port_live(uint32_t port) {
+  // A retiring thread leaves the live table before publishing its block
+  // under this lock. Keep the block mapped until the lookup is finished.
+  RetiredHold hold;
+  return live_find(port) != nullptr;
+}
+
 int thread_suspend_port(uint32_t port) {
   ThreadHost* th = live_find(port);
   if (!th) {
     logf("ikernel: thread_suspend: no thread of port %#x", port);
     return 4;  // KERN_INVALID_ARGUMENT
   }
-  if (th == g_tls_th) return 4;  // suspending oneself: nothing would resume it here
   if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
+  // Like XNU thread_suspend, count a self-hold but never wait for self
+  // while servicing MIG. call_leave parks after the reply is posted
+  // and all IPC locks have been released. A racing resume cancels it.
+  if (th == g_tls_th) return 0;
   for (int tries = 0; tries < 500; ++tries) {
     if (load(&th->stopped)) return 0;
     int32_t in = 1;
@@ -241,6 +264,18 @@ int thread_info_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* co
     const uint64_t fields[3] = {static_cast<uint64_t>(tid), th->tsd, 0};
     memcpy(out, fields, sizeof fields);
     *count = 6;
+    return 0;
+  }
+  if (flavor == 10) {  // THREAD_SCHED_TIMESHARE_INFO, policy_timeshare_info
+    // BASIC_INFO reports POLICY_TIMESHARE. The guest currently models
+    // nice 0 with no priority depression or dynamic scheduling boosts.
+    // These are Mach priorities, not the host's scheduler parameters.
+    if (*count < 5) return 4;
+    constexpr uint32_t max_user = 63, base = 31;
+    const uint32_t fields[5] = {max_user, base, base, 0, 0};
+    if (live_find(port) != th || th->host_tid != tid) return 4;
+    memcpy(out, fields, sizeof fields);
+    *count = 5;
     return 0;
   }
   if (flavor != 3 || *count < 10) return 4;  // THREAD_BASIC_INFO
@@ -341,6 +376,11 @@ void thread_retire() {
   if (g_nretired < kMaxRetired) g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), static_cast<int32_t>(gettid())};
 }
 
+void retire_previous_image_threads() {
+  if (g_tls_th)
+    g_tls_th->exec_epoch = image_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
 void threads_retired_reset() {
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
@@ -375,6 +415,7 @@ ThreadHost* thread_prepare(bool disable_address_pac) {
   auto* th = reinterpret_cast<ThreadHost*>(base);
   memset(th, 0, offsetof(ThreadHost, fast_q));
   th->fast_uc.uc_mcontext.fault_address = 0;
+  th->exec_epoch = image_epoch.load(std::memory_order_acquire);
   th->magic = ThreadHost::kMagic;
   uint64_t x18;
   asm volatile("mov %0, x18" : "=r"(x18));
@@ -417,8 +458,12 @@ ThreadHost* current_thread() {
 
 void log_guest_frames(uint64_t fp) {
   // Frame-pointer walk through guest frames.
-  for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
-    uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
+  for (int i = 0; i < 32 && (fp & 7) == 0 && vm::range_in_guest(fp,16); ++i) {
+    // A damaged stack can point at a hole or straddle an unmapped page.
+    // Do not turn the original exception into a second fault in the reporter.
+    uint64_t pair[2];
+    if (copy_local(pair,reinterpret_cast<const void*>(fp),sizeof pair)!=sizeof pair) break;
+    const auto next=pair[0], ret=pair[1];
     logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
     if (next <= fp) break;
     fp = next;
@@ -461,13 +506,16 @@ void log_crash_messages() {
   const uint64_t base = loader::g_cache.base;
   uint32_t images[2];  // imagesOffset, imagesCount
   if (!base || !read_guest(base + 0x1c0, images, sizeof images) || images[1] > 20000) return;
+  constexpr size_t kCmdBuf = 1u << 16;
+  auto* cmds = static_cast<uint8_t*>(
+      mmap(nullptr, kCmdBuf, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (cmds == MAP_FAILED) return;
   for (uint32_t i = 0; i < images[1]; ++i) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
-    if (!read_guest(base + images[0] + i * sizeof info, &info, sizeof info)) return;
+    if (!read_guest(base + images[0] + i * sizeof info, &info, sizeof info)) break;
     uint32_t mh[8];  // mach_header_64: magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds
     if (!read_guest(info.address, mh, sizeof mh) || mh[0] != 0xfeedfacf || mh[5] > (1u << 20)) continue;
-    static uint8_t cmds[1u << 16];
-    const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
+    const uint32_t size = std::min<uint32_t>(mh[5], static_cast<uint32_t>(kCmdBuf));
     if (!read_guest(info.address + sizeof mh, cmds, size)) continue;
     for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
       uint32_t cmd, len;
@@ -497,9 +545,40 @@ void log_crash_messages() {
       at += len;
     }
   }
+  munmap(cmds, kCmdBuf);
 }
 
 namespace {
+
+// Fork-safe single-crasher serialization: packs host PID in the upper 32 bits
+// and crashing TID in the lower 32 bits so a forked child never inherits a
+// parent's crash claim, concurrent secondary faults never race log_crash_messages
+// or double-run proc::on_exit/ipc::task_destroy, and a re-entrant fault terminates.
+std::atomic<uint64_t> g_crash_owner{0};
+std::atomic<uint32_t> g_secondary_faults{0};
+
+int claim_crash_owner() {
+  const uint64_t pid = static_cast<uint32_t>(getpid());
+  const uint64_t tid = static_cast<uint32_t>(gettid());
+  const uint64_t mine = (pid << 32) | tid;
+  uint64_t cur = g_crash_owner.load(std::memory_order_acquire);
+  for (;;) {
+    if (cur == mine) return 2;  // re-entrant fault on the primary crashing thread
+    if ((cur >> 32) == pid && (cur & 0xffffffffu) != 0) return 1;  // secondary thread
+    if (g_crash_owner.compare_exchange_weak(cur, mine, std::memory_order_acq_rel)) {
+      g_secondary_faults.store(0, std::memory_order_relaxed);
+      return 0;  // primary crasher
+    }
+  }
+}
+
+[[noreturn]] void wait_for_primary_crash(int sig) {
+  timespec ts{0, 200000000};
+  for (int i = 0; i < 15; ++i) nanosleep(&ts, nullptr);
+  signal(sig, SIG_DFL);
+  raise(sig);
+  _exit(128 + sig);
+}
 
 // --probe: debugging breakpoints in guest code. A probe logs the registers when its
 // address is reached, up to its hit limit. The instruction is put back to run; a second
@@ -564,7 +643,56 @@ bool probe_hit(ucontext_t* uc) {
 }
 
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
+  const int claim = claim_crash_owner();
+  if (claim == 2) {
+    signal(sig, SIG_DFL);
+    raise(sig);
+    _exit(128 + sig);
+  }
   auto& m = uc->uc_mcontext;
+  if (claim == 1) {
+    const uint32_t n = g_secondary_faults.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4) {
+#if defined(__OHOS__) && !defined(NDEBUG)
+      loader::report_fault_abi(proc::self_pid(), m.pc, m.regs[30], false, sig, si->si_code);
+#elif defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+      loader::report_preview_fault(g_exe_path,proc::self_pid(),m.pc,m.regs[30],
+                                   reinterpret_cast<uint64_t>(si->si_addr),sig,si->si_code,false);
+#endif
+    }
+    wait_for_primary_crash(sig);
+  }
+#if defined(__OHOS__) && !defined(NDEBUG)
+  // Use only published text ranges. No guest memory reads or new mappings.
+  loader::report_fault_abi(proc::self_pid(), m.pc, m.regs[30], false, sig, si->si_code);
+  trap::report_recent_calls();
+#elif defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+  loader::report_preview_fault(g_exe_path,proc::self_pid(),m.pc,m.regs[30],
+                               reinterpret_cast<uint64_t>(si->si_addr),sig,si->si_code,true);
+#endif
+#if defined(__OHOS__)
+  // Keep the Finder backtrace together, even under heavy concurrent
+  // logging. No argument values, directory names or message contents.
+  if (macos_sample_program && !strcmp(macos_sample_program, "Finder") &&
+      getenv("MINE_TEST_VIRTUAL_DISPLAY")) {
+    char frames[352] = {};
+    size_t used = 0;
+    uint64_t fp = m.regs[29];
+    for (int i = 0; i < 20 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
+      uint64_t pair[2];
+      if (!read_guest(fp, pair, sizeof pair)) break;
+      uint64_t ret = pair[1] & 0x7fffffffffULL;
+      if (!vm::in_guest(ret)) break;
+      int n = snprintf(frames + used, sizeof frames - used, " %#llx", (unsigned long long)ret);
+      if (n <= 0 || size_t(n) >= sizeof frames - used || pair[0] <= fp) break;
+      used += size_t(n);
+      fp = pair[0];
+    }
+    logf("macOS Finder fault pid %d sig %d pc %#llx lr %#llx frames%s",
+         proc::self_pid(), sig, (unsigned long long)m.pc,
+         (unsigned long long)(m.regs[30] & 0x7fffffffffULL), frames);
+  }
+#endif
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
@@ -676,6 +804,15 @@ bool emulate_sysreg(ucontext_t* uc) {
 void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
   int saved = errno;
   int self = static_cast<int>(gettid());
+#if defined(__OHOS__) && !defined(NDEBUG)
+  // Collect only ABI origins, never guest data or argument registers.
+  if (si->si_code == SI_TKILL && self == getpid() && loader::arm64_application() &&
+      trap::startup_generation()) {
+    loader::report_fault_abi(proc::self_pid(),uc->uc_mcontext.pc,uc->uc_mcontext.regs[30],true);
+    errno = saved;
+    return;
+  }
+#endif
   if (si->si_code == SI_USER) {
     int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     char buf[4096];
@@ -725,7 +862,9 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
         }
       }
     }
-    const bool shell_app = !strcmp(macos_sample_program, "Finder") || !strcmp(macos_sample_program, "Dock");
+    const bool shell_app = !strcmp(macos_sample_program, "Finder") || !strcmp(macos_sample_program, "Dock") ||
+                           !strcmp(macos_sample_program, "MenuBarAgent") || !strcmp(macos_sample_program, "System Settings") ||
+                           !strcmp(macos_sample_program, "lsd") || !strcmp(macos_sample_program, "iconservicesagent");
     const bool updater = !strcmp(macos_sample_program, "UserAccountUpdater") ||
                          !strcmp(macos_sample_program, "ScreenTimeUAUTool") ||
                          !strcmp(macos_sample_program, "ScreenTimeAgent") ||
@@ -744,7 +883,7 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
         }
       }
     }
-    if (g && (shell_app || updater || !strcmp(macos_sample_program, "SecurityAgent") ||
+    if (g && (shell_app || updater || !strcmp(macos_sample_program, "pboard") || !strcmp(macos_sample_program, "SecurityAgent") ||
               !strcmp(macos_sample_program, "loginwindow"))) {
       uint64_t fp = g->uc_mcontext.regs[29];
       for (unsigned depth = 0; depth < 18 && !(fp & 7) && vm::range_in_guest(fp, 16); ++depth) {
@@ -800,6 +939,17 @@ extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
 extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   auto* uc = static_cast<ucontext_t*>(ctx);
 #if defined(__OHOS__)
+#if !defined(NDEBUG)
+  if ((sig==SIGSEGV || sig==SIGBUS) && loader::arm64_application() && trap::startup_generation()) {
+    static thread_local unsigned total;
+    if (++total<=4194304 && total>=16384 && !(total&(total-1))) {
+      const int saved=errno;
+      logf("macOS ABI memory pid=%d tid=%d signal=%d code=%d count=%u guest=%d",
+           proc::self_pid(),int(gettid()),sig,si->si_code,total,int(vm::in_guest(uc->uc_mcontext.pc)));
+      errno=saved;
+    }
+  }
+#endif
   if ((sig == SIGSEGV || sig == SIGBUS) && macos_sample_program && log_on(Log::kFrames)) {
     static thread_local unsigned faults;
     if (++faults <= 4 || (faults < 131071 * 65 && !(faults % 131071)))
@@ -830,12 +980,31 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // the suspender sends again.
     ThreadHost* th = current_thread();
     if (th && vm::in_guest(pc)) stop_if_suspended(th, uc);
+#if defined(__OHOS__)
+    // A stalled guest call can have a noncanonical PC. For suspension
+    // only, require the guest stack and an independently known return
+    // site. Save the original context without ever changing its PC.
+    else if (th && (pc >> 48) && !(pc & 3) && !(uc->uc_mcontext.sp & 15) &&
+             vm::in_guest(uc->uc_mcontext.sp) && load(&th->suspend_count) > 0) {
+      const auto lr = uc->uc_mcontext.regs[30];
+      if (lr >= 4 && !(lr & 3) && vm::range_in_guest(lr - 4, 4) &&
+          (loader::shared_cache_text(lr - 4, 4) || loader::application_text(lr - 4)))
+        stop_if_suspended(th, uc);
+    }
+#endif
     return;
   }
   // A write into memory that is being made shareable: it waited, and goes again.
   if (sig == SIGSEGV && vm::write_held(reinterpret_cast<uint64_t>(si->si_addr))) return;
   // A write into a write-protected CoW snapshot range: restore writability and retry.
-  if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
+  // HongMeng kernel can deliver SEGV_MAPERR (1) for write faults on PROT_READ pages;
+  // on_write_fault() verifies g_cow_count > 0 and an active writable cow_ro range.
+  if (sig == SIGSEGV &&
+      (si->si_code == SEGV_ACCERR
+#if defined(__OHOS__)
+       || si->si_code == SEGV_MAPERR
+#endif
+       ) &&
       pc != reinterpret_cast<uint64_t>(si->si_addr) &&
       memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
   if (!vm::in_guest(pc)) {
@@ -843,11 +1012,14 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
          (unsigned long long)uc->uc_mcontext.regs[30],
          (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr), g_exe_path);
+#if defined(__OHOS__)
+    logf("  host copy_local anchor %#llx", (unsigned long long)reinterpret_cast<uintptr_t>(&copy_local));
+#endif
     // Host frame chain (symbolize with llvm-addr2line -e build/android/ikernel).
     uint64_t fp = uc->uc_mcontext.regs[29];
     for (int i = 0; i < 12 && fp && !(fp & 7); ++i) {
       uint64_t f[2];
-      memcpy(f, reinterpret_cast<void*>(fp), 16);
+      if (copy_local(f, reinterpret_cast<void*>(fp), sizeof f) != sizeof f) break;
       logf("  host frame %d %#llx", i, (unsigned long long)f[1]);
       if (f[0] <= fp) break;
       fp = f[0];
@@ -870,12 +1042,61 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
           isa_compat::emulate(uc))
         return;
       if (emulate_sysreg(uc)) return;
+#if defined(__OHOS__) && defined(__aarch64__)
+      // 26B131 system C library (bsearch, qsort, qsort_r) and
+      // pthread_once / libc++ __call_once take plain arm64 callbacks from non-arm64e clients.
+      // Only convert a raw application text address for this C function
+      // pointer ABI. Existing signed pointers are never re-signed.
+      if (loader::arm64_application() &&
+          ((pc >= 0x1805a5000 && pc < 0x180628000) || pc == 0x185561458 || pc == 0x180588c6c) &&
+          loader::shared_cache_text(pc, 4)) {
+        uint32_t word = 0;
+        if (read_guest(pc, &word, 4) && (word & ~0x3e0u) == 0xd63f081fu &&
+            ((word >> 5) & 31) < 31 &&
+            loader::application_text(uc->uc_mcontext.regs[(word >> 5) & 31])) {
+          const unsigned reg = (word >> 5) & 31;
+          uint64_t callback = uc->uc_mcontext.regs[reg];
+          asm volatile(".arch_extension pauth\n paciza %0" : "+r"(callback));
+          if (callback != uc->uc_mcontext.regs[reg]) {
+            uc->uc_mcontext.regs[reg] = callback;
+            return;
+          }
+        }
+      }
+#endif
       if (loader::macos_profile()) {
         uint32_t word = 0;
         if (read_guest(pc, &word, sizeof word)) {
           logf("macOS illegal instruction pid %d pc %#llx word %08x image %s",
                proc::self_pid(), (unsigned long long)pc, word, g_exe_path);
 #if !defined(NDEBUG)
+          if (pc == 0x185507dac && word == 0xdac11230 && loader::arm64_application()) {
+            // This instruction authenticates the invoke field using its slot as modifier.
+            struct BlockPrefix { uint64_t isa; uint32_t flags, reserved; uint64_t invoke, descriptor; };
+            const auto slot = uc->uc_mcontext.regs[17];
+            BlockPrefix block{};
+            if (slot >= 16 && vm::range_in_guest(slot - 16, sizeof block) &&
+                read_guest(slot - 16, &block, sizeof block)) {
+              const char* shape = "unknown";
+              if (!(block.flags & (1u << 22)) && (block.flags & (1u << 30)) &&
+                  vm::range_in_guest(block.descriptor, 48)) {
+                uint64_t signature = 0;
+                const uint64_t index = (block.flags & (1u << 25)) ? 32 : 16;
+                if (read_guest(block.descriptor + index, &signature, sizeof signature) &&
+                    vm::range_in_guest(signature, 32)) {
+                  char encoding[32];
+                  read_guest_string(signature, encoding, sizeof encoding);
+                  if (!strcmp(encoding, "v8@?0")) shape = "void-block";
+                  else if (!strcmp(encoding, "v12@?0i8") || !strcmp(encoding, "v16@?0i8")) shape = "void-int";
+                  else if (!strcmp(encoding, "v16@?0@8")) shape = "void-object";
+                  else if (!strcmp(encoding, "i12@?0i8") || !strcmp(encoding, "i16@?0i8")) shape = "int-int";
+                }
+              }
+              logf("macOS Block retain shape pid=%d flags=%#x invoke_plain=%d same_slot=%d signature=%s",
+                   proc::self_pid(), block.flags, loader::application_text(block.invoke),
+                   block.invoke == uc->uc_mcontext.regs[16], shape);
+            }
+          }
           // Classify the failed dispatch callback without logging a Block's
           // contents. No emulation or change to the original fault path.
           if (pc == 0x1855265a0 && word == 0xd61f0a1fu) {
@@ -980,11 +1201,16 @@ void install_signal_handlers() {
 }
 
 void install_seccomp() {
-  // Trap every syscall whose pc is in [kGuestLo, kGuestHi): the guest's code.
+  // Both reservations are inherited unchanged across guest fork/exec.
+  // When no large reservation exists its interval is empty.
+  const auto wide_lo = static_cast<uint32_t>(vm::wide_start >> 32);
+  const auto wide_hi = wide_lo ? wide_lo + static_cast<uint32_t>(vm::kWideSize >> 32) : 0u;
   struct sock_filter f[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),
-      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestLo >> 32), 0, 2),
-      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestHi >> 32), 1, 0),
+      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestLo >> 32), 0, 4),
+      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestHi >> 32), 0, 2),
+      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, wide_lo, 0, 2),
+      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, wide_hi, 1, 0),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
   };

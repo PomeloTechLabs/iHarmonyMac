@@ -4,6 +4,9 @@
 // queues, mk_timer ports. One task for now (P1); everything is reachable through ids
 // rather than pointers so the tables can move to memory shared between processes (P2).
 #pragma once
+#include "mac_pressure.h"
+#include "mac_pane_dependency.h"
+#include <atomic>
 #include <cstdint>
 
 #include "mig.h"
@@ -21,21 +24,59 @@ inline constexpr int kMaxTasks = 512;
 
 // Creates the shared IPC tables (in the shared arena) and the first task.
 void init(int32_t pid);
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+uint32_t fileport_create(int fd);
+int fileport_take(uint32_t name);
+#endif
+using PressureHook = void (*)(const pressure::Pending&);
+void bind_pressure_input(int fd);
+bool report_login_stall(bool window=false);
+void report_boot_failure();
+bool host_memory_normal();
+bool watch_pressure(PressureHook hook);
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+void watch_service_sleep();
+#endif
 int current_task();
+bool is_current_task_port(uint32_t name);
 
 // Processes: a new task for a spawned child (inherits the parent's special ports), the
 // switch to it in the new process, and its teardown when the process ends.
 // The guest pid of task t (-1: none).
 int32_t pid_of_task(int t);
-int task_create_for_spawn(int32_t pid, int parent_task);
+int task_create_for_spawn(int32_t pid, int parent_task, unsigned* inherited_mask = nullptr);
 void become_task(int task);
-void task_destroy(int task);
+void task_destroy(int task, int32_t expected_pid);
+struct ServiceQueues {
+  bool valid, pending, recoverable, unbacked, manager, client, unresolved;
+};
+ServiceQueues service_queues(int t, int32_t pid);
+pane_dependency::Caller queued_pane_client(pane_dependency::Service kind, uint64_t now);
+#if defined(__OHOS__) && !defined(NDEBUG)
+struct WaitPort {
+  bool valid{}, set{}, truncated{};
+  uint32_t members{}, queued{}, waiters{}, sends{}, delivered{}, clients{};
+  int32_t peers[4]{};
+  int32_t target{}, sender{}, current{}, carrier{}, holder{};
+  uint32_t remote_once{};
+  bool destination_valid{}, carrier_valid{};
+  uint32_t backlog{}, carrier_message{}, transfers{};
+  const char* service{};
+  uint64_t handshake_us{};
+  uint32_t carrier_depth{}, carrier_position{};
+  bool request{}, alive{}, same_receiver{}, delivery{}, notice{}, kernel{};
+  uint32_t last_id{}, last_seq{}, last_right{}, kind{}, local_once{};
+  uint32_t message{}, once{}, queued_reply{}, seq_at_send{}, disposition{};
+};
+WaitPort inspect_wait(uint32_t name);
+#endif
+
 // A send right to task t's task port, inserted into this task's space.
 uint32_t task_port_name(int task);
 int task_create_identity_token(int task, uint32_t* name);
 int task_identity_token_get_task_port(uint64_t identity, uint32_t flavor, uint32_t* name);
 int task_map_memory_entry(uint32_t task, uint32_t entry, uint64_t* addr, uint64_t size,
-                          uint64_t mask, uint64_t offset, bool copy, int prot);
+                          uint64_t mask, uint64_t offset, bool copy, int prot, int max_prot);
 // Task special ports (TASK_BOOTSTRAP_PORT 4, ...): get inserts a send right into this
 // task's space; set takes a name from this task's space.
 int special_port_get(int task, int which, uint32_t* name);
@@ -43,9 +84,17 @@ int special_port_set(int task, int which, uint32_t name);
 // Host special ports (HOST_PORT 1, HOST_PRIV_PORT 2, others set by launchd).
 int host_special_get(int which, uint32_t* name);
 int host_special_set(int which, uint32_t name);
+void coalition_empty(uint64_t id);
 // Registered ports (mach_ports_register/lookup, posix_spawn PSPA_REGISTERED_PORTS).
-int registered_get(int task, int which, uint32_t* name);
+// One IPC transaction per MIG array. Spawn actions configure a single
+// position of a child that is still private to the spawning process.
+int registered_lookup(int task, uint32_t remote, uint32_t names[3]);
+int registered_replace(int task, uint32_t remote, const uint32_t* names, uint32_t count);
 int registered_set(int task, int which, uint32_t name);
+// For lookup/swap supply zeroed names[32] and result[1+3*32], or null for set.
+int task_exception_ports(int task, uint32_t remote, uint32_t mask, bool update,
+                         uint32_t name, uint32_t behavior, uint32_t flavor,
+                         uint32_t* names, uint32_t* result);
 
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
@@ -56,6 +105,16 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
+// Iterator state follows the port, including when another task holds
+// its last send right. A MIG request receives a lifetime token only.
+uint32_t io_iterator_port(const int* items, size_t count);
+int io_iterator_next(uint64_t token);
+bool io_iterator_reset(uint64_t token);
+bool io_iterator_valid(uint64_t token);
+// An untagged IOKit client belongs to its creating process. The last
+// send right can disappear in a different task, including during exit.
+uint32_t io_client_port(uint64_t* token, bool* sweep);
+bool io_client_alive(uint64_t token);
 // Ends the kernel object of this task that `name` stands for (a thread, a semaphore).
 void kobject_destroy(uint32_t name);
 // The kernel object behind a name (kNone if it is not one).
@@ -86,11 +145,17 @@ enum : uint32_t {
 };
 
 // --- name space -------------------------------------------------------------------
-uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
-uint32_t port_construct(uint64_t options_ptr, uint64_t context);
+uint32_t port_allocate(uint32_t right, int* kr_out = nullptr);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
+uint32_t port_construct(uint64_t options_ptr, uint64_t context, int* kr_out = nullptr);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
 int port_deallocate(uint32_t name);
 int port_mod_refs(uint32_t name, uint32_t right, int32_t delta);
+// Mach port metadata. No descriptor transfer, copyout, or dequeue.
+struct PeekInfo {
+  uint32_t seqno, size, id, count;
+  uint8_t trailer[68];
+};
+int port_peek(uint32_t name, uint32_t options, uint32_t requested, uint32_t capacity, PeekInfo& info);
 int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs);
 int port_insert_right(uint32_t name, uint32_t poly, uint32_t disposition);
 int port_move_member(uint32_t member, uint32_t after);   // after = 0: remove from its set
@@ -129,8 +194,11 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t si
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
-void clear_ready_hook(uint32_t name);
+// False means the original registration could not be published. A
+// concurrently cancelled registration has already been handled by drop.
+bool set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie,
+                    const std::atomic<uint32_t>& generation);
+void clear_ready_hook(uint32_t name, uint64_t cookie);
 
 // --- mk_timer ----------------------------------------------------------------------
 uint32_t mk_timer_create();

@@ -1,0 +1,39 @@
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -1850,7 +1850,10 @@
+         #[cfg(target_env = "ohos")]
+         let checkpoint = {
+             let costly = self.expensive.swap(false, Relaxed);
+-            let extra = costly && !doubled && size > written && size <= 16 << 20
++            // A driver may evict older entries or compact its opaque cache
++            // while compiling a new pipeline. Size alone cannot tell whether
++            // the new pipeline made it into the last snapshot.
++            let extra = costly && !doubled && size > 32 && size <= 16 << 20
+                 && self.checkpoints.load(Relaxed) < 2 && self.blob_to_write().is_some();
+             if costly {
+                 log::info!(target: "reims_vgpu::pipeline",
+@@ -1864,9 +1867,15 @@
+         let path = self
+             .blob_to_write()
+-            .filter(|_| size > written && (doubled || checkpoint))?;
++            .filter(|_| (size > written && doubled) || checkpoint)?;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         counters.read_cache_data();
+         // SAFETY: the cache is the device's.
+         let data = unsafe { device.get_pipeline_cache_data(current.0) }.ok()?;
++        // Retain the known-good file on a short read or header mismatch.
++        // The reaper still holds exclusive access to the same live cache.
++        #[cfg(target_env = "ohos")]
++        if checkpoint && (data.len() as u64 != size || !data.starts_with(self.header.get()?)) {
++            return None;
++        }
+         Some((path, data, size))
+     }
+@@ -1909,5 +1918,7 @@
+         if write_whole(path, &[&frame(data), data]).is_ok() {
++            #[cfg(target_env = "ohos")]
++            log::info!(target: "reims_vgpu::pipeline", "cache saved bytes={len}");
+             counters.cache_written(24 + len);
+             lock(&self.pipelines).written = size;
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             self.writes

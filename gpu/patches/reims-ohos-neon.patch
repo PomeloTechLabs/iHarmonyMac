@@ -1,0 +1,60 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1349,6 +1349,40 @@
+     true
+ }
+ 
++/// Compare four independent lanes before folding. LLVM otherwise expands
++/// each group to a long chain with a single dependent accumulator.
++///
++/// # Safety
++///
++/// `from` exposes CHUNK readable bytes. The expected word comes
++/// from a locked, uniform baseline.
++#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
++#[inline]
++unsafe fn neon_matches(from: *const u8, word: u64) -> bool {
++    use std::arch::aarch64::*;
++    const { assert!(CHUNK % 1024 == 0 && WORDS * 8 == CHUNK) };
++    // SAFETY: vld1q_u8 accepts unaligned addresses. Each vector stays in
++    // the current group, including the last vector of the last group.
++    unsafe {
++        let fill = vreinterpretq_u8_u64(vdupq_n_u64(word));
++        for group in 0..CHUNK / 1024 {
++            let mut lanes = [vdupq_n_u8(0); 4];
++            for block in 0..16 {
++                for (lane, delta) in lanes.iter_mut().enumerate() {
++                    let offset = group * 1024 + block * 64 + lane * 16;
++                    *delta = vorrq_u8(*delta, veorq_u8(vld1q_u8(from.add(offset)), fill));
++                }
++            }
++            let left = vorrq_u8(lanes[0], lanes[1]);
++            let right = vorrq_u8(lanes[2], lanes[3]);
++            if vmaxvq_u8(vorrq_u8(left, right)) != 0 {
++                return false;
++            }
++        }
++    }
++    true
++}
++
+ /// Read all bytes on equality, without streaming the duplicate baseline.
+ /// A repeated difference must never cancel a second one.
+ ///
+@@ -1357,6 +1391,16 @@
+ /// 'from' exposes CHUNK readable bytes, including for unaligned accesses.
+ #[inline]
+ unsafe fn matches_fill(from: *const u8, word: u64) -> bool {
++    // SAFETY: both implementations require exactly one readable page.
++    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
++    unsafe { neon_matches(from, word) }
++    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
++    unsafe { scalar_matches_fill(from, word) }
++}
++
++#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
++#[inline]
++unsafe fn scalar_matches_fill(from: *const u8, word: u64) -> bool {
+     for group in 0..WORDS / 128 {
+         let mut delta = 0;
+         for i in 0..128 {

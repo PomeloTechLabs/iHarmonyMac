@@ -29,14 +29,20 @@ static void copy_name(CodeBytes directory, uint32_t offset, char *out, size_t ca
 }
 
 int image_identity(int fd, const struct stat *before, uint8_t out[20], ImageNames *names) {
+    return image_identity_slice(fd, before, 0, before->st_size, out, names);
+}
+
+int image_identity_slice(int fd, const struct stat *before, uint64_t base, uint64_t length,
+                         uint8_t out[20], ImageNames *names) {
     memset(out, 0, 20);
     if (names) memset(names, 0, sizeof(*names));
     if (!S_ISREG(before->st_mode) || before->st_size < 32 || before->st_size > UINT32_MAX)
         return 0;
     const size_t size = (size_t)before->st_size;
+    if (base > size || length > size - base || length < 32) return 0;
     void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (data == MAP_FAILED) return 0;
-    CodeBytes slice = {data, size}, blob;
+    CodeBytes slice = {(const uint8_t*)data + base, length}, blob;
     CodeSignature signature;
     uint32_t offset;
     uint8_t hash[64];

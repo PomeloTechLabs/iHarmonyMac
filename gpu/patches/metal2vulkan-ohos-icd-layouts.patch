@@ -1,0 +1,95 @@
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -545,9 +545,9 @@
+             get_device_queue: std::mem::transmute::<*const c_void, vk::PFN_vkGetDeviceQueue>(load(
+                 c"vkGetDeviceQueue",
+             )),
+-            queue_submit2: std::mem::transmute::<*const c_void, vk::PFN_vkQueueSubmit2>(load(
+-                c"vkQueueSubmit2",
+-            )),
++            // Keep the resolved KHR pointers on 1.2. A render-pass-only device
++            // never needs to resolve or call the dynamic rendering entry point.
++            queue_submit2: device.fp_v1_3().queue_submit2,
+             allocate_command_buffers: std::mem::transmute::<
+                 *const c_void,
+                 vk::PFN_vkAllocateCommandBuffers,
+@@ -559,10 +559,7 @@
+                 *const c_void,
+                 vk::PFN_vkUpdateDescriptorSets,
+             >(load(c"vkUpdateDescriptorSets")),
+-            cmd_pipeline_barrier2: std::mem::transmute::<
+-                *const c_void,
+-                vk::PFN_vkCmdPipelineBarrier2,
+-            >(load(c"vkCmdPipelineBarrier2")),
++            cmd_pipeline_barrier2: device.fp_v1_3().cmd_pipeline_barrier2,
+             cmd_copy_image: std::mem::transmute::<*const c_void, vk::PFN_vkCmdCopyImage>(load(
+                 c"vkCmdCopyImage",
+             )),
+@@ -584,9 +581,7 @@
+                 *const c_void,
+                 vk::PFN_vkCmdClearDepthStencilImage,
+             >(load(c"vkCmdClearDepthStencilImage")),
+-            cmd_begin_rendering: std::mem::transmute::<*const c_void, vk::PFN_vkCmdBeginRendering>(
+-                load(c"vkCmdBeginRendering"),
+-            ),
++            cmd_begin_rendering: device.fp_v1_3().cmd_begin_rendering,
+             create_render_pass2: std::mem::transmute::<*const c_void, vk::PFN_vkCreateRenderPass2>(
+                 load(c"vkCreateRenderPass2"),
+             ),
+@@ -597,9 +592,7 @@
+                 *const c_void,
+                 vk::PFN_vkCmdBeginRenderPass2,
+             >(load(c"vkCmdBeginRenderPass2")),
+-            cmd_write_timestamp2: std::mem::transmute::<*const c_void, vk::PFN_vkCmdWriteTimestamp2>(
+-                load(c"vkCmdWriteTimestamp2"),
+-            ),
++            cmd_write_timestamp2: device.fp_v1_3().cmd_write_timestamp2,
+             map_memory: std::mem::transmute::<*const c_void, vk::PFN_vkMapMemory>(load(
+                 c"vkMapMemory",
+             )),
+@@ -659,16 +652,35 @@
+     };
+     // SAFETY: each entry is the driver's command of its name, or this module's of the same type,
+     // which calls the driver's; an unrecorded one is null, which ash loads as a stub that panics.
+-    unsafe {
+-        ash::Device::load_with(
+-            |name| match (ours(name), UNRECORDED.contains(&name)) {
+-                (Some(function), _) => function,
+-                (None, true) => std::ptr::null(),
+-                (None, false) => driver_fn(name).map_or(std::ptr::null(), |f| f as *const c_void),
+-            },
+-            handle,
+-        )
+-    }
++    let mut resolve = |name: &CStr| match (ours(name), UNRECORDED.contains(&name)) {
++        (Some(function), _) => function,
++        (None, true) => std::ptr::null(),
++        (None, false) => driver_fn(name).map_or(std::ptr::null(), |f| f as *const c_void),
++    };
++    // Preserve all other promoted commands, including maintenance4 and the
++    // optional extended dynamic states. A fresh lookup by core name loses
++    // the aliases that the runtime enabled and verified at device creation.
++    let hooks = ash::DeviceFnV1_3::load(|name| ours(name).unwrap_or(std::ptr::null()));
++    let promoted = ash::DeviceFnV1_3 {
++        queue_submit2: hooks.queue_submit2,
++        cmd_pipeline_barrier2: hooks.cmd_pipeline_barrier2,
++        cmd_write_timestamp2: hooks.cmd_write_timestamp2,
++        cmd_begin_rendering: hooks.cmd_begin_rendering,
++        cmd_wait_events2: hooks.cmd_wait_events2,
++        cmd_copy_image2: hooks.cmd_copy_image2,
++        cmd_copy_buffer_to_image2: hooks.cmd_copy_buffer_to_image2,
++        cmd_copy_image_to_buffer2: hooks.cmd_copy_image_to_buffer2,
++        cmd_blit_image2: hooks.cmd_blit_image2,
++        cmd_resolve_image2: hooks.cmd_resolve_image2,
++        ..device.fp_v1_3().clone()
++    };
++    ash::Device::from_parts_1_3(
++        handle,
++        ash::DeviceFnV1_0::load(&mut resolve),
++        ash::DeviceFnV1_1::load(&mut resolve),
++        ash::DeviceFnV1_2::load(&mut resolve),
++        promoted,
++    )
+ }
+ 
+ /// The driver's commands of `command_buffer`'s device, and the device.

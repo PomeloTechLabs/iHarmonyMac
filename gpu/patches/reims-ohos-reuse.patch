@@ -1,0 +1,55 @@
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -57,9 +57,27 @@
+     }
+     pub static CURRENT: Mutex<Option<Frame>> = Mutex::new(None);
+ 
++    // Keep one previous allocation, never the guest pointer. The renderer
++    // may retain its Arc after the next image is published. Reuse only a
++    // uniquely owned byte vector and always mint a new texture identity.
++    static RETIRED: Mutex<Option<Arc<Glyph>>> = Mutex::new(None);
++    const MAX_RETAINED: usize = 8 * 1024 * 1024;
++
++    pub fn clear() {
++        let mut current = CURRENT.lock().unwrap();
++        *current = None;
++        *RETIRED.lock().unwrap() = None;
++    }
++
+     pub fn update(meta: &[u64; 13], fill: extern "C" fn(*mut u8, *const u8), ctx: *const u8) {
+         let [_, _, _, _, _, _, _, w, h, xy, wh, mode, generation] = *meta;
+-        let mut rgba = vec![0; (w * h * 4) as usize];
++        let bytes = (w * h * 4) as usize;
++        let spare = RETIRED.lock().unwrap().take();
++        let mut rgba = spare
++            .filter(|image| image.rgba.len() == bytes)
++            .and_then(|image| Arc::try_unwrap(image).ok())
++            .map_or_else(|| vec![0; bytes], |image| image.rgba);
++        // The ABI requires a full overwrite, including alpha.
+         fill(rgba.as_mut_ptr(), ctx);
+         let frame = Frame {
+             surface: meta[0] as u32,
+@@ -71,7 +89,11 @@
+                 width: w as u32, height: h as u32, hot_spot: (0, 0), rgba,
+             }),
+         };
+-        *CURRENT.lock().unwrap() = Some(frame);
++        let mut current = CURRENT.lock().unwrap();
++        let previous = current.replace(frame);
++        *RETIRED.lock().unwrap() = previous
++            .filter(|f| f.image.rgba.len() == bytes && f.image.rgba.capacity() <= MAX_RETAINED)
++            .map(|f| f.image);
+     }
+ }
+ mod video;
+--- a/crates/reims-vgpu-c/src/lib.rs
++++ b/crates/reims-vgpu-c/src/lib.rs
+@@ -110,7 +110,7 @@
+             frame.fresh = true;
+         }
+     } else {
+-        *panel_video::CURRENT.lock().unwrap() = None;
++        panel_video::clear();
+     }
+ }
+ 

@@ -27,7 +27,11 @@ struct eproc {
     uint32_t groups[16];
     unsigned char reserved2[68];
     int32_t e_ppid, e_pgid;
-    unsigned char reserved3[80];
+    int16_t e_jobc, padding;
+    int32_t e_tdev, e_tpgid;
+    unsigned char reserved3[32];
+    int32_t e_flag;
+    unsigned char reserved4[32];
 };
 struct kinfo_proc {
     struct extern_proc kp_proc;

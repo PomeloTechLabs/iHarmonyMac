@@ -24,6 +24,11 @@
 #include "vm.h"
 #include "gen/trap_names.inc"
 
+#include "mac_hardware.h"
+#include "mac_host_memory.h"
+#include "commpage.h"
+#include "loader.h"
+
 namespace idroid::trap {
 namespace {
 
@@ -75,6 +80,19 @@ PersonaTable* personas() {
   return g_personas;
 }
 
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+Sys fileport_makeport(int fd, uint64_t name_out) {
+  uint32_t name=ipc::fileport_create(fd);
+  if (!name) return Sys::fail(d::err(errno));
+  memcpy(gp<uint8_t>(name_out),&name,sizeof name);
+  return Sys::ok(0);
+}
+
+Sys fileport_makefd(uint32_t name) {
+  int fd=ipc::fileport_take(name);
+  return fd<0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(fd));
+}
+#else
 // Fileports: a descriptor sent in a Mach message (xpc_fd_create). The sender keeps a
 // duplicate at a high descriptor; another process takes it over with pidfd_getfd (or, if
 // that is refused, reopens it through /proc, which works for files).
@@ -137,6 +155,8 @@ Sys fileport_makefd(uint32_t name) {
   }
   return Sys::ok(static_cast<uint64_t>(fd));
 }
+
+#endif
 
 Sys persona_call(const uint64_t* a) {
   // persona(operation, flags, kpersona_info* info, uid_t* id, size_t* idlen, char* path)
@@ -220,6 +240,11 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
       uint32_t cmd = static_cast<uint32_t>(a[0]);
+      if (loader::macos_profile() && (cmd == 1 || cmd == 2 || cmd == 35)) {
+        *out = proc::memory_priority(cmd, static_cast<int32_t>(a[1]), static_cast<uint32_t>(a[2]),
+                                    gp<void>(a[3]), a[4]);
+        return true;
+      }
       switch (cmd) {
         case 1:   // GET_PRIORITY_LIST: no entries
         case 3:   // GET_SNAPSHOT
@@ -233,6 +258,15 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
     }
     case B_memorystatus_get_level:
+      if (loader::macos_profile()) {
+        int32_t level = host_memory_stats::level();
+        if (!vm::range_in_guest(a[0], sizeof level) ||
+            copy_local(gp<int32_t>(a[0]), &level, sizeof level) != sizeof level)
+          *out = Sys::fail(d::EFAULT_);
+        else
+          *out = Sys::ok();
+        return true;
+      }
       if (a[0]) { int32_t lvl = 80; memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
       *out = Sys::ok();
       return true;
@@ -315,7 +349,38 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(0);
       return true;
     }
+    case B_coalition_policy_get:
+    case B_coalition_policy_set: {
+      if (!loader::macos_profile()) return false;
+      const bool set = n == B_coalition_policy_set;
+      uint32_t value = set ? uint32_t(a[2]) : 0;
+      const int e = proc::coalition_policy(a[0], uint32_t(a[1]), set, value);
+      static std::atomic<unsigned> changes{};
+      auto count = changes.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (count <= 4 || !(count & (count - 1)))
+        ILOG(kLoad, "macOS coalition policy count %u set %d id %llu value %u errno %d",
+             count, set, (unsigned long long)a[0], value, e);
+      *out = e ? Sys::fail(e) : Sys::ok(set ? 0 : value);
+      return true;
+    }
     case B_coalition: {
+      if (loader::macos_profile()) {
+        uint64_t id = 0;
+        void* address = gp<void>(a[1]);
+        if (!address || !vm::range_in_guest(a[1], sizeof id) ||
+            (a[0] != 1 && copy_local(&id, address, sizeof id) != sizeof id)) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
+        int e = proc::coalition_change(uint32_t(a[0]), id, uint32_t(a[2]));
+        if (!e && a[0] == 1 && copy_local(address, &id, sizeof id) != sizeof id) {
+          proc::coalition_change(2, id, 0);
+          proc::coalition_change(3, id, 0);
+          e = d::EFAULT_;
+        }
+        *out = e ? Sys::fail(e) : Sys::ok(0);
+        return true;
+      }
       // (operation, uint64_t* cid, flags): CREATE 1 returns a new id
       if (a[0] == 1 && a[1]) {
         uint64_t id = g_next_coalition.fetch_add(1);
@@ -364,7 +429,8 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int error = 0;
       if (command == kGetSessionInfo) {
         error = proc::audit_info_for_session(info.session, &info);
-        ILOG(kLoad, "auditon session %u flags %#llx error %d", info.session,
+        // Keep high-rate session queries in the opt-in trap trace.
+        ILOG(kTrap, "auditon session %u flags %#llx error %d", info.session,
              static_cast<unsigned long long>(info.flags), error);
       } else if (command == kGetSessionFlags) {
         flags = proc::audit_info().flags;
@@ -440,9 +506,29 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_grab_pgo_data:
       *out = Sys::fail(d::ENOTSUP_);
       return true;
-    case B_thread_selfusage:
-      *out = Sys::ok(0);
+    case B_thread_selfusage: {
+      // XNU reports this thread's cumulative user + kernel CPU time in
+      // Mach units. A successful constant zero breaks time accounting.
+      uint64_t ns;
+      if (!mac_clock::thread_cpu_ns(ns)) {
+        *out=Sys::fail(d::err(errno));
+        return true;
+      }
+      const auto ticks=commpage::to_ticks(ns);
+#if defined(__OHOS__) && !defined(NDEBUG)
+      if (loader::arm64_application() && trap::startup_generation()) {
+        static std::atomic<int> reported{};
+        const int pid=proc::self_pid();
+        if (reported.load(std::memory_order_relaxed)!=pid &&
+            reported.exchange(pid,std::memory_order_relaxed)!=pid)
+          ILOG(kLoad,"macOS thread usage pid=%d nonzero=%d timebase=%llu/%llu",
+               pid,int(ticks!=0),(unsigned long long)commpage::g_timebase_numer,
+               (unsigned long long)commpage::g_timebase_denom);
+      }
+#endif
+      *out=Sys::ok(ticks);
       return true;
+    }
     case B_thread_selfcounts:
       if (a[1] && a[2]) memset(gp<uint8_t>(a[1]), 0, a[2]);
       *out = Sys::ok();
@@ -456,11 +542,16 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (uuid_t, timespec*): the platform UUID (IOPlatformUUID)
       static const uint8_t kUuid[16] = {0x6B, 0x0E, 0x3C, 0x9A, 0x1D, 0x27, 0x4F, 0x2A,
                                         0x9C, 0x11, 0xD2, 0x7A, 0x00, 0x00, 0x00, 0x01};
-      memcpy(gp<uint8_t>(a[0]), kUuid, 16);
+      const auto& machine = mine::hardware::profile;
+      memcpy(gp<uint8_t>(a[0]), loader::macos_profile() && machine.uuid[0] ? machine.bytes : kUuid, 16);
       *out = Sys::ok();
       return true;
     }
     case B_getrusage:
+      if (loader::macos_profile()) {
+        *out = proc::resource_usage(static_cast<int32_t>(a[0]), a[1]);
+        return true;
+      }
       if (a[1]) memset(gp<uint8_t>(a[1]), 0, 144);
       *out = Sys::ok();
       return true;
@@ -471,7 +562,30 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0]) memset(gp<uint8_t>(a[0]), 0, 4);
       *out = Sys::ok();
       return true;
-    case B_task_read_for_pid:
+    case B_task_read_for_pid: {
+      // Narrow macOS subset for readers of task accounting. Recheck the
+      // caller and image version on use. Never substitute the task port.
+      if (!loader::macos_profile() || uint32_t(a[0]) != ipc::kTaskName) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      if (!a[2] || !vm::range_in_guest(a[2], 4)) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      const auto ticket = proc::stats_ticket(int32_t(a[1]));
+      if (!ticket) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      const auto name = ipc::kobject_port(mig::Kobj::kTaskStats, ticket);
+      if (!name || name == UINT32_MAX) *out = Sys::fail(d::ENOMEM_);
+      else if (copy_local(gp<uint32_t>(a[2]), &name, sizeof name) != sizeof name) {
+        ipc::port_deallocate(name);
+        *out = Sys::fail(d::EFAULT_);
+      } else *out = Sys::ok();
+      return true;
+    }
     case B_task_inspect_for_pid:
       *out = Sys::fail(d::EPERM_);
       return true;

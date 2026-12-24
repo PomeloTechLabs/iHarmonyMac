@@ -1,0 +1,37 @@
+--- a/crates/metal2vulkan-runtime/src/tests/validation.rs
++++ b/crates/metal2vulkan-runtime/src/tests/validation.rs
+@@ -371,6 +371,34 @@
+     use crate::{Device, DeviceOptions};
+     use ash::vk;
+ 
++    #[cfg(m2v_cpu_icd)]
++    #[test]
++    fn runtime_graphics_profile() {
++        let Some(profile) = std::env::var_os("MINE_EXPECT_GPU_PROFILE") else { return };
++        let instance = instance(&[]);
++        let devices = devices_of_the_cfgs_kind(&instance);
++        assert!(!devices.is_empty(), "missing CPU Vulkan ICD");
++        for (name, physical) in &devices {
++            let api = physical.check().expect("capabilities").api_version;
++            let device = Device::new(physical, DeviceOptions::default()).expect("device");
++            let core = device.core();
++            let actual = (
++                api >= vk::API_VERSION_1_3, core.dynamic_rendering, core.dynamic_state,
++                core.arrays.null_descriptors, core.maintenance4,
++            );
++            let want = match profile.to_str().expect("profile") {
++                "core13" => (true, true, true, true, true),
++                "extensions12" => (false, true, true, true, true),
++                "static12" => (false, false, false, true, true),
++                "minimal12" => (false, false, false, false, false),
++                other => panic!("unknown profile {other}"),
++            };
++            assert!(api >= vk::API_VERSION_1_2);
++            assert_eq!(actual, want, "{name} {profile:?}");
++            println!("MINE-PROFILE {profile:?} {name} {actual:?}");
++        }
++    }
++
+     /// A sampler whose `maxLod` is below its `minLod` is invalid usage
+     /// (`VUID-VkSamplerCreateInfo-maxLod-01973`), and one a driver takes as it takes any clamp:
+     /// the layer reports it and passes it down, and the test's log holds exactly that message.

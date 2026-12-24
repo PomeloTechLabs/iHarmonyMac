@@ -1,0 +1,19 @@
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -4042,7 +4042,15 @@
+                     core.device.cmd_set_rasterizer_discard_enable(command, true);
+                 }
+             }
+-            self.record_state((!mesh).then_some((topology, restart)), hidden);
++            if discards && !core.dynamic_state {
++                // Static rasterizer discard omits fragment output and depth/stencil
++                // state. Do not issue their setters after this bind (08608).
++                // Re-emit everything when a later draw rasterizes again.
++                self.recorded = None;
++                self.dirty = ALL;
++            } else {
++                self.record_state((!mesh).then_some((topology, restart)), hidden);
++            }
+             // A mode's query begins at its first draw, after what that draw ended the rendering
+             // to record first: the command buffer is inside the pass's rendering, and keeps the
+             // query's pool until it retires.

@@ -1,0 +1,253 @@
+--- a/crates/metal2vulkan-runtime/src/tests/validation.rs
++++ b/crates/metal2vulkan-runtime/src/tests/validation.rs
+@@ -205,8 +205,15 @@
+ ) -> Option<String> {
+     let (_, vk_instance) = instance.raw();
+     let tools_of = vk_instance.fp_v1_3().get_physical_device_tool_properties;
++    #[cfg(m2v_cpu_icd)]
++    let tools_of = if crate::floor::test_legacy() {
++        let loader = ash::ext::tooling_info::Instance::new(instance.raw().0, vk_instance);
++        loader.fp().get_physical_device_tool_properties_ext
++    } else {
++        tools_of
++    };
+     let mut count = 0;
+-    // SAFETY: `physical` is one of `instance`'s, a Vulkan 1.3 instance; a count query.
++    // SAFETY: `physical` belongs to this instance. Query the tool count first.
+     unsafe { tools_of(physical, &mut count, std::ptr::null_mut()) }
+         .result()
+         .unwrap_or_else(|error| panic!("{name}: the tool count: {error}"));
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -46,7 +46,8 @@
+ //! its image was made with (`VUID-VkRenderPassBeginInfo-framebuffer-03214`), and a drawable's
+ //! swapchain may make its images with none. The device keeps the last [`KEPT`] render pass objects
+ //! its passes began. A depth or stencil format's aspect the pass does not attach is loaded and not stored
+-//! (`VK_ATTACHMENT_STORE_OP_NONE`), so its texels stay as they were, as a dynamic rendering
++//! (`VK_ATTACHMENT_STORE_OP_NONE`) where available. The traditional path instead stores
++//! the loaded values to preserve that aspect, just as dynamic rendering
+ //! without that attachment leaves them.
+ 
+ use crate::counters::Gauge;
+@@ -600,6 +601,52 @@
+     framebuffer: Arc<Framebuffer>,
+ }
+ 
++impl BegunHeld {
++    /// One level and layer, no inputs or resolves. LOAD/STORE on both aspects
++    /// preserves samples outside the region and the other aspect of a packed image.
++    pub(crate) fn samples(
++        core: &Arc<Core>,
++        view: &crate::texture::Attachment,
++    ) -> Result<Arc<Self>, Error> {
++        let aspect = |flag| {
++            if view.aspects.contains(flag) { view.format } else { vk::Format::UNDEFINED }
++        };
++        let form = Form {
++            colors: Vec::new(),
++            planes: 0,
++            depth: aspect(vk::ImageAspectFlags::DEPTH),
++            stencil: aspect(vk::ImageAspectFlags::STENCIL),
++            samples: view.samples,
++        };
++        let shape = Shape::of(&form, false);
++        let begin = lock(&core.render_passes.kept).pass(core, &shape)?;
++        let framebuffer = framebuffer(core, &begin, &[view.view], view.extent, 1)?;
++        Ok(Arc::new(Self { resume: Arc::clone(&begin), begin, framebuffer }))
++    }
++
++    pub(crate) fn sample_pass(&self) -> vk::RenderPass {
++        self.begin.pass
++    }
++
++    /// # Safety
++    /// The held view is in ATTACHMENT_OPTIMAL, `area` is within its level,
++    /// and `command` is recording outside a render pass.
++    pub(crate) unsafe fn begin_samples(
++        &self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        area: vk::Rect2D,
++    ) {
++        let info = vk::RenderPassBeginInfo::default()
++            .render_pass(self.begin.pass)
++            .framebuffer(self.framebuffer.framebuffer)
++            .render_area(area);
++        let inline = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
++        // SAFETY: this one-subpass shape always loads, without clear values.
++        unsafe { device.cmd_begin_render_pass2(command, &info, &inline) };
++    }
++}
++
+ impl Begun {
+     /// The objects its command buffer keeps until it retires.
+     pub(crate) fn held(&self) -> &Arc<BegunHeld> {
+@@ -715,8 +762,13 @@
+     }
+     // One depth and stencil attachment: the depth target's view, which the stencil target's is
+     // where both are set (`Pass::check`). An aspect of its format the pass does not attach is
+-    // loaded and not stored, so its texels stay.
+-    let kept_ops = (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::NONE);
++    // preserved. STORE_OP_NONE needs Vulkan 1.3 or an enabling extension.
++    let store = if core.dynamic_rendering {
++        vk::AttachmentStoreOp::NONE
++    } else {
++        vk::AttachmentStoreOp::STORE
++    };
++    let kept_ops = (vk::AttachmentLoadOp::LOAD, store);
+     let unused = (
+         vk::AttachmentLoadOp::DONT_CARE,
+         vk::AttachmentStoreOp::DONT_CARE,
+@@ -817,7 +869,7 @@
+     };
+     drop(kept);
+     let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
+-    let framebuffer = framebuffer(core, &resume, &views, pass)?;
++    let framebuffer = framebuffer(core, &resume, &views, pass.reach, pass.layers)?;
+     Ok(Begun {
+         held: Arc::new(BegunHeld {
+             begin,
+@@ -829,22 +881,22 @@
+     })
+ }
+ 
+-/// A framebuffer of `views`, made with `pass`, at `p`'s render area and layers.
++/// A framebuffer of `views`, made with `pass`, at the requested extent and layer count.
+ ///
+ /// Err: [`Error::Vulkan`] where it cannot be made.
+ fn framebuffer(
+     core: &Arc<Core>,
+     pass: &Arc<Object>,
+     views: &[vk::ImageView],
+-    p: &Pass,
++    [width, height]: [u32; 2],
++    layers: u32,
+ ) -> Result<Arc<Framebuffer>, Error> {
+-    let [width, height] = p.reach;
+     let info = vk::FramebufferCreateInfo::default()
+         .render_pass(pass.pass)
+         .attachments(views)
+         .width(width)
+         .height(height)
+-        .layers(p.layers);
++        .layers(layers);
+     // SAFETY: the info is valid: each view is of one level with the identity swizzle, of its
+     // attachment's format and samples and of the usage its references need, its level at least
+     // the render area, which lies inside the smallest attachment's level, and its layers at least
+--- a/crates/metal2vulkan-runtime/src/own.rs
++++ b/crates/metal2vulkan-runtime/src/own.rs
+@@ -84,7 +84,7 @@
+ 
+     /// The pipeline of the draw `key` on `core`'s device, made now where it is not yet, as
+     /// [`pipeline`](Self::pipeline) makes a kernel's. It draws one triangle (`VertexIndex` 0 to 2,
+-    /// no vertex input) into dynamic rendering's depth attachment ([`SampleWrite::Depth16`]: depth
++    /// no vertex input) into the depth attachment ([`SampleWrite::Depth16`]: depth
+     /// test `ALWAYS`, depth writes on) or stencil attachment (the stencil writes: stencil test
+     /// `ALWAYS`, pass `REPLACE`, its write mask and reference dynamic) of `key`'s format and
+     /// samples, every sample shaded (`minSampleShading` 1), with the viewport and scissor dynamic
+@@ -92,7 +92,15 @@
+     ///
+     /// Err: [`Error::Translation`] where the translator makes no module of it for the device's
+     /// profile; [`Error::Vulkan`] where a module or the pipeline cannot be made.
+-    pub(crate) fn draw(&self, core: &Core, key: DrawKey) -> Result<vk::Pipeline, Error> {
++    pub(crate) fn draw(
++        &self,
++        core: &Core,
++        key: DrawKey,
++        pass: Option<vk::RenderPass>,
++    ) -> Result<vk::Pipeline, Error> {
++        // Every device uses one mode. For the object path, all passes of
++        // this format/sample key have a single compatible depth/stencil subpass.
++        debug_assert_eq!(pass.is_none(), core.dynamic_rendering);
+         let mut drawn = lock(&self.drawn);
+         if let Some(&(_, _, pipeline)) = drawn.iter().find(|(held, ..)| *held == key) {
+             return Ok(pipeline);
+@@ -174,8 +182,11 @@
+             .depth_stencil_state(&depth_stencil)
+             .color_blend_state(&blend)
+             .dynamic_state(&dynamic)
+-            .layout(core.layout)
+-            .push_next(&mut rendering);
++            .layout(core.layout);
++        let info = match pass {
++            Some(pass) => info.render_pass(pass).subpass(0),
++            None => info.push_next(&mut rendering),
++        };
+         let pipeline = made_through_cache(core, "vkCreateGraphicsPipelines",
+             #[cfg(target_env = "ohos")] (words.vertex.len() + words.fragment.len(), words.fragment.len()), |cache| {
+             // SAFETY: the modules, the layout and the cache are the device's; the rendering's
+--- a/crates/metal2vulkan-runtime/src/blit/samples.rs
++++ b/crates/metal2vulkan-runtime/src/blit/samples.rs
+@@ -85,7 +85,7 @@
+     /// The kernel into the buffer, and the texture's element it reads.
+     Dispatch(vk::Pipeline, u32),
+     /// The draw into the texture, its write and the attachment it renders.
+-    Draw(vk::Pipeline, SampleWrite, Attachment),
++    Draw(vk::Pipeline, SampleWrite, Attachment, Option<Arc<crate::render_pass::BegunHeld>>),
+ }
+ 
+ /// The aspect a copy of `option` moves of a multisample texture of `side`, and the unit it moves
+@@ -270,12 +270,6 @@
+                 Work::Dispatch(core.own.pipeline(&core, kernel)?, element)
+             }
+             None => {
+-                if !core.dynamic_rendering {
+-                    return Err(Error::Unsupported(Gap::TextureBytes {
+-                        pixel_format: texture.descriptor().pixel_format,
+-                        cause: TextureBytesCause::Multisample,
+-                    }));
+-                }
+                 let [level, layer] = [samples.placed.level, samples.placed.layer];
+                 let attachment = texture.attachment_view(level, layer, None, 1)?;
+                 let write = match samples.aspect {
+@@ -292,7 +286,13 @@
+                     format: attachment.format,
+                     samples: attachment.samples,
+                 };
+-                Work::Draw(core.own.draw(&core, key)?, write, attachment)
++                let held = if core.dynamic_rendering {
++                    None
++                } else {
++                    Some(crate::render_pass::BegunHeld::samples(&core, &attachment)?)
++                };
++                let pass = held.as_ref().map(|objects| objects.sample_pass());
++                Work::Draw(core.own.draw(&core, key, pass)?, write, attachment, held)
+             }
+         };
+         let building = self.building();
+@@ -379,7 +379,10 @@
+                 building.count(Metric::BlitBarriers);
+                 building.barrier(command, Reach::Commands, Metric::BlitBarriers);
+             }
+-            Work::Draw(pipeline, write, attachment) => {
++            Work::Draw(pipeline, write, attachment, held) => {
++                if let Some(objects) = &held {
++                    building.keep_render_pass(objects);
++                }
+                 building.hold_attachment_view(&attachment);
+                 let stage = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                     | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
+@@ -455,7 +458,10 @@
+                             .memory_barriers(&earlier)
+                             .image_memory_barriers(&away),
+                     );
+-                    device.cmd_begin_rendering(command, &info);
++                    match &held {
++                        Some(objects) => objects.begin_samples(device, command, area),
++                        None => device.cmd_begin_rendering(command, &info),
++                    }
+                     device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                     device.cmd_set_viewport(command, 0, &[viewport]);
+                     device.cmd_set_scissor(command, 0, &[area]);
+@@ -470,7 +476,10 @@
+                         }
+                         device.cmd_draw(command, 3, 1, 0, 0);
+                     }
+-                    device.cmd_end_rendering(command);
++                    match &held {
++                        Some(_) => device.cmd_end_render_pass2(command, &vk::SubpassEndInfo::default()),
++                        None => device.cmd_end_rendering(command),
++                    }
+                     device.cmd_pipeline_barrier2(
+                         command,
+                         &vk::DependencyInfo::default()

@@ -1,0 +1,92 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1510,12 +1510,48 @@
+     }
+ }
+ 
++// Dedicated export target. Emit only runtime-defined capability names and
++// numbers. Never forward driver text, device identifiers or loader paths.
++#[cfg(target_env = "ohos")]
++const STARTUP: &str = "reims_vgpu::startup";
++
++#[cfg(target_env = "ohos")]
++fn missing_caps(below: &rt::floor::BelowFloor) {
++    use rt::floor::Missing;
++    for item in &below.missing {
++        match item {
++            Missing::Version(_) => log::info!(target: STARTUP, "missing=Vulkan1.3"),
++            Missing::Extension(n) => log::info!(target: STARTUP, "missing={}", n.to_string_lossy()),
++            Missing::Feature { member, .. } => log::info!(target: STARTUP, "missing={member}"),
++            Missing::Limit { name, device, needed } => log::info!(target: STARTUP,
++                "missing={name} value={device} required={needed}"),
++            Missing::QueueFamily => log::info!(target: STARTUP, "missing=graphicsComputeQueue"),
++            Missing::MemoryType { .. } => log::info!(target: STARTUP, "missing=memoryType"),
++            Missing::SetLayout { set } => log::info!(target: STARTUP, "missing=setLayout{set}"),
++            _ => log::info!(target: STARTUP, "missing=other"),
++        }
++    }
++}
++
++fn startup_error(_error: &rt::Error) {
++    #[cfg(target_env = "ohos")]
++    match _error {
++        rt::Error::Vulkan { call, result } =>
++            log::info!(target: STARTUP, "call={call} result={}", result.as_raw()),
++        rt::Error::Loader(_) => log::info!(target: STARTUP, "error=loader"),
++        rt::Error::BelowFloor(why) => missing_caps(why),
++        _ => log::info!(target: STARTUP, "error=runtime"),
++    }
++}
++
+ /// Makes the process's rt device (the module's docs), on a host of pages of `page_size` bytes,
+ /// and logs it, then the answers rt chose its forms on there ([`RtForms`]), then, at warn, the
+ /// library's build and the device's Shared memory type ([`BuildLine`]).
+ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
+-    let instance = crate::os::rt_instance(&crate::os::rt_instance_extensions())?;
+-    let listed = instance.physical_devices()?;
++    let instance = crate::os::rt_instance(&crate::os::rt_instance_extensions()).inspect_err(startup_error)?;
++    let listed = instance.physical_devices().inspect_err(startup_error)?;
++    #[cfg(target_env = "ohos")]
++    log::info!(target: STARTUP, "devices={}", listed.len());
+     let (_, raw) = instance.raw();
+     let mut below = Vec::new();
+     let mut candidates = Vec::new();
+@@ -1525,9 +1561,17 @@
+         let name = (properties.device_name_as_c_str())
+             .map(|name| name.to_string_lossy().into_owned())
+             .unwrap_or_default();
++        #[cfg(target_env = "ohos")]
++        log::info!(target: STARTUP, "api={}.{}.{} driver={}",
++            vk::api_version_major(properties.api_version), vk::api_version_minor(properties.api_version),
++            vk::api_version_patch(properties.api_version), properties.driver_version);
+         match physical.check() {
+             Ok(floor) => candidates.push((physical, floor)),
+-            Err(why) => below.push(format!("{name}: {why}")),
++            Err(why) => {
++                #[cfg(target_env = "ohos")]
++                missing_caps(&why);
++                below.push(format!("{name}: {why}"));
++            }
+         }
+     }
+     for line in &below {
+@@ -1554,6 +1598,8 @@
+         })
+         .collect();
+     let Some(at) = crate::device_choice::chosen(&seen) else {
++        #[cfg(target_env = "ohos")]
++        log::info!(target: STARTUP, "error=noDevice");
+         return Err(Unopened::NoDevice(if below.is_empty() {
+             "the loader lists no physical device".to_owned()
+         } else {
+@@ -1588,7 +1634,9 @@
+     options.block_mappings = Some(Arc::clone(&allocations) as Arc<dyn rt::BlockMappings>);
+     options.pipeline_cache_dir = crate::os::user_cache_directory().map(|dir| dir.join(CACHE));
+     options.pipeline_cache_cap = Some(SHADER_CACHE_CAPACITY);
+-    let device = rt::Device::new(physical, options)?;
++    let device = rt::Device::new(physical, options).inspect_err(startup_error)?;
++    #[cfg(target_env = "ohos")]
++    log::info!(target: STARTUP, "deviceReady=1");
+     // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
+     // from its files from the first (`buffer`'s docs, "Pages no pin takes").
+     #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -1,0 +1,76 @@
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -1064,6 +1064,13 @@
+     /// Set by a creation's end, cleared by the reaper's look at the cache.
+     grown: AtomicBool,
++    // OHOS may terminate the host without quiescing it. Allow up to two extra
++    // small snapshots per device after expensive successful compilations.
++    // The existing reaper still owns every driver read and atomic replacement.
++    #[cfg(target_env = "ohos")]
++    expensive: AtomicBool,
++    #[cfg(target_env = "ohos")]
++    checkpoints: AtomicUsize,
+     /// [`PIPELINE_CACHE_BOUND`], lower in a test.
+     bound: AtomicU64,
+     /// The lowerings, refusals and records waiting for the reaper to write them.
+     pending: Mutex<Pending>,
+@@ -1281,6 +1288,11 @@
+ impl Creation<'_> {
++    #[cfg(target_env = "ohos")]
++    pub(crate) fn mark_expensive(&self) {
++        self.core.caches.expensive.store(true, Relaxed);
++    }
++
+     /// The cache to make the pipeline through; null where the driver made none.
+     pub(crate) fn handle(&self) -> vk::PipelineCache {
+         self.cache
+             .as_ref()
+             .map_or(vk::PipelineCache::null(), |cache| cache.0)
+@@ -1385,6 +1397,10 @@
+             creating: AtomicUsize::new(0),
+             created: AtomicU64::new(0),
+             grown: AtomicBool::new(false),
++            #[cfg(target_env = "ohos")]
++            expensive: AtomicBool::new(false),
++            #[cfg(target_env = "ohos")]
++            checkpoints: AtomicUsize::new(0),
+             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
+             pending: Mutex::new(Pending::new(PENDING_BYTES)),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1833,7 +1849,22 @@
+         let written = lock(&self.pipelines).written;
++        let doubled = size >= written.saturating_mul(2);
++        #[cfg(target_env = "ohos")]
++        let checkpoint = {
++            let costly = self.expensive.swap(false, Relaxed);
++            let extra = costly && !doubled && size > written && size <= 16 << 20
++                && self.checkpoints.load(Relaxed) < 2 && self.blob_to_write().is_some();
++            if costly {
++                log::info!(target: "reims_vgpu::pipeline",
++                    "cache bytes={size} previous={written} extra={}", u8::from(extra));
++            }
++            if extra { self.checkpoints.fetch_add(1, Relaxed); }
++            extra
++        };
++        #[cfg(not(target_env = "ohos"))]
++        let checkpoint = false;
+         let path = self
+             .blob_to_write()
+-            .filter(|_| size > written && size >= written.saturating_mul(2))?;
++            .filter(|_| size > written && (doubled || checkpoint))?;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         counters.read_cache_data();
+         // SAFETY: the cache is the device's.
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1820,6 +1820,10 @@
+     let made = crate::driver_guard::guarded(|| create(handle));
+     let elapsed = host_time().saturating_sub(began);
+     core.counters.pipeline_creation(elapsed);
++    #[cfg(target_env = "ohos")]
++    if elapsed >= 1_000_000_000 && matches!(&made, Ok(Ok(_))) {
++        creation.mark_expensive();
++    }
+     drop(creation);
+     // Exclude waiting to acquire the cache. Never emit entry names, shader
+     // bytes, addresses or cache keys. Report only slow calls and failures.

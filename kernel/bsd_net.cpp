@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
+#include "mac_tcp_info.h"
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -19,7 +20,16 @@
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "kevent.h"
+#include "mac_pipe.h"
 #include "log.h"
+#include "signals.h"
+#include "loader.h"
+#include "mac_dns.h"
+#include "mac_service_script.h"
+#include "ipc.h"
+#include "proc.h"
+#include "mac_link.h"
+#include "host_memory.h"
 #include "path.h"
 #include "shm.h"
 #include <iterator>
@@ -38,7 +48,7 @@ template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
-constexpr uint32_t kInterfaceIndex = 4;
+constexpr uint32_t kLegacyIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
 
 // Tracks inert PF_SYSTEM control socketpairs so blocking sends cannot hang if their
@@ -88,8 +98,66 @@ struct LocalNames {
     ino_t ino;
     LocalName local, peer;
   } entries[2048];
+  maclink::Cache route;
+  maclink::Resolver resolver;
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+  service_script::Listener check;
+#endif
 };
 LocalNames* locals;
+// Only the full socket profile uses a guest DNS daemon and Unix datagrams.
+// Desktop launchd needs stream listeners even with the host DNS bridge.
+bool local_datagrams;
+
+// Same IPv4 source and link identity for NECP, IP_OUT_IF and connectx.
+// Never hold the shared lock across getifaddrs, which can block.
+maclink::Link socket_link(int fd, const sockaddr_storage* address = nullptr) {
+  if (!loader::macos_profile()) return {"en0", kLegacyIndex, 3, 1500};
+  const auto* six = address && address->ss_family == AF_INET6 ?
+      reinterpret_cast<const sockaddr_in6*>(address) : nullptr;
+  const uint32_t source = !address ? maclink::source_address(fd) :
+      address->ss_family == AF_INET ? reinterpret_cast<const sockaddr_in*>(address)->sin_addr.s_addr : 0;
+  if (!source && !six) return {};
+  const uint64_t now = maclink::now_ns();
+  if (locals) {
+    shm::Hold hold(locals->lock);
+    if (locals->route.valid(source, now)) return locals->route.link;
+  }
+  ifaddrs* entries = nullptr;
+  if (getifaddrs(&entries)) return {};
+  auto link = maclink::find(entries, source, six);
+  freeifaddrs(entries);
+  if (link.index) link.mtu = maclink::interface_mtu(fd, link.name);
+  if (source && link.index && locals) {
+    shm::Hold hold(locals->lock);
+    if (locals->route.stamp <= now) locals->route = {now, source, link};
+  }
+  return link;
+}
+
+// Desktop profile: enable only the service families tested with launchd.
+// Check the volume-relative resolved path, including aliases of /var.
+bool desktop_listener(std::string_view path) {
+  constexpr std::string_view data = "/System/Volumes/Data";
+  if (path.starts_with(data)) path.remove_prefix(data.size());
+  if (path.starts_with("/private/")) path.remove_prefix(8);
+  // Failed bind leaves launchd retrying these on-demand services even
+  // when no local client has requested them. Keep exact filesystem names
+  // under the guest root, using LocalPath for both bind and connect.
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+  if (service_script::endpoint(path) && getenv("MINE_TEST_LOCAL_SERVICES"))
+    return true;
+#endif
+  if (path == "/var/run/filesystemui.socket" || path == "/var/run/vpncontrol.sock" ||
+      path == "/var/run/mDNSResponder" || path == "/var/run/portmap.socket" ||
+      path == "/var/run/.sim_diagnosticd_socket" || path == "/var/run/cupsd") return true;
+  for (std::string_view prefix : {"/var/rpc/ncalrpc/", "/var/rpc/ncacn_np/"}) {
+    if (!path.starts_with(prefix)) continue;
+    const auto leaf = path.substr(prefix.size());
+    return !leaf.empty() && leaf != "." && leaf != ".." && leaf.find('/') == std::string_view::npos;
+  }
+  return false;
+}
 
 LocalName socket_name(int fd, bool peer, const LocalName* assign = nullptr) {
   struct stat st{};
@@ -112,6 +180,9 @@ LocalName socket_name(int fd, bool peer, const LocalName* assign = nullptr) {
 struct LocalPath {
   int pin = -1;
   LocalName name{};
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+  bool service_check=false;
+#endif
   ~LocalPath() { if (pin >= 0) close(pin); }
   LocalPath() = default;
   LocalPath(const LocalPath&) = delete;
@@ -126,6 +197,10 @@ struct LocalPath {
     const size_t root = path::root_len();
     if (root <= 1 || strncmp(host, path::root(), root) || host[root] != '/' || !host[root+1])
       return d::EACCES_;
+    if (!local_datagrams && !desktop_listener(host + root)) return d::EAFNOSUPPORT_;
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+    service_check=service_script::endpoint(host+root) && getenv("MINE_TEST_LOCAL_SERVICES");
+#endif
     constexpr int flags = O_PATH | O_CLOEXEC | O_NOFOLLOW;
     pin = open(path::root(), flags | O_DIRECTORY);
     if (pin < 0) return d::err(errno);
@@ -262,7 +337,15 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     msg.msg_namelen = peer.len;
   }
   if (!receive) {
-    if (h.control_len) return Sys::fail(d::ENOTSUP_);
+    if (h.control_len) {
+      struct DarwinRights { uint32_t size; int level, type, port; } rights;
+      if (!loader::macos_profile() || h.control_len != sizeof rights) return Sys::fail(d::ENOTSUP_);
+      if (!vm::range_in_guest(h.control, sizeof rights)) return Sys::fail(d::EFAULT_);
+      memcpy(&rights, gp<void>(h.control), sizeof rights);
+      if (rights.size != sizeof rights || rights.level != 0xffff || rights.type != 1)
+        return Sys::fail(d::ENOTSUP_);
+      return host(macdns::send_status_port(fd, rights.port, msg, flags));
+    }
     int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) ? MSG_DONTWAIT : 0);
     const bool local = local_datagram(fd, peer);
     return sent(sendmsg(fd, &msg, sflags | (local ? MSG_DONTWAIT : 0)), local);
@@ -290,7 +373,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
 }
 
 Sys open_socket(int domain, int type, int protocol) {
-  if (domain == 1 && locals) {
+  if (domain == 1 && (local_datagrams || (type == SOCK_STREAM && loader::macos_profile()))) {
     if (protocol || (type != SOCK_STREAM && type != SOCK_DGRAM))
       return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(AF_UNIX, type, 0);
@@ -308,7 +391,10 @@ Sys open_socket(int domain, int type, int protocol) {
         (protocol && protocol != IPPROTO_TCP && protocol != IPPROTO_UDP))
       return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(domain == 2 ? AF_INET : AF_INET6, type, protocol);
-    if (fd >= 0) set_inert_ctl(fd, false);
+    if (fd >= 0) {
+      set_inert_ctl(fd, false);
+      if (type == SOCK_STREAM && loader::macos_profile()) kevent::socket_opened(fd);
+    }
     return host(fd);
   }
   // PF_SYSTEM: configd needs an event socket even when no events arrive.
@@ -354,7 +440,10 @@ Sys listen_socket(int fd, int backlog) {
   if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6) &&
       setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0)
     ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
-  return host(listen(fd, backlog));
+  Sys result = host(listen(fd, backlog));
+  if (!result.err && (domain == AF_INET || domain == AF_INET6) && loader::macos_profile())
+    kevent::socket_listening(fd);
+  return result;
 }
 
 // (fd, sockaddr* peer, socklen_t* len)
@@ -387,6 +476,18 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
 Sys connect_socket(int fd, Address& dst) {
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) {
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+    if (!result.err && dst.storage.ss_family==AF_UNIX && dst.local.service_check && locals) {
+      const auto stamp=service_script::Listener::now();
+      proc::note_service_connect(stamp);
+      locals->check.connected(stamp);
+#if defined(MINE_TECH_PREVIEW)
+      // The caller may wait here before its first Mach registration.
+      // Reuse its normal sampler instead of expiring the exec sample.
+      ipc::watch_service_sleep();
+#endif
+    }
+#endif
     if (dst.storage.ss_family == AF_UNIX) socket_name(fd, true, &dst.local.name);
     kevent::socket_connecting(fd);
   }
@@ -395,6 +496,18 @@ Sys connect_socket(int fd, Address& dst) {
 
 Sys socket_option(int fd, const uint64_t* a, bool get) {
   int level = a[1], opt = a[2];
+  if (level == IPPROTO_TCP && opt == 0x106 && loader::macos_profile()) {
+    if (!get) return Sys::fail(d::ENOPROTOOPT_);
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    idroid::mactcp::ConnectionInfo info{};
+    const socklen_t copied = a[3] ? std::min(*len, socklen_t(sizeof info)) : 0;
+    if (copied && !vm::range_in_guest(a[3], copied)) return Sys::fail(d::EFAULT_);
+    if (idroid::mactcp::query(fd, info) < 0) return Sys::fail(d::err(errno));
+    if (copied) memcpy(gp<void>(a[3]), &info, copied);
+    *len = copied;
+    return Sys::ok();
+  }
   int domain;
   socklen_t domain_len = sizeof domain;
   if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &domain_len) < 0) {
@@ -421,7 +534,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
-  const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
+  const bool out_if = get && opt == kIpOutIf && (level == IPPROTO_IP ||
+      (level == IPPROTO_IPV6 && domain == AF_INET6 && loader::macos_profile()));
+  bool nread = false;
   bool nosigpipe = false;
   bool is_timeval = false;
   if (level == 0xffff) {
@@ -437,6 +552,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1006: opt = SO_RCVTIMEO; is_timeval = true; break;
       case 0x1007: opt = SO_ERROR; break;
       case 0x1008: opt = SO_TYPE; break;
+      case 0x1020: // SO_NREAD
+        if (!get || !loader::macos_profile()) return Sys::fail(d::ENOPROTOOPT_);
+        nread = true;
+        break;
       case 0x1022:
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
@@ -447,8 +566,26 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     opt = IP_TOS;
   } else if (level == IPPROTO_TCP && opt == 1) {
     opt = TCP_NODELAY;
+  } else if (level == IPPROTO_TCP && opt == 2 && loader::macos_profile()) {
+    opt = TCP_MAXSEG;
+  } else if (level == IPPROTO_TCP && opt == 0x10 && loader::macos_profile()) {
+    opt = TCP_KEEPIDLE;  // Darwin TCP_KEEPALIVE, seconds
+  } else if (level == IPPROTO_TCP && opt == 0x101 && loader::macos_profile()) {
+    opt = TCP_KEEPINTVL;
+  } else if (level == IPPROTO_TCP && opt == 0x102 && loader::macos_profile()) {
+    opt = TCP_KEEPCNT;
   } else if (level == IPPROTO_IPV6 && opt == 27) {
     opt = IPV6_V6ONLY;
+  } else if (level == IPPROTO_IPV6 && opt == 36 && loader::macos_profile()) {
+    opt = IPV6_TCLASS;
+#ifdef IPV6_DONTFRAG
+  } else if (level == IPPROTO_IPV6 && opt == 62 && loader::macos_profile()) {
+    opt = IPV6_DONTFRAG;
+#endif
+#ifdef TCP_NOTSENT_LOWAT
+  } else if (level == IPPROTO_TCP && opt == 0x201 && loader::macos_profile()) {
+    opt = TCP_NOTSENT_LOWAT;
+#endif
   } else if (!out_if) {
     return Sys::fail(d::ENOPROTOOPT_);
   }
@@ -482,10 +619,31 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
   auto* len = gp<socklen_t>(a[4]);
-  if (out_if || nosigpipe || (level == SOL_SOCKET && opt == SO_ERROR)) {
+  if (level == SOL_SOCKET && opt == SO_ERROR && loader::macos_profile()) {
+    // Darwin consumes the pending error once. Translate the complete errno
+    // before truncating for sooptcopyout, even for a zero-length query.
+    const socklen_t copied = a[3] ? std::min(*len, socklen_t(sizeof(int))) : 0;
+    if (copied && !vm::range_in_guest(a[3], copied)) return Sys::fail(d::EFAULT_);
+    int value = 0;
+    socklen_t size = sizeof value;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size) < 0)
+      return Sys::fail(d::err(errno));
+    if (value) value = d::err(value);
+    if (copied) memcpy(gp<void>(a[3]), &value, copied);
+    *len = copied;
+    return Sys::ok();
+  }
+  if (out_if || nread || nosigpipe || (level == SOL_SOCKET && opt == SO_ERROR)) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
+    if (nread) {
+      // For datagrams FIONREAD returns the first datagram's length.
+      if (::ioctl(fd, FIONREAD, &value) < 0) return Sys::fail(d::err(errno));
+      *len = sizeof value;
+      memcpy(gp<void>(a[3]), &value, sizeof value);
+      return Sys::ok();
+    }
     *len = sizeof value;
     if (nosigpipe) {
       value = 1;
@@ -493,8 +651,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
-      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
-      else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
+      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) {
+        sockaddr_storage local{};
+        size = sizeof local;
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &size)) return Sys::fail(d::err(errno));
+        value = socket_link(fd, &local).index;
+      } else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
     } else {
       if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));
       if (value) value = d::err(value);
@@ -507,16 +669,24 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
 }
 
 // A UDP connect selects a route without sending any packets.
-bool ipv4_route() {
+maclink::Link ipv4_route(uint32_t* source=nullptr) {
   int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return false;
+  if (fd < 0) return {};
   sockaddr_in dst{};
   dst.sin_family = AF_INET;
   dst.sin_port = htons(80);
   dst.sin_addr.s_addr = htonl(0xc0000201);
-  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
+  maclink::Link link{};
+  if (!connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst)) link = socket_link(fd);
+  if (source && link.index) *source=maclink::source_address(fd);
   close(fd);
-  return ok;
+  return link;
+}
+
+maclink::PathInfo path_info(uint32_t index, uint32_t source) {
+  if (!locals || !index || !source) return {};
+  shm::Hold hold(locals->lock);
+  return locals->resolver.for_route(index,source,maclink::now_ns());
 }
 
 Sys necp_action(const uint64_t* a) {
@@ -527,17 +697,28 @@ Sys necp_action(const uint64_t* a) {
   if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
   if (a[1] == 9) {  // COPY_INTERFACE
+    // Darwin necp_interface_details uses IFXNAMSIZ (IFNAMSIZ + 8).
+    // This is a guest wire layout, independent of the host's ifreq.
     struct Interface {
-      char name[16];
+      char name[24];
       uint32_t index, generation, type, delegate, flags, mtu;
     };
+    static_assert(sizeof(Interface) == 48 && __builtin_offsetof(Interface, flags) == 40);
     if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
     Interface iface{};
-    if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
-    else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
-    else return Sys::fail(d::ENOENT_);
+    if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
+    else {
+      uint32_t source=0;
+      const auto link = ipv4_route(&source);
+      if (!req_index || req_index != link.index) return Sys::fail(d::ENOENT_);
+      const bool dns=!loader::macos_profile() || !getenv("MINE_DESKTOP_NET") ||
+                     path_info(link.index,source).generation;
+      iface = {{}, link.index, 1, link.type, 0, dns ? 0x1400u : 0x1000u, link.mtu ? link.mtu : 1500u};
+      static_assert(sizeof link.name <= sizeof iface.name);
+      memcpy(iface.name, link.name, sizeof link.name);
+    }
     memset(buf, 0, size);
     memcpy(buf, &iface, sizeof iface);
     return Sys::ok();
@@ -552,13 +733,28 @@ Sys necp_action(const uint64_t* a) {
     case 4: case 16: case 26: {
       static constexpr uint8_t empty[16]{};
       if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
-      // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
-      struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
-      bool up = ipv4_route();
-      Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
-      if (size < sizeof result) return Sys::fail(d::ERANGE_);
-      memcpy(buf, result, sizeof result);
-      return Sys::ok(sizeof result);
+      uint32_t source=0;
+      const auto link=ipv4_route(&source);
+      const auto length = maclink::path_result(buf, size, link, loader::macos_profile(),path_info(link.index,source));
+      return length ? Sys::ok(length) : Sys::fail(d::ERANGE_);
+    }
+    case 8: { // NECP_CLIENT_ACTION_COPY_AGENT
+      if (!locals || !loader::macos_profile()) return Sys::fail(d::ENOTSUP_);
+      if (!size) return Sys::fail(d::EINVAL_);
+      uint32_t source=0;
+      const auto link=ipv4_route(&source);
+      maclink::Resolver resolver;
+      {
+        shm::Hold hold(locals->lock);
+        resolver=locals->resolver;
+      }
+      uint8_t uuid[16], reply[sizeof(maclink::AgentHeader)+sizeof resolver.state.data];
+      if (copy_local(uuid,id,sizeof uuid)!=sizeof uuid) return Sys::fail(d::EFAULT_);
+      const auto path=resolver.for_route(link.index,source,maclink::now_ns());
+      const int error=resolver.copy_agent(uuid,reply,std::min(size,sizeof reply),path);
+      if (error) return Sys::fail(d::err(error));
+      const auto length=sizeof(maclink::AgentHeader)+resolver.bytes;
+      return copy_local(buf,reply,length)==ssize_t(length) ? Sys::ok() : Sys::fail(d::EFAULT_);
     }
     case 17:  // ADD_FLOW
       if (size < 36) return Sys::fail(d::EINVAL_);
@@ -569,6 +765,51 @@ Sys necp_action(const uint64_t* a) {
   }
 }
 }  // namespace
+
+Sys net_publish_resolver(const uint64_t* a) {
+  maclink::PathState state{};
+  if (!locals || !a[4] || a[2] || a[5]<12 || a[5]>sizeof state) return Sys::fail(d::EINVAL_);
+  if (!vm::range_in_guest(a[4],a[5]) ||
+      copy_local(&state,gp<const void>(a[4]),a[5])!=ssize_t(a[5])) return Sys::fail(d::EFAULT_);
+  if (state.internet>1 || state.index>UINT16_MAX) return Sys::fail(d::EINVAL_);
+  shm::Hold hold(locals->lock);
+  locals->resolver.update(state,uint32_t(a[5]-12),maclink::now_ns());
+  return Sys::ok();
+}
+
+// SIOCGCONNINFO for one established Internet flow. A probe must not
+// consume SO_ERROR, initiate a connection or report speculative endpoints.
+Sys net_connection_info(int fd, uint64_t addr) {
+  maclink::ConnectionInfo info;
+  if (!addr || !vm::range_in_guest(addr, sizeof info) ||
+      copy_local(&info, gp<const void>(addr), sizeof info) != sizeof info)
+    return Sys::fail(d::EFAULT_);
+  if (info.cid > 1 || info.aux || info.aux_len) return Sys::fail(d::ENOTSUP_);
+  sockaddr_storage local{}, peer{};
+  socklen_t size = sizeof local;
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &size)) return Sys::fail(d::err(errno));
+  if (local.ss_family != AF_INET && local.ss_family != AF_INET6) return Sys::fail(d::EAFNOSUPPORT_);
+  size = sizeof peer;
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) return Sys::fail(d::err(errno));
+  if (peer.ss_family != local.ss_family) return Sys::fail(d::EAFNOSUPPORT_);
+  uint8_t src[sizeof(sockaddr_in6)], dst[sizeof(sockaddr_in6)];
+  const size_t src_cap = info.src ? info.src_len : 0, dst_cap = info.dst ? info.dst_len : 0;
+  info.src_len = maclink::endpoint(local, src, src_cap);
+  info.dst_len = maclink::endpoint(peer, dst, dst_cap);
+  const size_t ns = std::min<size_t>(info.src_len, src_cap);
+  const size_t nd = std::min<size_t>(info.dst_len, dst_cap);
+  if ((ns && !vm::range_in_guest(info.src, ns)) || (nd && !vm::range_in_guest(info.dst, nd)))
+    return Sys::fail(d::EFAULT_);
+  info.flags = 2; // CIF_CONNECTED
+  info.index = socket_link(fd, &local).index;
+  info.error = 0;
+  info.aux_type = 0;
+  if ((ns && copy_local(gp<void>(info.src), src, ns) != ssize_t(ns)) ||
+      (nd && copy_local(gp<void>(info.dst), dst, nd) != ssize_t(nd)) ||
+      copy_local(gp<void>(addr), &info, sizeof info) != sizeof info)
+    return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
 
 void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 
@@ -586,6 +827,16 @@ Sys resolve4(const uint64_t* a) {
   *len = 0;
   if (!cap) return Sys::ok();
   if (!vm::range_in_guest(a[2], cap)) return Sys::fail(d::EFAULT_);
+#ifdef __OHOS__
+  char host_name[255]{};
+  memcpy(host_name, name, a[5]);
+  macdns::Record records[16];
+  size_t count = macdns::lookup(host_name, AF_INET, records, 16);
+  for (size_t i = 0; i < count && *len + 4 <= cap; ++i) {
+    memcpy(gp<uint8_t>(a[2]) + *len, records[i].data, 4);
+    *len += 4;
+  }
+#else
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return Sys::fail(d::err(errno));
   timeval tv{5, 0};
@@ -612,10 +863,24 @@ Sys resolve4(const uint64_t* a) {
     }
   }
   close(fd);
+#endif
   return Sys::ok();
 }
 
-void init_local_sockets() { locals = shm::make<LocalNames>(); }
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+unsigned service_socket_demand(uint64_t& stamp) {
+  return locals ? locals->check.demand(service_script::Listener::now(),&stamp) : 0;
+}
+#endif
+
+void init_local_sockets(bool datagrams) {
+  locals = shm::make<LocalNames>();
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+  new (&locals->check) service_script::Listener{};
+#endif
+  local_datagrams = datagrams;
+  ILOG(kLoad, "macOS path sockets stream=1 datagram=%d hostDNS=%d", datagrams, !datagrams);
+}
 
 bool net_call(int n, const uint64_t* a, Sys* out) {
   int fd = a[0];
@@ -646,7 +911,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (a[5] || (ep.srcif && ep.srcif != (loader::macos_profile() ? ipv4_route().index : kLegacyIndex))) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       // WebKit retries QUIC path migration indefinitely without NECP flow
@@ -671,6 +936,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_bind: case B_connect: case B_connect_nocancel: {
+      if (n != B_bind && !local_datagrams && loader::macos_profile() && a[2] <= kLocalSize &&
+          vm::range_in_guest(a[1], a[2]) && macdns::endpoint(gp<uint8_t>(a[1]), a[2])) {
+        *out = host(macdns::attach(fd));
+        // attach() replaces the client socket while retaining its flags.
+        if (!out->err) macpipe::remember(fd);
+        ILOG(kLoad, "macOS DNS client %s status %d", g_exe_path, int(out->err));
+        return true;
+      }
       Address addr;
       int e = addr.read(a[1], a[2], n == B_bind);
       if (e == d::EAFNOSUPPORT_ && n != B_bind && gp<uint8_t>(a[1])[1] == 32)
@@ -678,8 +951,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       else if (e) *out = Sys::fail(e);
       else if (n == B_bind) {
         *out = host(bind(fd, addr.ptr(), addr.len));
-        if (!out->err && addr.storage.ss_family == AF_UNIX)
+        if (!out->err && addr.storage.ss_family == AF_UNIX) {
           socket_name(fd, false, &addr.local.name);
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+          if (addr.local.service_check && locals) locals->check.bound(fd);
+#endif
+        }
       } else *out = connect_socket(fd, addr);
       return true;
     }

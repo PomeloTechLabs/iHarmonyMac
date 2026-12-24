@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+
+namespace idroid::pressure {
+struct HostRamTier {
+  uint64_t floor_kib{};
+  uint64_t expand_avail_kib{};
+  uint64_t expand_free_kib{};
+  uint64_t launch_ceiling_kib{};
+  unsigned extra_slots{};
+};
+
+// Guest admission estimates by host MemTotal. The OS group kill threshold
+// is unknown. Neither the estimate nor these limits are package PSS.
+inline constexpr HostRamTier host_ram_tier(uint64_t total_kib) {
+  if (total_kib >= 28ull * 1024 * 1024)
+    return {4ull << 20, 7680ull << 10, 1536ull << 10, 8704ull << 10, 64};
+  if (total_kib >= 20ull * 1024 * 1024)
+    return {3584ull << 10, 7168ull << 10, 1280ull << 10, 5120ull << 10, 0};
+  if (total_kib >= 14ull * 1024 * 1024)
+    return {2560ull << 10, 5ull << 20, 1ull << 20, 5120ull << 10, 0};
+  if (total_kib >= 10ull * 1024 * 1024)
+    return {2ull << 20, 4ull << 20, 1ull << 20, 5120ull << 10, 0};
+  return {0, 0, 0, 5120ull << 10, 0};
+}
+
+// Publish the tier as a single value, including across a host fork.
+inline std::atomic<uint64_t>& runtime_ram_kib() {
+  static std::atomic<uint64_t> value{0};
+  return value;
+}
+inline HostRamTier runtime_tier() {
+  return host_ram_tier(runtime_ram_kib().load(std::memory_order_relaxed));
+}
+inline uint64_t runtime_extra_ceiling_kib() {
+  return runtime_tier().launch_ceiling_kib - host_ram_tier(0).launch_ceiling_kib;
+}
+// Search only the caller's existing interactive range. Keep the lower
+// positions available for page and input helpers.
+template<class Process, size_t N>
+int free_ui_slot(const Process (&table)[N],unsigned first,unsigned end,unsigned keep=4) {
+  if (first>=end || end>N) return -1;
+  int slot=-1;
+  for (unsigned k=end;k>first;--k) {
+    if (table[k-1].used) continue;
+    if (slot<0) slot=int(k-1);
+    if (!keep) return slot;
+    --keep;
+  }
+  return -1;
+}
+
+// Only for a fresh, page-aligned, shared anonymous mapping before the
+// first guest runs. Include a page only after comparing every byte.
+template<class Drop>
+size_t sparse_zeros(void* mapping, size_t length, size_t page, Drop drop) {
+  static constexpr uint8_t zero[16384]{};
+  if (!mapping || (page!=4096 && page!=16384) ||
+      reinterpret_cast<uintptr_t>(mapping)%page) return 0;
+  auto* data=static_cast<uint8_t*>(mapping);
+  const size_t end=length-length%page;
+  size_t skipped=0,start=0;
+  for (size_t i=0;i<end;i+=page) {
+    if (!memcmp(data+i,zero,page)) continue;
+    if (i>start) {
+      if (!drop(data+start,i-start)) return skipped;
+      skipped+=i-start;
+    }
+    start=i+page;
+  }
+  if (end>start && drop(data+start,end-start)) skipped+=end-start;
+  return skipped;
+}
+
+// AbilityConstant.MemoryLevel -> XNU NOTE_MEMORYSTATUS_PRESSURE_*.
+// UI_HIDDEN describes visibility only. A moderate level clears a prior
+// low-memory condition without generating a spurious startup notification.
+constexpr uint8_t normal = 1, warning = 2, critical = 4;
+constexpr uint8_t level(int value) {
+  switch (value) {
+    case 0: case 4: return normal;
+    case 1: case 5: return warning;
+    case 2: case 6: return critical;
+    default: return 0;
+  }
+}
+
+// Multiple content workers can put the desktop under pressure while
+// each is well below the single-process limit. Only the GUI client
+// that owns the pool can decide which pages are safe to release.
+struct PoolOwner {
+  int32_t pid{};
+  int task{-1};
+  unsigned pages{};
+  uint64_t kib{};
+  uint64_t settled_birth{}, newest_birth{};
+};
+
+template<class Process, size_t N>
+PoolOwner pool_owner(const Process (&procs)[N], uint64_t kib, unsigned measured,
+                     unsigned live, uint64_t now) {
+  PoolOwner result;
+  if (!now || !live || measured*5<live*4 || kib<3800ull*1024+runtime_extra_ceiling_kib()) return result;
+  for (const auto& app:procs) {
+    if (!app.used || app.exited || !app.gui_client || app.pid<=1 ||
+        app.task<0 || app.host_pid<=0) continue;
+    unsigned pages=0;
+    uint64_t settled=0, newest=0;
+    for (const auto& p:procs) {
+      if (!p.used || p.exited || !p.content_worker || p.content_owner<=2 || p.host_pid<=0 ||
+          !p.content_birth || now<p.content_birth) continue;
+      if (p.content_owner!=app.coalition[0] && p.content_owner!=app.coalition[1]) continue;
+      if (p.content_birth>newest) newest=p.content_birth;
+      if (now-p.content_birth<2000000000ull) continue;
+      if (p.content_birth>settled) settled=p.content_birth;
+      ++pages;
+    }
+    if (pages>=2 && pages>result.pages) result={app.pid,app.task,pages,kib,settled,newest};
+  }
+  return result;
+}
+
+// Cached estimate from the service sampler. Never infer pressure from
+// unknown task charges alone. This is a trim signal, not an OOM limit.
+struct DesktopUsage {
+  uint64_t kib{};
+  unsigned measured{}, live{};
+  uint64_t pending_kib{};
+  static constexpr uint64_t launch_ceiling=host_ram_tier(0).launch_ceiling_kib;
+  static void configure_for_ram(uint64_t total_kib) {
+    runtime_ram_kib().store(total_kib,std::memory_order_relaxed);
+  }
+  static bool configure_first_sample(uint64_t total_kib) {
+    uint64_t unset=0;
+    return total_kib && runtime_ram_kib().compare_exchange_strong(unset,total_kib,std::memory_order_relaxed);
+  }
+  static void reset_runtime_limits() {
+    configure_for_ram(0);
+  }
+  static uint64_t active_ceiling_kib() {
+    return runtime_tier().launch_ceiling_kib;
+  }
+  static uint64_t extra_ceiling_kib() {
+    return runtime_extra_ceiling_kib();
+  }
+  static unsigned extra_slots() {
+    return runtime_tier().extra_slots;
+  }
+  // A direct user spawn may be the first capacity query in this process.
+  static bool sample_child(int parent, unsigned euid) {
+    const auto total=runtime_ram_kib().load(std::memory_order_relaxed);
+    return parent>1 && euid==501 && (!total || host_ram_tier(total).extra_slots);
+  }
+  // Fully sampled synchronous work shares the same two budgets as the
+  // GUI's direct worker. Neither shared-page estimates nor swap are credit.
+  bool fits_launch(unsigned spare_mib,unsigned cost_mib,unsigned charged_expired=0) const {
+    const uint64_t ceiling=active_ceiling_kib();
+    const uint64_t cost=uint64_t(cost_mib)<<10;
+    return live && measured<=live && live-measured==charged_expired &&
+           charged_expired<=2 && cost_mib>128*charged_expired && kib && cost<=ceiling &&
+           spare_mib>=cost_mib && kib<=ceiling-cost &&
+           pending_kib<=ceiling-cost-kib &&
+           pending_kib<=(uint64_t(spare_mib-cost_mib)<<10);
+  }
+  // Last resort only. Do not borrow from the dedicated desktop reserves.
+  // The caller samples the host outside the process lock, then checks
+  // eligibility, pressure and the same reservation it will publish.
+  template<class Process, size_t N>
+  int overflow_slot(const Process (&table)[N],unsigned first,uint64_t checked,uint64_t now,
+                    unsigned spare_mib,unsigned cost_mib) const {
+    const unsigned extra=extra_slots();
+    if (!extra || first>=N || extra>N-first || !checked || now<checked || now-checked>=500000000ull ||
+        spare_mib>640 || !fits_launch(spare_mib,cost_mib)) return -1;
+    for (unsigned i=first;i<first+extra;++i)
+      if (!table[i].used) return int(i);
+    return -1;
+  }
+  bool large(bool was_large) const {
+    return live && measured<=live && measured*5>=live*4 &&
+           kib>=((was_large ? 3968ull : 4096ull)*1024 + extra_ceiling_kib());
+  }
+  // Only count measured memory when selecting smaller cache owners.
+  // One newly spawned process still carries a 20 MiB placeholder.
+  bool crowded() const {
+    return live>=176 && measured<=live && measured*5>=live*4 &&
+           kib>=(((4864ull+20ull*(live-measured))<<10) + extra_ceiling_kib());
+  }
+  // Check a new GUI or WebContent job *before* creating its proxy. Spare
+  // system RAM is not a guarantee that the whole app group may grow.
+  // Keep servicing existing windows, login and their XPC dependencies.
+  bool defer_window(bool page,unsigned spare_mib) const {
+    // A single large application can fill the same memory budget with
+    // fewer processes. Check WebContent from the start of the crowded
+    // range. Keep the existing threshold for ordinary GUI launches.
+    if (live<(page ? 176u : 184u)) return false;
+    const unsigned cost=page ? 192u : 128u;
+    const auto ceiling=active_ceiling_kib();
+    const auto limit=ceiling-(uint64_t(cost)<<10);
+    // An app and its helpers can still be growing between polls. When
+    // measured memory alone is >=4 GiB (+ tier offset), include those
+    // reservations in the ceiling even before reaching the cache-trim
+    // threshold. Do not lower the host-surplus gate for an otherwise
+    // uncrowded desktop.
+    if (!crowded())
+      return pending_kib && large(false) &&
+             kib>=(((4096ull+20ull*(live-measured))<<10) + extra_ceiling_kib()) &&
+             (kib>limit || pending_kib>limit-kib);
+    return kib>limit || pending_kib>limit-kib || spare_mib<cost ||
+           pending_kib>(uint64_t(spare_mib-cost)<<10);
+  }
+  // Only pace retryable work while a window, page or worker is growing.
+  // Unknown tasks alone must not trigger the 4 GiB pressure threshold.
+  // Keep the original 20 MiB charge for the next service and use the
+  // same host surplus as first_worker. A saturated reading stays exempt.
+  bool wait_for_launch(unsigned spare) const {
+    if (!pending_kib || spare>=640 || !large(false) ||
+        kib<(((4096ull+20ull*(live-measured))<<10) + extra_ceiling_kib())) return false;
+    const uint64_t ceiling=active_ceiling_kib(), extra=20ull<<10;
+    const uint64_t room=uint64_t(spare)<<10;
+    return kib>ceiling-extra || pending_kib>ceiling-extra-kib ||
+           room<extra || pending_kib>room-extra;
+  }
+  // A GUI app can launch its first worker directly, without xpcproxy.
+  // Only borrow one of the existing interactive positions. A new worker
+  // on Pro S reached 313208 KiB before its first trim. Charge 320 MiB
+  // against both half the host surplus and the active guest budget.
+  template<class Parent, size_t N, class Focus>
+  bool first_worker(const Parent& p,const Parent (&table)[N],const Focus& focus,uint64_t now,unsigned spare) const {
+    if (!(live>=180 && live<=181+extra_slots() && fits_launch(spare,320) &&
+           p.used && !p.exited && p.gui_client && p.pid>1 && p.ppid==1 &&
+           p.host_pid>0 && p.start_ticks && p.cred.euid==501 && !p.forks &&
+           p.pid==focus.front_pid && focus.front_since && focus.front_since<=focus.front_seen &&
+           now>=focus.front_seen && now-focus.front_seen<=1000000000ull &&
+           now-focus.front_since<=20000000000ull)) return false;
+    // NOTE_FORK is published only after the host fork succeeds. Also
+    // cover the slot between reservation and that publication.
+    for (const auto& child:table) if (child.used && child.ppid==p.pid) return false;
+    return true;
+  }
+  // Shared by fork and spawn. Include tasks still binding to a host
+  // process, but don't let unknown-task charges alone trigger a pause.
+  // The sampler reserves half the surplus above the tier floor (max 640 MiB).
+  // A saturated reading is ample headroom for the regular slot policy.
+  // These are trial pacing limits, not an estimate of an OS kill limit.
+  bool pause_growth(bool interactive, unsigned surplus_mib) const {
+    if (surplus_mib>=640 || live<(interactive ? 184u : 180u) || !large(false)) return false;
+    const uint64_t unknown_kib=uint64_t(live-measured)*20*1024;
+    return kib>=unknown_kib+(4096ull<<10)+extra_ceiling_kib();
+  }
+};
+
+struct ResidentProbe {
+  unsigned slot;
+  int32_t pid;
+  uint64_t identity;
+  uint32_t anon{};
+  uint64_t stamp{};
+  uint32_t exec{};
+};
+
+// Local desktop policy, independent of the host's memory level. At high
+// occupancy give subscribed guest caches a chance to trim. Bound fanout
+// per tick and track the task creation serial, never just the slot.
+template<unsigned Slots>
+struct DesktopPressure {
+  // A local hint must not interrupt service startup or keep clients in
+  // low-memory mode for the lifetime of a busy desktop. A tick is one
+  // completed 500 ms poll. Incoming host events always bypass this policy.
+  struct Client {
+    uint64_t identity{};
+    uint32_t first{}, sent{};
+    bool restored{};
+    uint32_t watermark{}, previous{}, sampled{};
+    bool pool{};
+    uint64_t last_pool_birth{};
+    bool ineffective{}, escalated{};
+    uint64_t surface_epoch{};
+    uint32_t surface_at{}, surface_peak{};
+    uint32_t last_surface_hint{};
+    bool nearly_full{}, advanced_hint{};
+    uint64_t resident_stamp{};
+    uint32_t resident_exec{};
+  } clients[Slots]{};
+  static constexpr unsigned grace=6, duration=20;
+  uint32_t ticks{};
+  bool high{}, early{}, busy{}, large{}, crowded{};
+  unsigned remaining{};
+  void host_event() {
+    high=busy=large=crowded=false;
+    for (auto& c:clients) c={};
+    remaining=0;
+  }
+  void tick(unsigned used, DesktopUsage usage={}) {
+    ++ticks;
+    const unsigned extra=DesktopUsage::extra_slots();
+    if (used>=(early ? 174u : 190u)+extra) busy=true;
+    if (used<=(early ? 164u : 180u)+extra) busy=false;
+    large=usage.large(large);
+    crowded=usage.crowded();
+    high=busy || large;
+    remaining=8;
+  }
+  // Slot occupancy alone says nothing about a particular task's footprint.
+  // Require two high samples even for the first hint. Keep the high-water
+  // mark across brief drops in task count to avoid repeated cache rebuilds.
+  static constexpr unsigned cooldown=120, floorKiB=256*1024, stepKiB=64*1024;
+  // Only the first hint to established clients can use the smaller
+  // threshold. Keep the existing rules for a newly launched web process
+  // and require substantial growth before sending anything again.
+  static constexpr unsigned settled=90, establishedKiB=48*1024;
+  unsigned threshold(const Client& c) const {
+    // One staggered, warning-only trim for long-running subscribers.
+    // Do not keep requesting the same cache or disturb a new launch.
+    if (crowded && !c.sent && ticks-c.first>=settled) return 32*1024;
+    return early && !c.sent && ticks-c.first>=settled ? establishedKiB : floorKiB;
+  }
+  // Probes are queued before tick() increments the counter. A follow-up
+  // only measures a client and never makes it eligible for another hint.
+  bool follow_up(unsigned index, uint64_t identity) const {
+    if ((!early && !large) || !identity || index>=Slots) return false;
+    const auto& c=clients[index];
+    return c.identity==identity && c.sent && !c.restored && ticks-c.sent==duration-1;
+  }
+  bool eligible(unsigned index, uint64_t identity) const {
+    if (!high || !identity || index>=Slots) return false;
+    const auto& c=clients[index];
+    return c.identity==identity && (c.sent ? c.restored && ticks-c.sent>=cooldown
+                                           : ticks-c.first>=grace);
+  }
+  bool priority(unsigned index, uint64_t identity) const {
+    if (!eligible(index,identity)) return false;
+    const auto& c=clients[index];
+    // Sample new subscribers promptly, and confirm large readings on the
+    // next poll instead of waiting for a full turn through the service list.
+    return (!c.sent && ticks-c.first==grace) || c.previous>=threshold(c);
+  }
+  // A self-report can cover several 500 ms ticks. Reusing it must never
+  // confirm growth, trigger another trim or count as a post-trim reading.
+  // The IPC identity was checked again after leaving the process lock.
+  bool distinct(const ResidentProbe& p) {
+    if (p.slot>=Slots || !p.identity) return false;
+    auto& c=clients[p.slot];
+    if (c.identity!=p.identity) return false;
+    if (!p.stamp) {
+      c.previous=0;
+      return false;
+    }
+    if (p.stamp<=c.resident_stamp) return false;
+    if (c.resident_stamp && p.exec!=c.resident_exec) {
+      // Preserve a pending return to normal and its cooldown. The new
+      // image cannot be judged against the previous image's heap.
+      c.watermark=0;
+      c.previous=0;
+      c.ineffective=false;
+    } else if (p.stamp-c.resident_stamp>=12000000000ull) {
+      // A normal cooldown also creates a gap. Only expire the pending
+      // pair of readings, not a confirmed follow-up for the same exec.
+      c.previous=0;
+    }
+    c.resident_stamp=p.stamp;
+    c.resident_exec=p.exec;
+    return true;
+  }
+  bool sample(unsigned index, uint64_t identity, uint32_t anonKiB, uint8_t* note=nullptr) {
+    if (!eligible(index,identity)) return false;
+    auto& c=clients[index];
+    if (c.sampled==ticks) return false;
+    c.sampled=ticks;
+    const auto previous=c.previous;
+    c.previous=anonKiB>=threshold(c) && (!c.sent || uint64_t(anonKiB)>=uint64_t(c.watermark)+stepKiB)
+                 ? anonKiB : 0;
+    if (!remaining || previous<threshold(c) || !c.previous || !ticks) return false;
+    // Stagger trim work across tasks. Restoration takes precedence.
+    if ((early || large) && remaining<8) return false;
+    // A single escalation per identity between host events. Reuse the
+    // warning cooldown, growth margin and two independent readings.
+    const bool escalate=note && large && c.ineffective && !c.escalated &&
+                        previous>=2*floorKiB && anonKiB>=2*floorKiB;
+    if (note) *note=escalate ? critical : warning;
+    c.escalated |= escalate;
+    c.ineffective=false;
+    c.previous=0;
+    c.watermark=anonKiB;
+    c.last_pool_birth=0;
+    c.sent=ticks;
+    c.restored=false;
+    --remaining;
+    return true;
+  }
+  // IOSurface mappings are outside RssAnon. A large private cache can
+  // occupy most of the display pool without a single large heap.
+#ifdef MINE_TRIAL_SURFACE_MIB
+  static constexpr uint64_t surface_limit_kib=MINE_TRIAL_SURFACE_MIB*1024ull;
+#else
+  static constexpr uint64_t surface_limit_kib=512ull*1024;
+#endif
+  // Notify only a subscribed owner, never invalidate or unmap its pixels.
+  static constexpr unsigned surface_interval=8;
+  bool surface_warning(unsigned index, uint64_t identity, uint64_t epoch,
+                       uint64_t sole_kib, uint64_t active_kib) {
+    // Under high aggregate private-memory pressure a single
+    // cache can own most of a smaller live pool. Ask it to trim at the
+    // normal cadence, even if the IOSurface allocator has free space.
+    const bool concentrated=large && sole_kib>=224ull*1024 &&
+                            sole_kib>=active_kib-active_kib/4;
+    if (index>=Slots || !identity || !ticks || sole_kib>active_kib ||
+        active_kib>surface_limit_kib || (!concentrated && active_kib<384ull*1024) || sole_kib<128ull*1024)
+      return false;
+    auto& c=clients[index];
+    if (c.identity!=identity || c.surface_at==ticks) return false;
+    const bool confirmed=c.surface_at && ticks-c.surface_at==surface_interval &&
+                         c.surface_epoch==epoch;
+    // A burst can fill the shared pixel pool before the usual minute is
+    // up. Advance just one repeat after two readings with <=32 MiB left,
+    // a return to normal and at least 64 MiB of additional private pixels.
+    // Never shorten the cooldown of an anonymous or browser-pool warning.
+    const bool tight=active_kib>=surface_limit_kib-32ull*1024;
+    if (c.surface_epoch!=epoch) c.last_surface_hint=0;
+    const bool advance=tight && c.nearly_full && c.sent && c.sent==c.last_surface_hint &&
+                       !c.advanced_hint && ticks-c.sent>=2*duration && ticks-c.sent<cooldown;
+    c.nearly_full=tight;
+    c.surface_epoch=epoch;
+    c.surface_at=ticks;
+    if (!confirmed || !remaining || ticks-c.first<grace ||
+        (c.sent && (!c.restored || (ticks-c.sent<cooldown && !advance))) ||
+        (c.surface_peak && sole_kib<uint64_t(c.surface_peak)+stepKiB)) return false;
+    c.surface_peak=uint32_t(sole_kib);
+    c.advanced_hint=advance;
+    c.last_surface_hint=ticks;
+    c.sent=ticks;
+    c.restored=false;
+    c.pool=true; // restore after ten seconds even if anonymous usage is low
+    c.ineffective=false;
+    c.previous=0;
+    --remaining;
+    return true;
+  }
+  bool pool_warning(unsigned index, uint64_t identity, const PoolOwner& owner) {
+    if (index>=Slots || !identity || !remaining || !ticks) return false;
+    auto& c=clients[index];
+    if (c.identity!=identity || ticks-c.first<grace || !owner.settled_birth ||
+        owner.newest_birth<owner.settled_birth) return false;
+    // A second navigation may create another cache before the regular
+    // cooldown ends. Only renew after normal was delivered and a worker
+    // born after the last hint has settled. Count in-flight workers in
+    // the watermark so that one startup burst cannot trigger twice.
+    const bool fresh=c.last_pool_birth && owner.settled_birth>c.last_pool_birth;
+    if (c.sent && (!c.restored || ticks-c.sent<(fresh ? duration : cooldown))) return false;
+    c.sent=ticks;
+    if (owner.newest_birth>c.last_pool_birth) c.last_pool_birth=owner.newest_birth;
+    c.pool=true;
+    c.ineffective=false;
+    c.restored=false;
+    c.previous=0;
+    --remaining;
+    return true;
+  }
+  uint8_t take(unsigned index, uint64_t identity, uint32_t anonKiB=0) {
+    if (index>=Slots || !identity) return 0;
+    auto& c=clients[index];
+    if (c.identity!=identity) c={identity,ticks};
+    if (c.sent && !c.restored) {
+      if (!remaining || ((high || c.pool) && ticks-c.sent<duration)) return 0;
+      --remaining;
+      // A missing follow-up, a smaller working set or an owner-only
+      // warning cannot establish that the process failed to trim.
+      c.ineffective=large && !c.pool && c.watermark>=floorKiB && anonKiB>=c.watermark;
+      c.restored=true;
+      c.pool=false;
+      return normal;
+    }
+    if (!high) c.previous=0;
+    return 0;
+  }
+};
+
+// Coalesce repeated hints while the task's watcher is busy. Keep the
+// most recent occurrence of each level, in order. A warning-only client
+// must still observe a warning followed quickly by a return to normal.
+struct Pending {
+  uint8_t notes[3];
+  uint8_t count;
+  void push(uint8_t note) {
+    if (note != normal && note != warning && note != critical) return;
+    unsigned n = 0;
+    for (unsigned i = 0; i < count; ++i)
+      if (notes[i] != note) notes[n++] = notes[i];
+    notes[n++] = note;
+    count = n;
+  }
+  uint8_t latest(uint32_t mask) const {
+    for (unsigned i = count; i > 0; --i)
+      if (notes[i - 1] & mask) return notes[i - 1];
+    return 0;
+  }
+};
+}  // namespace idroid::pressure

@@ -1,0 +1,132 @@
+--- a/src/RgfxMemoryShadow.hpp
++++ b/src/RgfxMemoryShadow.hpp
+@@ -51,6 +51,30 @@
+ #include <mutex>
+ #include <new>
+ #include <vector>
++
++// QA-only. Attribute large transfers without collecting addresses, names or pixels.
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <cstdio>
++
++inline void mineMetalShape(const char *op, size_t bytes, size_t a, size_t b, size_t c,
++                           size_t d, size_t e)
++{
++	const int fd = open("/private/tmp/mine-metal-counts",
++	                    O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++	if (fd < 0) return;
++	struct stat st;
++	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_size < 1048576) {
++		char line[256];
++		int n = std::snprintf(line, sizeof(line), "%s %d %llu %zu %zu %zu %zu %zu %zu\n",
++		                      op, getpid(), clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
++		                      bytes, a, b, c, d, e);
++		if (n > 0 && static_cast<size_t>(n) < sizeof(line))
++			(void)write(fd, line, static_cast<size_t>(n));
++	}
++	close(fd);
++}
+ 
+ /// What the process's shadows' syncs did (RgfxMemoryShadow.cpp), by kind: kWritable, the
+ /// shadows of memory the process maps writable, which merge both ways, and kReadOnly, those of
+@@ -98,13 +122,19 @@
+ 
+ 	bool ok() const { return !m_writable || m_agreed != nullptr; }
+ 	size_t length() const { return m_length; }
++	size_t mode = 0, shared = 0, mayWrite = 0;
+ 	bool writable() const { return m_writable; }
+ 
+ 	/// Memory -> block: the bytes the CPU wrote since the last sync; the whole of read-only
+ 	/// memory, which puts back the GPU's writes to the block.
+-	void syncIn()
++	void syncIn(bool canWrite = true)
+ 	{
+ 		std::lock_guard<std::mutex> g(m_lock);
++		if (!m_writable && m_length >= 1048576) {
++			m_writers += canWrite;
++			if ((m_uses++ % 128) == 0)
++				mineMetalShape("ro", m_length, m_uses, m_writers, mode, shared, mayWrite);
++		}
+ 		if (!m_writable)
+ 			std::memcpy(m_block, m_memory, m_length);
+ 		else if (m_agreed != nullptr)
+@@ -175,6 +205,7 @@
+ 		return ((x - 0x0101010101010101ull) & ~x & 0x8080808080808080ull) == 0;
+ 	}
+ 
++	size_t m_writers = 0, m_uses = 0;
+ 	std::mutex m_lock;
+ 	uint8_t *m_memory;
+ 	uint8_t *m_block;
+@@ -207,7 +238,7 @@
+ 		for (; j < uses.size() && uses[j].shadow == uses[i].shadow; j++)
+ 			w = w || uses[j].writes;
+ 		const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-		uses[i].shadow->syncIn();
++		uses[i].shadow->syncIn(w);
+ 		const unsigned kind = uses[i].shadow->writable() ? RgfxShadowCounts::kWritable
+ 		                                                 : RgfxShadowCounts::kReadOnly;
+ 		delta.commits[kind] = 1;
+--- a/src/RgfxBuffer.mm
++++ b/src/RgfxBuffer.mm
+@@ -89,7 +89,7 @@
+ 
+ /// Whether this process maps every byte of [p, p + length) readable, and in `*writable` whether
+ /// it maps them all writable too.
+-bool rgfxMappedReadable(const void *p, size_t length, bool *writable)
++bool rgfxMappedReadable(const void *p, size_t length, bool *writable, bool *shared, bool *mayWrite)
+ {
+ 	*writable = true;
+ 	mach_vm_address_t at = reinterpret_cast<uintptr_t>(p);
+@@ -110,6 +110,8 @@
+ 		// The region found is the one holding `at`, or the next one past a hole.
+ 		if (kr != KERN_SUCCESS || base > at || (info.protection & VM_PROT_READ) == 0)
+ 			return false;
++		*shared |= info.shared != 0;
++		*mayWrite |= (info.max_protection & VM_PROT_WRITE) != 0;
+ 		if ((info.protection & VM_PROT_WRITE) == 0)
+ 			*writable = false;
+ 		at = base + size;
+@@ -474,8 +476,8 @@
+ 		rgfxOwesEscapeNote(placed, options, serializer);
+ 		return placed;
+ 	}
+-	bool writable = true;
+-	if (pointer != nullptr && !rgfxMappedReadable(pointer, length, &writable))
++	bool writable = true, shared = false, mayWrite = false;
++	if (pointer != nullptr && !rgfxMappedReadable(pointer, length, &writable, &shared, &mayWrite))
+ 		return nil;
+ 	// The app's own pages in place, where the kext wires them for the buffer and the host maps
+ 	// them: a Shared buffer's memory, and a Managed buffer's CPU copy, where the device makes a
+@@ -520,6 +522,9 @@
+ 	void *contents = pointer;
+ 	if (pointer != nullptr) {
+ 		shadow = std::make_shared<RgfxMemoryShadow>(pointer, bytes, length, writable);
++		shadow->shared = shared;
++		shadow->mayWrite = mayWrite;
++		shadow->mode = managed ? 1 : 0;
+ 		if (!shadow->ok()) {
+ 			slabs->give(range);
+ 			return nil;
+@@ -1074,6 +1079,9 @@
+                                     offset:(NSUInteger)offset
+                                bytesPerRow:(NSUInteger)bytesPerRow
+ {
++	if (_shadow && !_shadow->writable() && _shadow->length() >= 1048576 && descriptor)
++		mineMetalShape("tex", _shadow->length(), descriptor.width, descriptor.height,
++		               bytesPerRow, descriptor.pixelFormat, descriptor.usage);
+ 	// A diagnostic of an ask for protection options; the make answers as without them.
+ 	rgfxNoteProtectionAsk(RgfxProtectionMake::texture, descriptor);
+ 	// Where Metal's descriptor validation ends the process, so does the bundle: a depth texture
+@@ -1163,6 +1171,9 @@
+                                          offset:(NSUInteger)offset
+                                     bytesPerRow:(NSUInteger)bytesPerRow
+ {
++	if (_shadow && !_shadow->writable() && _shadow->length() >= 1048576 && descriptor)
++		mineMetalShape("tex", _shadow->length(), descriptor.width, descriptor.height,
++		               bytesPerRow, descriptor.pixelFormat, descriptor.usage);
+ 	if (descriptor == nil) {
+ 		return nil;
+ 	}

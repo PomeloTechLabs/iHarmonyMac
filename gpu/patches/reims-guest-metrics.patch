@@ -1,0 +1,67 @@
+--- a/src/RgfxMemoryShadow.cpp
++++ b/src/RgfxMemoryShadow.cpp
+@@ -10,6 +10,56 @@
+ 
+ #include "RgfxLog.hpp"
+ 
++// QA-only aggregate direction counters. No per-buffer logging, no app data.
++// Enable by pre-creating a regular file inside the guest, remove to stop.
++#include <fcntl.h>
++#include <stdio.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace {
++struct ShadowDirection {
++	std::atomic<uint64_t> calls{0}, bytes{0}, ns{0};
++	void add(uint64_t n, uint64_t b, uint64_t time) {
++		if (!n) return;
++		calls.fetch_add(n, std::memory_order_relaxed);
++		bytes.fetch_add(b, std::memory_order_relaxed);
++		ns.fetch_add(time, std::memory_order_relaxed);
++	}
++};
++
++void mineShadowSample(const RgfxShadowCounts &d)
++{
++	// Each note is for one commit (possibly mixed) or one completion.
++	static ShadowDirection readOnly, upload, download;
++	const unsigned w = RgfxShadowCounts::kWritable, r = RgfxShadowCounts::kReadOnly;
++	readOnly.add(d.commits[r], d.bytes[r], d.ns[r]);
++	upload.add(d.commits[w], d.bytes[w], d.ns[w]);
++	download.add(d.writeBacks, d.bytes[w], d.ns[w]);
++	static std::atomic<uint64_t> next{0};
++	const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++	uint64_t deadline = next.load(std::memory_order_relaxed);
++	if (now < deadline || !next.compare_exchange_strong(deadline, now + 500000000,
++	                                                   std::memory_order_relaxed))
++		return;
++	const int fd = open("/private/tmp/mine-metal-counts",
++	                    O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++	if (fd < 0) return;
++	struct stat st;
++	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_size < 1048576) {
++		char line[320];
++		const int len = snprintf(line, sizeof(line),
++		    "%d %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
++		    getpid(), now, readOnly.calls.load(), readOnly.bytes.load(), readOnly.ns.load(),
++		    upload.calls.load(), upload.bytes.load(), upload.ns.load(),
++		    download.calls.load(), download.bytes.load(), download.ns.load());
++		if (len > 0 && static_cast<size_t>(len) < sizeof(line))
++			(void)write(fd, line, static_cast<size_t>(len));
++	}
++	close(fd);
++}
++} // namespace
++
+ namespace {
+ 
+ struct Totals {
+@@ -46,6 +96,7 @@
+ 
+ void rgfxShadowsNote(const RgfxShadowCounts &delta)
+ {
++	mineShadowSample(delta);
+ 	Totals &t = totals();
+ 	for (unsigned k = 0; k < RgfxShadowCounts::kKinds; k++) {
+ 		t.commits[k] += delta.commits[k];

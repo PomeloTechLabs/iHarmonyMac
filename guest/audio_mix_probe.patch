@@ -1,0 +1,91 @@
+--- a/idroid_audio.c
++++ b/idroid_audio.c
+@@ -329,9 +329,35 @@
+   return kAudioHardwareNoError;
+ }
+ 
++// Only for the diagnostic build. No PCM or per-client identity is persisted.
++// Read canonical stereo float before and after mixing and physical S16 at write.
++#include <stdatomic.h>
++#include <stdio.h>
++#include "audio_mapping.h"
++static _Atomic uintptr_t firstBuffer;
++static _Atomic UInt64 total[3], active[3];
++// Bounded per-cycle timestamps for a controlled single-stream comparison.
++static _Atomic unsigned seen;
++static _Atomic UInt64 target[192], observed[192];
++static int probeFD = -1;
++static void observeMix(unsigned stage, const void *p, UInt32 frames) {
++  if (!p) return;
++  UInt32 n = 0;
++  if (stage == 2) {
++    const SInt16 *q = p;
++    for (UInt32 i = 0; i < frames; ++i) n += !!(q[i*2] | q[i*2+1]);
++  } else {
++    const Float32 *q = p;
++    for (UInt32 i = 0; i < frames; ++i) n += q[i*2] != 0.f || q[i*2+1] != 0.f;
++  }
++  atomic_fetch_add_explicit(&total[stage], frames, memory_order_relaxed);
++  atomic_fetch_add_explicit(&active[stage], n, memory_order_relaxed);
++}
+ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client) {
+   if (device != kObjDevice) return kAudioHardwareBadObjectError;
+   pthread_mutex_lock(&gLock);
++  if (!gIOClients) { atomic_store(&seen, 0); atomic_store(&firstBuffer, 0); }
++  if (probeFD < 0) probeFD = open("/private/tmp/mine-audio-mix-counts", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+   ++gIOClients;
+   UInt32 n = gIOClients;
+   pthread_mutex_unlock(&gLock);
+@@ -343,6 +369,17 @@
+   if (device != kObjDevice) return kAudioHardwareBadObjectError;
+   pthread_mutex_lock(&gLock);
+   if (gIOClients) --gIOClients;
++  if (!gIOClients && probeFD >= 0) {
++    unsigned count = atomic_load(&seen);
++    reportAudioMapping(probeFD, "driver", atomic_load(&firstBuffer));
++    for (unsigned i = 0; i < count && i < 192; ++i)
++      dprintf(probeFD, "driver target=%llu at=%llu\n", (unsigned long long)atomic_load(&target[i]),
++              (unsigned long long)atomic_load(&observed[i]));
++    for (unsigned i = 0; i < 3; ++i)
++      dprintf(probeFD, "%s frames=%llu nonzero=%llu\n",
++              ((const char *[]){"ProcessOutput", "ProcessMix", "WriteMix"})[i],
++              (unsigned long long)atomic_load(&total[i]), (unsigned long long)atomic_load(&active[i]));
++  }
+   UInt32 n = gIOClients;
+   pthread_mutex_unlock(&gLock);
+   os_log(gLog, "IO stopped (client %u, %u running)", client, n);
+@@ -363,7 +400,9 @@
+ 
+ static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client,
+                                   UInt32 operation, Boolean* outWillDo, Boolean* outWillDoInPlace) {
+-  *outWillDo = operation == kAudioServerPlugInIOOperationWriteMix;
++  *outWillDo = operation == kAudioServerPlugInIOOperationWriteMix ||
++               operation == kAudioServerPlugInIOOperationProcessOutput ||
++               operation == kAudioServerPlugInIOOperationProcessMix;
+   *outWillDoInPlace = true;
+   return kAudioHardwareNoError;
+ }
+@@ -376,7 +415,22 @@
+ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, AudioObjectID stream,
+                               UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo* cycle,
+                               void* mainBuffer, void* secondaryBuffer) {
+-  if (operation != kAudioServerPlugInIOOperationWriteMix || stream != kObjStream) return kAudioHardwareNoError;
++  if (stream != kObjStream) return kAudioHardwareNoError;
++  if (operation == kAudioServerPlugInIOOperationProcessOutput) {
++    if (cycle && (cycle->mOutputTime.mFlags & kAudioTimeStampHostTimeValid)) {
++      const UInt64 tick = mach_absolute_time();
++      const unsigned i = atomic_fetch_add(&seen, 1);
++      if (!i) atomic_store(&firstBuffer, (uintptr_t)mainBuffer);
++      if (i < 192) {
++        atomic_store(&target[i], cycle->mOutputTime.mHostTime);
++        atomic_store(&observed[i], tick);
++      }
++    }
++    observeMix(0, mainBuffer, frames);
++  }
++  if (operation == kAudioServerPlugInIOOperationProcessMix) observeMix(1, mainBuffer, frames);
++  if (operation != kAudioServerPlugInIOOperationWriteMix) return kAudioHardwareNoError;
++  observeMix(2, mainBuffer, frames);
+   // The mix, in the stream's format. A write that is not taken (nobody reads fast enough)
+   // is a cycle lost: this thread does not wait.
+   if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);

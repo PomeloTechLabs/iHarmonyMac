@@ -1,0 +1,49 @@
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4939,6 +4939,28 @@
+ /// parts").
+ const DEALT_BEHIND_WORK: usize = 2;
+ 
++// Overlap the first submission with the second walk on medium-sized
++// streams. Only move the target: the actual cut must still be at a legal
++// encoder boundary, with room on the queue and no dependency in the way.
++#[cfg(target_env = "ohos")]
++#[inline]
++fn ohos_target(bytes: usize, most: usize, balanced: bool) -> usize {
++    if !balanced && most == 2 && (16 * 1024..=64 * 1024).contains(&bytes) {
++        bytes / 3
++    } else {
++        bytes / most
++    }
++}
++
++// Each extra part can scan the same writable pages at submission
++// and completion. Never increase the queue's allowance.
++#[cfg(target_env = "ohos")]
++#[inline]
++fn ohos_part_limit(bytes: usize, most: usize) -> usize {
++    let parts = bytes.div_ceil(32 * 1024).max(DEALT_BEHIND_WORK);
++    most.min(parts)
++}
++
+ /// Where a command buffer's op stream `ops` is cut into chunks dealt to two threads at once
+ /// ([`super::split`], "Two threads at once"): at the end of each encoder that another encoder
+ /// follows ([`encoder_follows`]), that ends `chunk_bytes` of ops after the last cut or more (a
+@@ -4959,6 +4981,17 @@
+         return None;
+     }
+     let each = chunk_bytes.max(ops.len() / most);
++    #[cfg(target_env = "ohos")]
++    let (most, each) = if min_bytes == DEAL_MIN_BYTES && chunk_bytes == DEAL_CHUNK_BYTES {
++        static BALANCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let balanced = *BALANCED.get_or_init(|| {
++            std::env::var_os("MINE_PANEL_SPLIT_MEDIUM").is_some()
++        });
++        let most = ohos_part_limit(ops.len(), most);
++        (most, chunk_bytes.max(ohos_target(ops.len(), most, balanced)))
++    } else {
++        (most, each)
++    };
+     let (mut at, mut encoders, mut from) = (0, 0, 0);
+     // Where the last encoder seen begins: a cut after it has no encoder after it.
+     let mut last_begin = 0;

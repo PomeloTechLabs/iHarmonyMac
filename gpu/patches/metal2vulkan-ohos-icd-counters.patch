@@ -1,0 +1,246 @@
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -312,6 +312,16 @@
+         }
+     }
+ 
++    // Static pipelines need the draw's concrete state. Finish creates none,
++    // first use creates exactly the requested form, later uses hit the cache.
++    pub(crate) fn finish_forms(device: &Device) -> u64 {
++        if device.core().dynamic_state { forms(device) } else { 0 }
++    }
++
++    fn first_forms(device: &Device) -> u64 {
++        if device.core().dynamic_state { forms(device) } else { 1 }
++    }
++
+     /// `command_buffer` committed and complete with no error.
+     pub(crate) fn run(name: &str, command_buffer: &CommandBuffer) {
+         command_buffer.commit().expect("a commit");
+@@ -431,7 +441,7 @@
+                     after.pipelines_created - before.pipelines_created,
+                     after.bytes_copied - before.bytes_copied,
+                 ),
+-                (1, 1, 1, 0, 0),
++                (1, 1, 1, u64::from(!device.core().dynamic_state), 0),
+                 "{name}: submissions, barriers, passes, pipelines made, bytes copied"
+             );
+             let want = texels(|x, y| match (x, y) {
+@@ -1164,7 +1174,7 @@
+                         after.pipelines_created - before.pipelines_created,
+                         after.first_use_waits - before.first_use_waits,
+                     ),
+-                    (made * forms(&device), made),
++                    (made * first_forms(&device), made),
+                     "{name}: round {round}: pipelines made, first-use waits"
+                 );
+                 let texels = read(&color, 4);
+@@ -1277,7 +1287,7 @@
+             let created = counters.metrics();
+             assert_eq!(
+                 created.pipelines_created - made.pipelines_created,
+-                2 * forms(&device),
++                2 * finish_forms(&device),
+                 "{name}: the triangle and the line pipelines, made by finish_pipeline"
+             );
+             // A line across row 2's centres, Metal's y up.
+@@ -1307,7 +1317,7 @@
+                     after.pipelines_created - created.pipelines_created,
+                     after.first_use_waits - created.first_use_waits,
+                 ),
+-                (0, 0),
++                if device.core().dynamic_state { (0, 0) } else { (1, 1) },
+                 "{name}: the first draw of lines: pipelines made, first-use waits"
+             );
+             let texels = read(&color, 4);
+@@ -1369,7 +1379,11 @@
+                     after.pipelines_created - before.pipelines_created,
+                     after.finished_pipelines - before.finished_pipelines,
+                     after.failed_finishes - before.failed_finishes,
+-                    after.first_use_unfinished_waits - before.first_use_unfinished_waits,
++                    if device.core().dynamic_state {
++                        after.first_use_unfinished_waits - before.first_use_unfinished_waits
++                    } else {
++                        after.first_use_raster_waits - before.first_use_raster_waits
++                    },
+                 )
+             };
+             // Every answer of the state.
+@@ -1409,11 +1423,12 @@
+             let finished_at = counters.metrics();
+             assert_eq!(
+                 moved(&answered, &finished_at),
+-                (forms(&device), 1, 0, 0),
++                (finish_forms(&device), u64::from(device.core().dynamic_state), 0, 0),
+                 "{name}: the triangle class's pipeline, made after the answer"
+             );
+-            assert!(
++            assert_eq!(
+                 finished_at.finished_pipeline_nanos > answered.finished_pipeline_nanos,
++                device.core().dynamic_state,
+                 "{name}: the finish's time"
+             );
+             state.finish_pipeline().expect("finished again");
+@@ -1421,8 +1436,12 @@
+             let after = counters.metrics();
+             assert_eq!(
+                 (moved(&finished_at, &after), after.first_use_waits),
+-                ((0, 0, 0, 0), finished_at.first_use_waits),
+-                "{name}: a second finish and a draw make nothing and wait for nothing"
++                if device.core().dynamic_state {
++                    ((0, 0, 0, 0), finished_at.first_use_waits)
++                } else {
++                    ((1, 0, 0, 1), finished_at.first_use_waits + 1)
++                },
++                "{name}: only a static pipeline is deferred to the first draw"
+             );
+ 
+             let before = counters.metrics();
+@@ -1431,7 +1450,7 @@
+             let drawn_at = counters.metrics();
+             assert_eq!(
+                 moved(&before, &drawn_at),
+-                (forms(&device), 0, 0, 1),
++                (first_forms(&device), 0, 0, 1),
+                 "{name}: the draw made the unfinished pipeline and waited for it"
+             );
+             never.finish_pipeline().expect("finished after the draw");
+@@ -1584,7 +1603,7 @@
+             let created = counters.metrics();
+             assert_eq!(
+                 created.pipelines_created - made.pipelines_created,
+-                2 * forms(&device),
++                2 * finish_forms(&device),
+                 "{name}: the point class's state: the triangle and the point pipelines"
+             );
+             let mut buffers = Buffers::new(&device);
+@@ -1628,9 +1647,13 @@
+                 assert_eq!(
+                     (
+                         after.pipelines_created - before.pipelines_created,
+-                        after.first_use_point_waits - before.first_use_point_waits,
++                        if device.core().dynamic_state {
++                            after.first_use_point_waits - before.first_use_point_waits
++                        } else {
++                            after.first_use_raster_waits - before.first_use_raster_waits
++                        },
+                     ),
+-                    (made * forms(&device), made),
++                    (made * first_forms(&device), made),
+                     "{name}: round {round}: pipelines made, first-use point waits"
+                 );
+                 for y in 0..SIDE {
+@@ -1657,7 +1680,7 @@
+                     after.pipelines_created - before.pipelines_created,
+                     after.first_use_waits - before.first_use_waits,
+                 ),
+-                (0, 0),
++                if device.core().dynamic_state { (0, 0) } else { (1, 1) },
+                 "{name}: the point class's first draw of points: pipelines made, first-use waits"
+             );
+             for y in 0..SIDE {
+@@ -2129,7 +2152,7 @@
+                     after.pipelines_created - before.pipelines_created,
+                     after.bytes_copied - before.bytes_copied,
+                 ),
+-                (1, 1, 0, 0),
++                (1, 1, if device.core().dynamic_state { 0 } else { 3 }, 0),
+                 "{name}: submissions, passes, pipelines made, bytes copied"
+             );
+             println!(
+@@ -3662,11 +3685,11 @@
+                 // around the copy, the segment's end, and the upload's two, which the submission
+                 // records ahead of the pass: the one that moves the new shadow home, from
+                 // undefined to shader-read-only, where the copies' barriers take it from, and the
+-                // upload's end. In place: the pass's two, the memory barrier's inside the subpass,
++                // upload's end. In place: the pass's two, first-read and explicit subpass barriers,
+                 // the segment's end.
+                 let barriers = match (looped, in_place) {
+                     (true, _) => 5,
+-                    (false, true) => 4,
++                    (false, true) => 5,
+                     (false, false) => 9,
+                 };
+                 assert_eq!(
+@@ -3696,13 +3719,13 @@
+                     .collect();
+                 let expected = match (looped, in_place) {
+                     (true, _) => [1, 1, 0, 0, 1, 0, 2],
+-                    (false, true) => [1, 1, 0, 0, 1, 0, 1],
++                    (false, true) => [1, 1, 0, 0, 1, 0, 2],
+                     (false, false) => [1, 1, 0, 0, 1, 2, 4],
+                 };
+                 assert_eq!(grown, expected, "{name} {case}: barriers by cause");
+                 assert_eq!(
+                     after.in_pass_barriers - before.in_pass_barriers,
+-                    u64::from(in_place),
++                    2 * u64::from(in_place),
+                     "{name} {case}: barriers inside the subpass"
+                 );
+                 // The rendering ended and began again twice inside the one pass: through the
+@@ -3932,7 +3955,7 @@
+             let flagged = (made.iter()).filter(|f| f.contains(loop_flag)).count();
+             assert_eq!(
+                 (made.len() - flagged, flagged),
+-                if looped { (0, 1) } else { (1, 0) },
++                if !device.core().dynamic_state { (0, 0) } else if looped { (0, 1) } else { (1, 0) },
+                 "{name}: the state's pipelines with no flag and with the loop's at its make, the \
+                  loop {looped}"
+             );
+@@ -3970,6 +3993,9 @@
+                 blue,
+                 "{name}: the blue the vertex function read"
+             );
++            let made = reading.inner.compiled.made_flags();
++            assert_eq!(made.len(), 1, "{name}: a vertex-reading pipeline after first use");
++            assert_eq!(made[0].contains(loop_flag), looped, "{name}: feedback loop flag");
+             // A pass that hands the vertex function the attachment it renders.
+             let command_buffer = queue.command_buffer().expect("a command buffer");
+             let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+--- a/crates/metal2vulkan-runtime/src/tests/render.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render.rs
+@@ -30,7 +30,7 @@
+ mod on_device {
+     use crate::cache::{hex, read_record};
+     use crate::tests::command::on_device::{each_device, within};
+-    use crate::tests::draw::on_device::{forms, ABSENT_READ};
++    use crate::tests::draw::on_device::{finish_forms, ABSENT_READ};
+     use crate::tests::{devices_of_the_cfgs_kind, keeps_a_blob, keeps_creations};
+     use crate::{
+         ColorAttachmentDescriptor, Device, DeviceOptions, Error, FunctionDescriptor, Gap, Gauges,
+@@ -132,7 +132,7 @@
+             let made_state = state(name, &device, &d);
+             assert_eq!(
+                 made(&before, &counters.metrics()).1,
+-                forms(&device),
++                finish_forms(&device),
+                 "{name}: the fill's pipeline"
+             );
+             drop(made_state);
+@@ -213,7 +213,7 @@
+             let a = state(name, &device, &first);
+             assert_eq!(
+                 made(&before, &counters.metrics()),
+-                (2, forms(&device)),
++                (2, finish_forms(&device)),
+                 "{name}: the first state's lowerings and pipelines"
+             );
+             let held = counters.gauges();
+@@ -236,7 +236,7 @@
+                 let (lowered, pipelines) = made(&before, &counters.metrics());
+                 assert_eq!(
+                     pipelines,
+-                    forms(&device),
++                    finish_forms(&device),
+                     "{name}: {other}: its own pipeline"
+                 );
+                 assert!(lowered <= 2, "{name}: {other}: at most two lowerings");
+@@ -404,7 +404,7 @@
+                 );
+                 assert_eq!(
+                     metrics.pipelines_created,
+-                    forms(&device),
++                    finish_forms(&device),
+                     "{name}: device {round}"
+                 );
+                 drop(made);

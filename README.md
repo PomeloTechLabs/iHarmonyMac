@@ -1,30 +1,67 @@
 # iHarmonyMac
 
-iHarmonyMac 在 HarmonyOS ARM64 设备上运行原版 macOS 用户空间。iKernel 处理 Darwin 系统调用、Mach IPC 和 IOKit，来宾 Mach-O 由 ARM64 CPU 原生执行。Pro S 的图形路径使用 reims-vgpu 和 metal2vulkan，将 Metal 命令提交给 Maleoon 935。
+在 HarmonyOS ARM64 电脑上运行 macOS 用户空间。来宾代码由 ARM64 CPU 原生执行，iKernel 处理 Darwin 系统调用、Mach IPC、进程与内存管理和 IOKit，图形由 reims-vgpu 和 metal2vulkan 提交给 Vulkan。
 
-## 当前状态
+本仓库直接维护已合并的源码。构建无需检出 Mine 或 iHarmony，也无需从其他工程运行 stage.py。应用沿用 **旧柚果易通 1.0.4** 的身份 `com.pomelotech.hsm`，versionCode 为 115，发布目标为 HarmonyOS SDK 26 的 `2in1` 设备。
 
-以 macOS 26B131 为验证版本。Pro S 已完成独立测试卷的原版自动登录，`gui/501` 已拉起 Finder 和 Dock。画面可以显示 Dock，桌面背景和图标仍不完整。桌面稳定性、键鼠交互和重启后数据保留仍待验收。
+## 从哪里开始
 
-内核和鸿蒙应用源码已经合并在本仓库，无需同时检出 Mine。初始基线来自 [iDroid](https://github.com/tiann/iDroid/commit/98546467f4c474fe4cc768b3f38ab87dc47cf8ad)、iHarmony 的鸿蒙移植和 Mine 的 macOS 容器实验。独立测试卷参考 [XNULinux](https://github.com/AFK-surf/xnulinux) 的 Data 卷启动方式。卷导入沿用 HSL 的链接索引格式。
+| 目录 | 主要内容 |
+| --- | --- |
+| [kernel](kernel) | iKernel、Mach IPC、启动服务、写时复制、内存分档、进程退出和网络 |
+| [harmony](harmony) | 可用 DevEco Studio 打开的工程，含 ArkUI 工作空间、原生入口、显示、输入、音频和日志 |
+| [guest](guest) | 来宾桌面助手、TLV 和跨架构回调、音频驱动、网络、启动任务 |
+| [gpu](gpu) | 宿主显示、来宾 Metal 插件、固定上游版本及 Vulkan 1.2 和 1.3 适配补丁 |
+| [tools/fwprep](tools/fwprep) | Go 镜像导入、应用安装、恢复库及其测试 |
+| [tools/macos](tools/macos) | 资源装配、验包、诊断解析和界面回归 |
+| [src](src)、[sdk](sdk) | 文件事件、网络接口、签名读取和 Darwin ABI 声明等依赖 |
+| [tests](tests) | 使用 Linux 主机验证进程、内存、服务、诊断和图形能力判断 |
 
-## 构建
+## 构建运行组件
 
-1. 使用 DevEco Studio 的 HarmonyOS 26 SDK 打开 `harmony/`，按本机证书生成调试签名。命令行构建时，先在 `harmony/entry` 运行 `ohpm install`，再在 `harmony/` 运行 `hvigorw --mode module -p product=default -p module=entry@default -p buildMode=debug assembleHap`。
-2. GPU 后端需要 Rust 的 `aarch64-unknown-linux-ohos` 目标、LLVM 和 HarmonyOS native SDK。设置 `OHOS_NATIVE_SDK` 后运行 `bash gpu/build-ohos.sh`。脚本在固定的 `build/gpu-src` 中准备两份固定版本的源码，通过补丁重建宿主库，并将 wire 头文件和库放在 `build/gpu-ohos`。
-3. 用具备 arm64e 支持的 Apple 工具链编译 GPU 来宾驱动。在 `build/gpu-src/reims-vgpu/guest/bundle` 运行 `make bundle ARCH=arm64e`。构建时使用匹配的 macOS SDK。将保留 PAC 的薄切片与该项目的 `Info.plist` 安装到 `harmony/entry/src/main/resources/resfile/arm64e/reims-graphics.bundle/Contents`，其中 Mach-O 路径为 `MacOS/reims-graphics`，并添加空文件 `Resources/wire-version-3`。随后构建 `entry` 调试 HAP。
-4. 在 `tools/fwprep` 用 Go 1.26 构建原版镜像准备工具。从本地恢复镜像准备 System、OS Cryptex、App Cryptex 和 Data 模板。使用 `tools/macos/pack_full_volume.py` 的四个组件入口和 `finalize_full_volume.sh` 导入 `macos-full-import`。PAC 缓存校验与本机来宾映像由 `check_pac_cache.py`、`prepare_native_cache.py` 和 `pack_native_images.py` 准备。各工具的 `--help` 列出具体输入。
-5. `macos-native-test-desktop` 使用独立 Finder 测试卷。先使用 `prepare_finder_account.py` 准备独立测试账号，再使用 `check_desktop_profile.py` 核对卷的 inode 和原版系统切片。启动命令为 `hdc shell aa start -b com.pomelotech.iharmony.probe -m entry -a EntryAbility --ps mode macos-native-test-desktop`。首次设置与 Finder 测试卷由应用启动时的卷选择逻辑管理。
+在 Linux x86-64 的本地文件系统中检出本仓库。使用不含空格的工程路径，避免 Ninja 解析路径时拆分参数。验证环境为 Arch Linux、Go 1.26、Clang / LLVM 和 LLD 23.1.5、Rust stable、Python 3.12 或更新版本。还需 Git、curl、tar、make、Ninja、patch、binutils、llvm-lipo，以及 HarmonyOS SDK 26 的 native 目录。第一次构建会下载并校验 GPU 上游源码，Cargo 和 Go 也需要依赖缓存或联网。
 
-固件、已生成的账户数据、工具链、签名文件和 HAP 均由构建或部署环境提供。源代码和依赖说明见 [许可证说明](THIRD_PARTY_NOTICES.md)。
+在仓库根目录准备以下三个路径，可使用指向已有工具链的符号链接。
 
-## 回归测试
+| 路径 | 内容 |
+| --- | --- |
+| `build/macos-container/macos-sdk/MacOSX26.1.sdk` | 有权使用的 macOS SDK |
+| `build/macos-linker/lld23/bin/ld64.lld` | 支持 arm64e 的 Mach-O 链接器 |
+| `.cache/sources/llvm-project-llvmorg-20.1.8` | LLVM 20.1.8 源码，含 libc、libcxx、libcxxabi 和 libunwind |
 
-```sh
-python -B -m unittest discover -s tools/macos -p 'test_*.py'
-node tools/macos/panel_rows_test.mjs
-cd tools/fwprep
-go test ./...
+```bash
+export OHOS_NATIVE_SDK="/path/to/openharmony/native"
+rustup target add --toolchain stable aarch64-unknown-linux-ohos
+bash tools/build-runtime.sh
 ```
 
-在 Pro S 验收时核对原版登录成功日志、控制台 UID、`gui/501`、Finder 与 Dock 可见、键鼠操作以及重启后的测试文件。GPU 通过硬件设备名和来宾回读独立验证。
+脚本依次构建宿主 Vulkan 库、来宾组件、Metal 插件和恢复库，最后将 45 个运行文件、原生库和头文件装配到当前工程。若使用 WSL 和独立的 Windows 检出，两边须基于同一提交。可将 Windows 检出的挂载路径作为唯一参数，例如 `bash tools/build-runtime.sh /mnt/d/Git/iHarmonyMac`。只需重新装配时运行 `python3 -B tools/macos/install_runtime.py --to /mnt/d/Git/iHarmonyMac`。
+
+## Windows 打包
+
+准备 DevEco Studio、SDK 26、Node.js 24 和 Python。运行下列命令前确认系统盘和工程盘各有至少 30 GiB 空间。
+
+```powershell
+pwsh -NoProfile -File tools/build-release.ps1
+```
+
+脚本使用仓库中的空签名配置，生成并检查 `harmony/build/outputs/default/harmony-default-unsigned.app`。用 `-Studio` 可指定其他 DevEco Studio 安装目录。调试时可在 DevEco Studio 打开 `harmony/`，使用本机针对 HSM 和目标设备的调试授权。提交前检查构建配置，勿提交本地签名、设备标识、固件或用户卷。已有卷升级应使用同包名和同签名，避免卸载清除数据。
+
+## 回归与实机验证
+
+在 Linux 仓库根目录运行以下命令。界面测试使用 Node.js 24。
+
+```bash
+python3 -B -m unittest discover -s tools/macos -p 'test_*.py'
+node tools/macos/test_mac_journal.mjs
+node tools/macos/test_drag_input.mjs
+node tools/macos/panel_rows_test.mjs
+(cd tools/fwprep && go test ./...)
+bash tests/host.sh
+```
+
+[1.0.4 迁移核对](docs/1.0.4.md)记录了原版设备测试和本次独立构建的差异。[X90 测试说明](tools/macos/X90_TEST.zh-CN.md)覆盖普通与兼容启动、显示切换和诊断导出。仅使用有权使用的恢复镜像及软件，建议在独立测试卷上验收。
+
+## 来源和许可
+
+基于 [iDroid](https://github.com/tiann/iDroid/commit/98546467f4c474fe4cc768b3f38ab87dc47cf8ad)、iHarmony 的鸿蒙移植和 Mine 的 macOS 容器实验。独立卷参考 [XNULinux](https://github.com/AFK-surf/xnulinux) 的 Data 卷启动方式。详见 [第三方来源与许可证](THIRD_PARTY_NOTICES.md)。

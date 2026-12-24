@@ -13,7 +13,11 @@
 
 namespace idroid::memobj {
 
+uint32_t shared_entry_id(uint64_t addr, uint64_t offset);
 void log_host_mapping(uint64_t address);
+// Query host permissions only for explicit maximum changes and private snapshots.
+int protection_info(uint64_t addr, uint64_t len, int* host, bool* backed);
+bool entirely_non_executable(uint64_t addr, uint64_t len);
 // Creates the shared table (first process, before any fork).
 void init();
 
@@ -26,7 +30,7 @@ void port_gone(uint64_t index);
 
 // mach_vm_map of a memory entry (by its index, the kobject data). Returns a kern_return_t.
 int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
-              uint64_t offset, bool copy, int cur_prot);
+              uint64_t offset, bool copy, int cur_prot, int max_prot = 0x47);
 
 // mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
 // ranges map the same file; others are copied). Returns a kern_return_t.
@@ -49,7 +53,8 @@ bool prepare_write(uint64_t addr, uint64_t len);
 
 // Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 void on_unmap(uint64_t addr, uint64_t len);
-void on_protect(uint64_t addr, uint64_t len, int new_prot);
+bool install_private(uint64_t addr, uint64_t len, void* snapshot);
+int apply_protection(uint64_t addr, uint64_t len, int new_prot);
 void reset_local();
 void reset_lock_after_fork();
 

@@ -1,0 +1,180 @@
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -158,8 +158,8 @@
+     /// The device is left both an out-of-bounds store and an out-of-bounds load of the slot, so
+     /// its variable is decorated `Volatile`; set by [`finish`].
+     pub volatile: bool,
+-    /// Every access is a write guarded before resolving the descriptor.
+-    pub guarded_write: bool,
++    /// Every direct access tests the slot ID before resolving the descriptor.
++    pub guarded_direct: bool,
+     /// An access of the slot places a texel offset by Metal's rule on an axis that may repeat or
+     /// mirror (`sampler::position::offset_dropped`), which reads a view's parent's base-level size:
+     /// state of the bound texture beyond its resource ID, which the identity domains refuse
+@@ -188,7 +188,7 @@
+             uses: Uses::default(),
+             oob_alpha: false,
+             volatile: false,
+-            guarded_write: false,
++            guarded_direct: false,
+             offset_base: false,
+             decl: None,
+             chroma: false,
+@@ -240,7 +240,7 @@
+             texture_type,
+             sampled_type,
+             depth_compare: self.uses.compare,
+-            guarded_write: self.guarded_write,
++            guarded_direct: self.guarded_direct,
+             access: TextureAccess::new(u.sample, u.read || u.atomic, u.write || u.atomic),
+             storage: self.storage(),
+             declared_format: (self.decl.as_ref()).is_some_and(|d| {
+@@ -1240,7 +1240,9 @@
+         let bound = needs_bound_texture_slots(cx);
+         if let Some(s) = cx.families.texture.slots.get_mut(&index) {
+             let u = &s.uses;
+-            s.guarded_write = bound && s.storage() && u.write && !u.read && !u.query
++            // The entire slot must use the guarded path. Sampling can also
++            // reach an image outside a single texture instruction.
++            s.guarded_direct = bound && (u.read || u.query || u.write)
+                 && !u.sample && !u.atomic && !u.faces && !u.levels;
+             s.decl = Some(d);
+             s.volatile = volatile;
+--- a/crates/metal2vulkan/src/pipeline/interface.rs
++++ b/crates/metal2vulkan/src/pipeline/interface.rs
+@@ -133,9 +133,9 @@
+     pub sampled_type: SampledType,
+     /// A depth texture sampled with comparison.
+     pub depth_compare: bool,
+-    /// All accesses to this direct storage slot branch around nil before loading the image.
+-    #[cfg_attr(feature = "serde", serde(default))]
+-    pub guarded_write: bool,
++    /// All direct reads, writes and queries of this slot branch around a nil image.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub guarded_direct: bool,
+     pub access: TextureAccess,
+     /// The function declares the slot `access::write` or `access::read_write`, so it reaches the
+     /// bound texture through a storage image (a storage texel buffer for a texture buffer), whose
+--- a/crates/metal2vulkan/src/pipeline/api_tests.rs
++++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
+@@ -420,7 +420,7 @@
+                 texture_type: metal::TextureType::Type2DArray,
+                 sampled_type: SampledType::Uint,
+                 depth_compare: false,
+-                guarded_write: false,
++                guarded_direct: false,
+                 access: TextureAccess::new(false, true, true),
+                 storage: true,
+                 declared_format: false,
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1112,7 +1112,7 @@
+         output_winding_order, control_point_index_type, factor_scale_enabled,
+     }
+     BufferSlot { access, window, form, kind }
+-    TextureSlot { texture_type, sampled_type, depth_compare, guarded_write, access, storage, declared_format }
++    TextureSlot { texture_type, sampled_type, depth_compare, guarded_direct, access, storage, declared_format }
+     TextureAccess { sample, read, write }
+     SamplerSlot { compare, coordinate_sensitive }
+     AccessSet { read, write }
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2424;
++pub const SEMANTICS_VERSION: u32 = 2425;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+--- a/crates/metal2vulkan/src/lower/texture/emit.rs
++++ b/crates/metal2vulkan/src/lower/texture/emit.rs
+@@ -40,7 +40,46 @@
+ 
+ /// The value of strategy `s` (`None` for one without a result), emitted into the open block.
+ /// `grads` are the gradients a switch-at-use hoisted for its sampling arms.
+-pub(super) fn value(
++pub(super) fn value<'c>(
++    cx: &mut EmitCx<'c>,
++    fb: &mut FunctionBuilder<'_>,
++    s: &TextureStrategy,
++    grads: Option<(SValue, SValue)>,
++) -> BResult<Option<SValue>> {
++    let image = match s {
++        TextureStrategy::Read(r) => Some(r.image),
++        TextureStrategy::Write(w) => Some(w.image),
++        TextureStrategy::Query(q) => Some(q.image),
++        _ => None,
++    };
++    if let Some(ImageRef::Slot(index)) = image {
++        if cx.plan.families.texture.slots.get(&index).is_some_and(|slot| slot.guarded_direct) {
++            // Branch before loading any descriptor, including the image used
++            // for bounds checks. OpSelect alone would still evaluate the load.
++            let (element, _) = identity_id(cx, fb, index)?;
++            let zero = u32s(fb, 1, 0)?;
++            let bound = fb.binary(BinOp::INotEqual, element, zero)?;
++            let present: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
++                let result = access(cx, fb, s, grads)?;
++                Ok(ArmEnd::FallThrough(result.into_iter().collect()))
++            });
++            let absent: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
++                let values = match s {
++                    TextureStrategy::Read(r) => null_value(cx, fb, &NullArm::Zero(r.result.clone()))?,
++                    TextureStrategy::Query(_) => vec![zero],
++                    TextureStrategy::Write(_) => Vec::new(),
++                    _ => return Err(cx.fail("unexpected guarded texture operation")),
++                };
++                Ok(ArmEnd::FallThrough(values))
++            });
++            let merged = fb.if_(cx, bound, present, Some(absent))?;
++            return Ok(merged.0.first().copied());
++        }
++    }
++    access(cx, fb, s, grads)
++}
++
++fn access(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+     s: &TextureStrategy,
+@@ -1843,26 +1882,7 @@
+     Ok(ReadTexel { texel, live })
+ }
+ 
+-fn write<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
+-    if let ImageRef::Slot(index) = w.image {
+-        if cx.plan.families.texture.slots.get(&index).is_some_and(|s| s.guarded_write) {
+-            // The zero index has no Vulkan descriptor. Even the level-view lookup and
+-            // bounds query must stay inside the live arm. Other side effects still run.
+-            let (element, _) = identity_id(cx, fb, index)?;
+-            let zero = u32s(fb, 1, 0)?;
+-            let bound = fb.binary(BinOp::INotEqual, element, zero)?;
+-            let store: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+-                write_image(cx, fb, w)?;
+-                Ok(ArmEnd::FallThrough(Vec::new()))
+-            });
+-            fb.if_(cx, bound, store, None)?;
+-            return Ok(());
+-        }
+-    }
+-    write_image(cx, fb, w)
+-}
+-
+-fn write_image(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
++fn write(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
+     let Loaded {
+         decl,
+         img,
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -151,8 +151,7 @@
+     }
+     if !null_descriptors && !match texture {
+         Some(t) => t.legacy_binding(expected),
+-        None => expected.guarded_write && expected.storage && expected.access.write
+-            && !expected.access.read && !expected.access.sample,
++        None => expected.guarded_direct && !expected.access.sample,
+     } {
+         return Err(Error::Unsupported(Gap::LegacyTextureBinding {
+             stage, index, bound: texture.is_some(),

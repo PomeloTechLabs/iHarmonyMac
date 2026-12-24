@@ -25,10 +25,50 @@ uint32_t g_log_full_mask() { return g_full; }
 
 const char* macos_identity_observer = nullptr;
 const char* macos_sample_program = nullptr;
+#if defined(__OHOS__) && !defined(NDEBUG)
+const char* macos_url_service = nullptr;
+const char* macos_settings_io = nullptr;
+const char* macos_wait_program = nullptr;
+#endif
 void log_program(const char* base) {
-  macos_sample_program = !strcmp(base, "launchd") ? "launchd" :
+#if defined(__OHOS__) && !defined(NDEBUG)
+  macos_wait_program = !getenv("MINE_TEST_UI_WAITS") ? nullptr :
+                       !strcmp(base, "System Settings") ? "Settings" :
+                       !strcmp(base, "GeneralSettings") ? "GeneralSettings" :
+                       !strcmp(base, "Storage") ? "Storage" :
+                       !strcmp(base, "AccessibilitySettingsExtension") ? "Accessibility" :
+                       !strcmp(base, "AboutExtension") ? "AboutExtension" :
+                       !strcmp(base, "Safari") ? "Safari" :
+                       !strcmp(base, "Dock") ? "Dock" :
+                       !strcmp(base, "com.apple.WebKit.GPU") ? "WebGPU" :
+                       !strcmp(base, "com.apple.WebKit.WebContent") ? "WebContent" : nullptr;
+  macos_url_service = !getenv("MINE_TEST_URL_SAMPLE") ? nullptr :
+                      !strcmp(base, "nsurlsessiond") ? "nsurlsessiond" :
+                      !strcmp(base, "networkserviceproxy") ? "networkserviceproxy" : nullptr;
+  macos_settings_io = !getenv("MINE_TEST_SETTINGS_IO") ? nullptr :
+                      !strcmp(base, "GeneralSettings") ? "GeneralSettings" :
+                      !strcmp(base, "Storage") ? "Storage" :
+                      !strcmp(base, "AccessibilitySettingsExtension") ? "Accessibility" :
+                      !strcmp(base, "AboutExtension") ? "AboutExtension" :
+                      !strcmp(base, "DisplaysExt") ? "DisplaysExt" :
+                      !strcmp(base, "secinitd") ? "secinitd" :
+                      !strcmp(base, "containermanagerd") ? "containermanagerd" : nullptr;
+#endif
+  macos_sample_program = !strcmp(base, "GeneralSettings") ? "GeneralSettings" :
+                         !strcmp(base, "Storage") ? "Storage" :
+                         !strcmp(base, "AccessibilitySettingsExtension") ? "Accessibility" :
+                         !strcmp(base, "AboutExtension") ? "AboutExtension" :
+                         !strcmp(base, "DisplaysExt") ? "DisplaysExt" :
+                         !strcmp(base, "Appearance") ? "Appearance" :
+                         !strcmp(base, "MenuBarAgent") ? "MenuBarAgent" :
+                         !strcmp(base, "System Settings") ? "System Settings" :
+                         !strcmp(base, "iconservicesagent") ? "iconservicesagent" :
+                         !strcmp(base, "KernelEventAgent") ? "KernelEventAgent" :
+                         !strcmp(base, "lsd") ? "lsd" :
+                         !strcmp(base, "launchd") ? "launchd" :
                          !strcmp(base, "rootless-init") ? "rootless-init" :
                          !strcmp(base, "Dock") ? "Dock" :
+                         !strcmp(base, "pboard") ? "pboard" :
                          !strcmp(base, "Finder") ? "Finder" :
                          !strcmp(base, "UserAccountUpdater") ? "UserAccountUpdater" :
                          !strcmp(base, "ScreenTimeUAUTool") ? "ScreenTimeUAUTool" :

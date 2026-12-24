@@ -1,0 +1,27 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1520,7 +1520,7 @@
+     use rt::floor::Missing;
+     for item in &below.missing {
+         match item {
+-            Missing::Version(_) => log::info!(target: STARTUP, "missing=Vulkan1.3"),
++            Missing::Version(_) => log::info!(target: STARTUP, "missing=Vulkan1.2"),
+             Missing::Extension(n) => log::info!(target: STARTUP, "missing={}", n.to_string_lossy()),
+             Missing::Feature { member, .. } => log::info!(target: STARTUP, "missing={member}"),
+             Missing::Limit { name, device, needed } => log::info!(target: STARTUP,
+@@ -1566,7 +1566,14 @@
+             vk::api_version_major(properties.api_version), vk::api_version_minor(properties.api_version),
+             vk::api_version_patch(properties.api_version), properties.driver_version);
+         match physical.check() {
+-            Ok(floor) => candidates.push((physical, floor)),
++            Ok(floor) => {
++                #[cfg(target_env = "ohos")]
++                log::info!(target: STARTUP, "profile={} rendering={} state={}",
++                    if floor.api_version >= vk::API_VERSION_1_3 { "core13" } else { "extensions12" },
++                    if floor.dynamic_rendering { "dynamic" } else { "renderPass" },
++                    if floor.dynamic_state { "dynamic" } else { "static" });
++                candidates.push((physical, floor));
++            }
+             Err(why) => {
+                 #[cfg(target_env = "ohos")]
+                 missing_caps(&why);

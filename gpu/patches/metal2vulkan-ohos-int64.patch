@@ -1,0 +1,170 @@
+--- a/crates/metal2vulkan-runtime/src/ohos_int64.rs
++++ b/crates/metal2vulkan-runtime/src/ohos_int64.rs
+@@ -50,14 +50,22 @@
+ pub(crate) fn lower_addresses(words: &[u32]) -> Result<Vec<u32>, String> {
+     let mut module = dr::load_words(words).map_err(|error| error.to_string())?;
+     let mut types = HashSet::new();
++    let mut word_types = HashSet::new();
+     let mut uint = None;
++    let mut boolean = None;
+     for inst in &module.types_global_values {
+         match (inst.class.opcode, inst.operands.as_slice()) {
+             (Op::TypeInt, [O::LiteralBit32(64), O::LiteralBit32(0)]) => {
+                 types.extend(inst.result_id);
+             }
+             (Op::TypeInt, [O::LiteralBit32(64), _]) => return Err("signed Int64".into()),
+-            (Op::TypeInt, [O::LiteralBit32(32), O::LiteralBit32(0)]) => uint = inst.result_id,
++            (Op::TypeInt, [O::LiteralBit32(32), O::LiteralBit32(signed)]) => {
++                word_types.extend(inst.result_id);
++                if *signed == 0 {
++                    uint = inst.result_id;
++                }
++            }
++            (Op::TypeBool, _) => boolean = inst.result_id,
+             _ => {}
+         }
+     }
+@@ -77,7 +85,9 @@
+         ))
+         .filter_map(|inst| inst.result_id).collect();
+ 
+-    let version = module.header.as_ref().ok_or("no SPIR-V header")?.version;
++    let header = module.header.as_ref().ok_or("no SPIR-V header")?;
++    let version = header.version;
++    let mut next = header.bound;
+     module.capabilities.retain(|inst| inst.operands != [O::Capability(Capability::Int64)]);
+     module.types_global_values.retain(|inst| !inst.result_id.is_some_and(|id| types.contains(&id)));
+     // A push-constant struct can refer to an address before the vector's
+@@ -88,6 +98,105 @@
+     let pair_at = globals.iter().position(|inst| inst.result_id == Some(pair)).ok_or("no pair type")?;
+     let pair_type = globals.remove(pair_at);
+     globals.splice(0..0, [uint_type, pair_type]);
++
++    // Split the words of a wide literal before the composite that uses them.
++    let mut constant = |value| Instruction::new(
++        Op::Constant, Some(uint), Some(new_id(&mut next)), vec![O::LiteralBit32(value)],
++    );
++    let mut rewritten = Vec::with_capacity(globals.len());
++    for mut inst in globals.drain(..) {
++        if inst.class.opcode == Op::Constant && inst.result_type.is_some_and(|ty| types.contains(&ty)) {
++            let [O::LiteralBit64(value)] = inst.operands.as_slice() else {
++                return Err("invalid Int64 constant".into());
++            };
++            let low = constant(*value as u32);
++            let high = constant((*value >> 32) as u32);
++            inst = Instruction::new(
++                Op::ConstantComposite, Some(pair), inst.result_id,
++                vec![O::IdRef(low.result_id.unwrap()), O::IdRef(high.result_id.unwrap())],
++            );
++            rewritten.extend([low, high]);
++        }
++        rewritten.push(inst);
++    }
++    let zero = constant(0);
++    let one = constant(1);
++    let sign_bit = constant(31);
++    let (zero_id, one_id, sign_bit_id) = (
++        zero.result_id.unwrap(), one.result_id.unwrap(), sign_bit.result_id.unwrap(),
++    );
++    rewritten.extend([zero, one, sign_bit]);
++    let boolean = boolean.unwrap_or_else(|| {
++        let id = new_id(&mut next);
++        rewritten.push(Instruction::new(Op::TypeBool, None, Some(id), Vec::new()));
++        id
++    });
++    let boolean_pair = rewritten.iter().find_map(|inst| {
++        (inst.class.opcode == Op::TypeVector &&
++            inst.operands == [O::IdRef(boolean), O::LiteralBit32(2)])
++            .then_some(inst.result_id).flatten()
++    }).unwrap_or_else(|| {
++        let id = new_id(&mut next);
++        rewritten.push(Instruction::new(
++            Op::TypeVector, None, Some(id), vec![O::IdRef(boolean), O::LiteralBit32(2)],
++        ));
++        id
++    });
++    *globals = rewritten;
++
++    for block in module.functions.iter_mut().flat_map(|f| f.blocks.iter_mut()) {
++        let source = std::mem::take(&mut block.instructions);
++        for inst in source {
++            let out = &mut block.instructions;
++            let inputs = inst.operands.as_slice();
++            let wide = |id| values.get(id).is_some_and(|ty| types.contains(ty));
++            match (inst.class.opcode, inputs) {
++                (Op::SConvert | Op::UConvert, [O::IdRef(input)])
++                    if inst.result_type.is_some_and(|ty| types.contains(&ty))
++                        && values.get(input).is_some_and(|ty| word_types.contains(ty)) =>
++                {
++                    let low = if values.get(input) == Some(&uint) {
++                        *input
++                    } else {
++                        emit(out, &mut next, Op::Bitcast, uint, vec![O::IdRef(*input)])
++                    };
++                    let high = if inst.class.opcode == Op::SConvert {
++                        emit(out, &mut next, Op::ShiftRightArithmetic, uint,
++                             vec![O::IdRef(low), O::IdRef(sign_bit_id)])
++                    } else {
++                        zero_id
++                    };
++                    out.push(Instruction::new(Op::CompositeConstruct, Some(pair), inst.result_id,
++                                              vec![O::IdRef(low), O::IdRef(high)]));
++                }
++                (Op::IAdd, [O::IdRef(a), O::IdRef(b)]) if wide(a) && wide(b) => {
++                    let [a_low, a_high, b_low, b_high] = [(*a, 0), (*a, 1), (*b, 0), (*b, 1)]
++                        .map(|(id, lane)| emit(out, &mut next, Op::CompositeExtract, uint,
++                                              vec![O::IdRef(id), O::LiteralBit32(lane)]));
++                    // Preserve the carry out of the low word, as in VKD3D's OHOS query shader.
++                    let low = emit(out, &mut next, Op::IAdd, uint, vec![O::IdRef(a_low), O::IdRef(b_low)]);
++                    let overflow = emit(out, &mut next, Op::ULessThan, boolean,
++                                        vec![O::IdRef(low), O::IdRef(a_low)]);
++                    let carry = emit(out, &mut next, Op::Select, uint,
++                                     vec![O::IdRef(overflow), O::IdRef(one_id), O::IdRef(zero_id)]);
++                    let high_sum = emit(out, &mut next, Op::IAdd, uint,
++                                        vec![O::IdRef(a_high), O::IdRef(b_high)]);
++                    let high = emit(out, &mut next, Op::IAdd, uint, vec![O::IdRef(high_sum), O::IdRef(carry)]);
++                    out.push(Instruction::new(Op::CompositeConstruct, Some(pair), inst.result_id,
++                                              vec![O::IdRef(low), O::IdRef(high)]));
++                }
++                (Op::IEqual, [O::IdRef(a), O::IdRef(b)]) if wide(a) && wide(b) => {
++                    // Both halves must match for the original scalar comparison to be true.
++                    let equal = emit(out, &mut next, Op::IEqual, boolean_pair,
++                                     vec![O::IdRef(*a), O::IdRef(*b)]);
++                    out.push(Instruction::new(Op::All, Some(boolean), inst.result_id,
++                                              vec![O::IdRef(equal)]));
++                }
++                _ => out.push(inst),
++            }
++        }
++    }
++    module.header.as_mut().unwrap().bound = next;
+ 
+     for inst in module.all_inst_iter_mut() {
+         let opcode = inst.class.opcode;
+@@ -117,7 +226,9 @@
+                     }
+                 }
+                 Op::Bitcast | Op::Load | Op::Store | Op::CopyObject | Op::ConstantNull | Op::Phi |
+-                Op::FunctionParameter | Op::Function | Op::FunctionCall | Op::ReturnValue | Op::Name => {}
++                Op::FunctionParameter | Op::Function | Op::FunctionCall | Op::ReturnValue | Op::Name |
++                Op::CompositeExtract | Op::BitwiseAnd | Op::BitwiseOr | Op::BitwiseXor => {}
++                Op::IEqual if result_type == Some(boolean_pair) => {}
+                 Op::Select if version >= 0x0001_0400 => {}
+                 _ => return Err(format!("Int64 data used by {opcode:?}")),
+             }
+@@ -135,3 +246,15 @@
+     }
+     Ok(module.assemble())
+ }
++
++fn new_id(next: &mut Word) -> Word {
++    let id = *next;
++    *next += 1;
++    id
++}
++
++fn emit(out: &mut Vec<Instruction>, next: &mut Word, opcode: Op, ty: Word, args: Vec<O>) -> Word {
++    let id = new_id(next);
++    out.push(Instruction::new(opcode, Some(ty), Some(id), args));
++    id
++}

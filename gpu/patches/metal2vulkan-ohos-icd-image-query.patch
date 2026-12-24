@@ -1,0 +1,44 @@
+--- a/crates/metal2vulkan-runtime/src/tests/cube_views.rs
++++ b/crates/metal2vulkan-runtime/src/tests/cube_views.rs
+@@ -568,13 +568,13 @@
+                         }
+                         let mut dedicated = vk::MemoryDedicatedRequirements::default();
+                         let mut got = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+-                        let request =
+-                            vk::DeviceImageMemoryRequirements::default().create_info(&info);
+-                        // SAFETY: the device is live, and the image format query takes the info.
++                        // Query both dedicated allocation flags even without maintenance4.
++                        // SAFETY: the device and its supported create info are live.
+                         unsafe {
+-                            core.device
+-                                .get_device_image_memory_requirements(&request, &mut got)
+-                        };
++                            crate::ohos_vulkan12::image_requirements_into(
++                                &core.device, &info, core.maintenance4, &mut got,
++                            )
++                        }.expect("query image requirements");
+                         let r = got.memory_requirements;
+                         needs.push((
+                             r.size,
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -202,6 +202,8 @@
+ mod upload;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod validation;
++#[cfg(m2v_cpu_icd)]
++pub(super) const MINIMAL_PROFILE: Option<&str> = option_env!("MINE_TEST_GPU_MINIMAL");
+ mod view;
+ mod view_loop_reads;
+ mod viewports;
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1529,7 +1529,7 @@
+             promoted.read(vulkan13);
+             queried.legacy_dynamic_state2 = dynamic_state2.extended_dynamic_state2 == vk::TRUE;
+             #[cfg(all(test, m2v_cpu_icd))]
+-            if option_env!("MINE_TEST_GPU_MINIMAL") == Some("1") {
++            if crate::tests::MINIMAL_PROFILE == Some("1") {
+                 robustness2.null_descriptor = vk::FALSE;
+                 robustness2.robust_image_access2 = vk::FALSE;
+                 vulkan13.robust_image_access = vk::FALSE;

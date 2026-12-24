@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <signal.h>
 
 #include <cerrno>
 #include <cstdio>
@@ -37,6 +38,7 @@ struct Header {
   uint64_t bump;  // offset of the first unused byte
   Block* free_class[kClasses];
   Block* free_large;
+  Block* cold[kClasses];  // already processed, reused after the warm list
 };
 
 Header* g_hdr;
@@ -75,10 +77,12 @@ bool thread_alive(uint32_t tid) {
   char path[40], buf[256];
   snprintf(path, sizeof path, "/proc/%u/stat", tid);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return errno != ENOENT && errno != ESRCH;  // cannot tell: assume it runs
+  // Hidden procfs entries can return ENOENT for a live owner. Never
+  // steal a live thread's lock. Signal zero is only an existence check.
+  if (fd < 0) return kill(static_cast<pid_t>(tid), 0) == 0 || errno != ESRCH;
   ssize_t n = read(fd, buf, sizeof buf - 1);
   close(fd);
-  if (n <= 0) return false;
+  if (n <= 0) return kill(static_cast<pid_t>(tid), 0) == 0 || errno != ESRCH;
   buf[n] = 0;
   const char* paren = strrchr(buf, ')');
   return !(paren && paren[1] == ' ' && (paren[2] == 'Z' || paren[2] == 'X'));
@@ -126,7 +130,7 @@ void Lock::lock(const std::atomic<uint32_t>* site) {
         last_owner = owner;
         consecutive_timeouts = 0;
       }
-      if (++consecutive_timeouts == 50 && log_on(Log::kFrames)) {
+      if (++consecutive_timeouts == 50 && (log_on(Log::kFrames) || log_on(Log::kLoad))) {
         const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
         const auto anchor = reinterpret_cast<uintptr_t>(&wake_all);
         logf("ikernel: shared lock wait tid=%u owner=%u lock=%p owner_site=%u caller_delta=%lld",
@@ -184,7 +188,10 @@ void init() {
   g_hdr->bump = (sizeof(Header) + 63) & ~63ull;
 }
 
-void* alloc(size_t n) {
+// The allocation remains private until its owner publishes the message.
+// Copy and zero initialization both happen after releasing the arena lock.
+template<bool copying>
+static uint8_t* acquire(size_t n, const void* source) {
   int c = class_of(n + sizeof(Block));
   Block* b;
   bool fresh = false;  // fresh arena memory is already zero (memfd pages)
@@ -194,6 +201,8 @@ void* alloc(size_t n) {
       uint64_t size = 32ull << c;
       if ((b = g_hdr->free_class[c])) {
         g_hdr->free_class[c] = b->next;
+      } else if ((b = g_hdr->cold[c])) {
+        g_hdr->cold[c] = b->next;
       } else {
         fresh = true;
         if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
@@ -219,10 +228,51 @@ void* alloc(size_t n) {
   // The block is the caller's alone by now: cleared without the arena's lock, which every
   // message of every process takes.
   b->next = nullptr;
-  void* r = b + 1;
-  if (!fresh) memset(r, 0, b->size - sizeof(Block));
+  auto* r = reinterpret_cast<uint8_t*>(b + 1);
+  if constexpr (copying) {
+    // IPC always carries an explicit byte count. Do not fault in unused
+    // size-class capacity or write the same payload twice on reuse.
+    if (n) memcpy(r, source, n);
+  } else if (!fresh) {
+    memset(r, 0, b->size - sizeof(Block));
+  }
   return r;
 }
+
+// Preserve the two most recently freed blocks per class. Take ownership
+// of one more block at a time under the lock. Never fault, discard or
+// clear any payload while holding the allocator lock. No live neighbor,
+// header or partial page may be included in MADV_REMOVE.
+size_t trim_idle() {
+  const long page=sysconf(_SC_PAGESIZE);
+  if (page!=4096 && page!=16384) return 0;
+  const uintptr_t mask=static_cast<uintptr_t>(page)-1;
+  size_t advised=0;
+  for (int c=kClasses-1; c>=11; --c) { // 1 MiB down to 64 KiB
+    for (int n=0;n<4;++n) {
+      Block* b;
+      {
+        Hold h(g_hdr->lock);
+        Block* head=g_hdr->free_class[c];
+        if (!head || !head->next || !(b=head->next->next)) break;
+        head->next->next=b->next;
+      }
+      const auto begin=(reinterpret_cast<uintptr_t>(b+1)+mask)&~mask;
+      const auto end=(reinterpret_cast<uintptr_t>(b)+b->size)&~mask;
+      if (end>begin && !madvise(reinterpret_cast<void*>(begin),end-begin,MADV_REMOVE))
+        advised+=end-begin;
+      {
+        Hold h(g_hdr->lock);
+        b->next=g_hdr->cold[c];
+        g_hdr->cold[c]=b;
+      }
+    }
+  }
+  return advised;
+}
+
+void* alloc(size_t n) { return acquire<false>(n, nullptr); }
+uint8_t* copy_payload(const void* source, size_t n) { return acquire<true>(n, source); }
 
 void zero(void* p, size_t len) {
   uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + len;

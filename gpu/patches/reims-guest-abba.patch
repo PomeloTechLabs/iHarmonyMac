@@ -1,0 +1,50 @@
+--- a/src/RgfxMemoryShadow.hpp
++++ b/src/RgfxMemoryShadow.hpp
+@@ -57,6 +57,7 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ #include <cstdio>
++#include <arm_neon.h>
+ 
+ inline void mineMetalShape(const char *op, size_t bytes, size_t a, size_t b, size_t c,
+                            size_t d, size_t e)
+@@ -135,7 +136,29 @@
+ 			if ((m_uses++ % 128) == 0)
+ 				mineMetalShape("ro", m_length, m_uses, m_writers, mode, shared, mayWrite);
+ 		}
+-		if (!m_writable)
++		if (!m_writable && m_length >= 24 * 1024 * 1024) {
++			// ABBA per object. A is the system routine, B copies in 128 byte blocks.
++			const size_t i = (m_uses - 1) % 4;
++			const uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++			if (i == 1 || i == 2) {
++				size_t at = 0;
++				while (m_length - at >= 128) {
++					auto a = vld1q_u8_x4(m_memory + at);
++					auto b = vld1q_u8_x4(m_memory + at + 64);
++					vst1q_u8_x4(m_block + at, a);
++					vst1q_u8_x4(m_block + at + 64, b);
++					at += 128;
++				}
++				if (at < m_length)
++					std::memcpy(m_block + at, m_memory + at, m_length - at);
++			} else {
++				std::memcpy(m_block, m_memory, m_length);
++			}
++			m_times[i] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - begin;
++			if (i == 3)
++				mineMetalShape("abba", m_length, m_uses, m_times[0], m_times[1],
++				               m_times[2], m_times[3]);
++		} else if (!m_writable)
+ 			std::memcpy(m_block, m_memory, m_length);
+ 		else if (m_agreed != nullptr)
+ 			merge(m_memory, m_block, m_agreed.get(), m_length);
+@@ -205,7 +228,7 @@
+ 		return ((x - 0x0101010101010101ull) & ~x & 0x8080808080808080ull) == 0;
+ 	}
+ 
+-	size_t m_writers = 0, m_uses = 0;
++	size_t m_writers = 0, m_uses = 0, m_times[4] = {};
+ 	std::mutex m_lock;
+ 	uint8_t *m_memory;
+ 	uint8_t *m_block;

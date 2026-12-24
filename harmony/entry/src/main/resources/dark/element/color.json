@@ -1,0 +1,30 @@
+{
+  "color": [
+    { "name": "start_window_background", "value": "#0D0F12" },
+    { "name": "page_background", "value": "#0D0F12" },
+    { "name": "mac_background", "value": "#0D0F12" },
+    { "name": "mac_sidebar", "value": "#C813161B" },
+    { "name": "mac_surface", "value": "#191C22" },
+    { "name": "mac_surface_alt", "value": "#232730" },
+    { "name": "mac_input", "value": "#232730" },
+    { "name": "mac_border", "value": "#14FFFFFF" },
+    { "name": "mac_text", "value": "#EBFFFFFF" },
+    { "name": "mac_text_secondary", "value": "#9EFFFFFF" },
+    { "name": "mac_muted", "value": "#6BFFFFFF" },
+    { "name": "mac_accent", "value": "#64B5FF" },
+    { "name": "mac_accent_fill", "value": "#1A84F0" },
+    { "name": "mac_on_accent", "value": "#FFFFFF" },
+    { "name": "mac_selected", "value": "#2964B5FF" },
+    { "name": "mac_success", "value": "#5FD6AA" },
+    { "name": "mac_success_bg", "value": "#245FD6AA" },
+    { "name": "mac_warning", "value": "#E5C37E" },
+    { "name": "mac_warning_bg", "value": "#2C261D" },
+    { "name": "mac_danger", "value": "#F4B8BD" },
+    { "name": "mac_danger_bg", "value": "#45242A" },
+    { "name": "mac_hero_start", "value": "#261F15" },
+    { "name": "mac_hero_end", "value": "#132333" },
+    { "name": "mac_overlay", "value": "#D9191D25" },
+    { "name": "mac_topbar_blur", "value": "#B80D0F12" },
+    { "name": "mac_glass_border", "value": "#24FFFFFF" }
+  ]
+}

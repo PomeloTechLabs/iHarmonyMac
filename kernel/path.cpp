@@ -1,17 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "path.h"
+#include "mac_text.h"
+#include "mac_stat.h"
+#include "mac_volume_flags.h"
+#include "mac_share.h"
 
 #include <cstdlib>
 #include <fcntl.h>
 
+#include <atomic>
+#include <new>
+#include <sys/mman.h>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <sys/stat.h>
 #if defined(__OHOS__)
 #include <fcntl.h>
@@ -32,8 +41,29 @@ char g_shm[kMax + 32];
 size_t g_root_len;
 char g_cwd[kMax] = "/";
 bool g_macos_paths;
+// Only a prefix of real directories is reusable. The epoch is inherited
+// across fork. Never remember misses, symlink targets or the final inode.
+struct DirectoryPrefix {
+  uint64_t epoch;
+  size_t length;
+  char name[512];
+};
+// Ruby require and application bundle scans alternate between directories.
+// Reuse the longest verified parent. Never reuse the last component.
+constexpr unsigned kParents = 8;
+thread_local DirectoryPrefix parents[kParents];
+thread_local unsigned newest;
+std::atomic<uint64_t>* directory_epoch;
 char g_console[kMax];
 std::map<std::string, std::string, std::less<>> g_firmlinks;
+// Indexed at volume setup. A deep bundle path can otherwise require
+// two map probes per component, for both translation and mount_of().
+std::vector<size_t> g_firmlink_lengths;
+macshare::Table shares;
+std::set<std::string, std::less<>> g_firmlink_names;
+// Only active, validated, read-only mounts. Keep the logical mount path
+// during traversal (including '..'), mapping to Preboot only for host I/O.
+std::map<std::string, std::string, std::less<>> g_cryptex_mounts;
 
 // Darwin's sys/paths.h lookup prefix. The directory-backed mounts are
 // local and non-removable.
@@ -67,6 +97,15 @@ int lookup_prefix(std::string_view& path, unsigned& flags) {
 
 constexpr std::string_view kGpuBundle = "/Library/GPUBundles/reims-graphics.bundle";
 std::string g_gpu_bundle;
+constexpr std::string_view kTlvRoot = "/Library/MineTLV";
+std::string g_tlv_root;
+bool g_cxx_runtime = false;
+bool g_objc_runtime = false;
+bool g_source_runtime = false;
+bool g_monitor_runtime = false;
+bool g_video_runtime = false;
+bool g_audio_runtime = false;
+bool g_notification_runtime = false;
 constexpr char kDecoderProfile[] =
     "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/XPCServices/"
     "VTDecoderXPCService.xpc/Contents/Resources/VTDecoderSandboxProfile.sb";
@@ -74,14 +113,24 @@ std::string g_decoder_profile;
 // Indexed once before launchd forks. Resolve only the final component so
 // every caller (exec, open, stat and file descriptor lookup) sees one inode.
 std::map<std::string, std::string, std::less<>> g_images, g_image_names;
+// A directory batch can skip per-entry manifest and mount searches
+// if neither immutable index has any direct child in this directory.
+// Views refer to stable keys of g_images and are inherited across fork.
+std::set<std::string_view> g_image_parents;
+std::set<std::string, std::less<>> g_mount_parents;
+std::string_view parent_key(std::string_view path) {
+  const auto slash = path.rfind('/');
+  return path.substr(0, slash == 0 ? 1 : slash);
+}
 
 bool within(std::string_view path, std::string_view prefix) {
   return path.starts_with(prefix) && (path.size() == prefix.size() || path[prefix.size()] == '/');
 }
 
 auto matching_firmlink(std::string_view guest) {
-  for (auto prefix = guest; prefix.starts_with('/'); prefix = prefix.substr(0, prefix.rfind('/'))) {
-    auto link = g_firmlinks.find(prefix);
+  for (const auto length : g_firmlink_lengths) {
+    if (length > guest.size() || (length < guest.size() && guest[length] != '/')) continue;
+    auto link = g_firmlinks.find(guest.substr(0, length));
     if (link != g_firmlinks.end()) return link;
   }
   return g_firmlinks.end();
@@ -122,8 +171,34 @@ bool to_host(const char* guest, char* host) {
     const int n = snprintf(host, kMax, "%s", g_decoder_profile.c_str());
     return n >= 0 && n < static_cast<int>(kMax);
   }
-  std::string_view visible(guest);
+  const std::string_view original(guest);
+  if (!shares.root.empty() && within(original,macshare::mount))
+    return shares.map(original,host,kMax);
+#ifdef MINE_TECH_PREVIEW
+  if (g_macos_paths &&
+      (original == "/usr/lib/libLaunchServicesSupport.dylib" ||
+       original == "/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib")) {
+    const int n = snprintf(host, kMax, "%s/System/Volumes/Preboot/Cryptexes/OS%s", g_root, guest);
+    return n >= 0 && n < static_cast<int>(kMax);
+  }
+#endif
+  auto visible = original;
+  if (visible.starts_with("/System/Cryptexes/")) {
+    for (const auto& [mount, backing] : g_cryptex_mounts) {
+      if (!within(visible, mount)) continue;
+      const int n = snprintf(host, kMax, "%s%s%s", g_root, backing.c_str(), guest + mount.size());
+      return n >= 0 && n < static_cast<int>(kMax);
+    }
+  }
   if (within(visible, kMacDataMount)) visible.remove_prefix(sizeof(kMacDataMount) - 1);
+  if (!g_tlv_root.empty() && within(visible, kTlvRoot)) {
+    const auto suffix = visible.substr(kTlvRoot.size());
+    if (suffix.size() + g_tlv_root.size() >= kMax) return false;
+    memcpy(host, g_tlv_root.data(), g_tlv_root.size());
+    memcpy(host + g_tlv_root.size(), suffix.data(), suffix.size());
+    host[g_tlv_root.size() + suffix.size()] = 0;
+    return true;
+  }
   if (!g_gpu_bundle.empty() && within(visible, kGpuBundle)) {
     const auto relative = visible.substr(kGpuBundle.size());
     if (g_gpu_bundle.size() + relative.size() >= kMax) return false;
@@ -133,14 +208,21 @@ bool to_host(const char* guest, char* host) {
     return true;
   }
   if (!g_firmlinks.empty()) {
-    const auto link = matching_firmlink(guest);
+    const auto link = matching_firmlink(original);
     if (link != g_firmlinks.end()) {
-      const int n = snprintf(host, kMax, "%s%s/%s%s", g_root, kMacDataMount,
-                             link->second.c_str(), guest + link->first.size());
-      return n >= 0 && n < static_cast<int>(kMax);
+      const auto suffix = original.substr(link->first.size());
+      const size_t base = g_root_len + sizeof(kMacDataMount);
+      const size_t tail = base + link->second.size();
+      if (tail + suffix.size() >= kMax) return false;
+      memcpy(host, g_root, g_root_len);
+      memcpy(host + g_root_len, kMacDataMount, sizeof(kMacDataMount) - 1);
+      host[base - 1] = '/';
+      memcpy(host + base, link->second.data(), link->second.size());
+      memcpy(host + tail, suffix.data(), suffix.size() + 1);
+      return true;
     }
   }
-  const size_t n = strlen(guest);
+  const size_t n = original.size();
   if (g_root_len + n + 1 > kMax) return false;
   memcpy(host, g_root, g_root_len);
   memcpy(host + g_root_len, guest, n + 1);
@@ -148,10 +230,26 @@ bool to_host(const char* guest, char* host) {
 }
 
 #if defined(__OHOS__)
+// The disposable preview template ships with a virtual /etc/localtime
+// link. Leave the Data volume intact and respect a changed guest setting.
+constexpr std::string_view kTemplateTime = "/var/db/timezone/zoneinfo/US/Pacific";
+std::string preview_zone;
+struct stat zone_link{};
+bool template_link(const struct stat& st) {
+  return !preview_zone.empty() && st.st_ino == zone_link.st_ino && st.st_dev == zone_link.st_dev &&
+         st.st_ctim.tv_sec == zone_link.st_ctim.tv_sec && st.st_ctim.tv_nsec == zone_link.st_ctim.tv_nsec;
+}
+
 void apply_link_stat(struct stat* info, ssize_t length) {
   if (length <= 0) return;
   info->st_mode = S_IFLNK | 0777;
-  info->st_size = length;
+  info->st_size = template_link(*info) ? preview_zone.size() : length;
+}
+
+void apply_path_link(const char* host, struct stat* info) {
+  apply_link_stat(info, macstat::link_length(*info, [&] {
+    return lgetxattr(host, kLinkAttribute, nullptr, 0);
+  }));
 }
 #endif
 
@@ -169,9 +267,19 @@ int lstat(const char* host, struct stat* info) {
   const int result = ::lstat(host, info);
 #if defined(__OHOS__)
   if (result == 0 && S_ISREG(info->st_mode))
-    apply_link_stat(info, lgetxattr(host, kLinkAttribute, nullptr, 0));
+    apply_path_link(host, info);
 #endif
   return result;
+}
+
+// Lookup the leaf relative to the open directory, keeping overlay selection
+// in the caller. Virtual symlinks have regular-file dirents on OHOS.
+bool directory_entry(int fd, const char* name, const char* host, uint64_t inode, struct stat* info) {
+  if (fstatat(fd, name, info, AT_SYMLINK_NOFOLLOW) || info->st_ino != inode) return false;
+#if defined(__OHOS__)
+  if (S_ISREG(info->st_mode)) apply_path_link(host, info);
+#endif
+  return true;
 }
 
 void link_stat(int fd, struct stat* info) {
@@ -187,7 +295,15 @@ ssize_t readlink(const char* host, char* target, size_t size) {
     return -1;
   }
   char value[kMax];
-  const ssize_t length = lgetxattr(host, kLinkAttribute, value, sizeof value);
+  ssize_t length = lgetxattr(host, kLinkAttribute, value, sizeof value);
+  if (!preview_zone.empty() && length == ssize_t(kTemplateTime.size()) &&
+      !memcmp(value, kTemplateTime.data(), kTemplateTime.size())) {
+    struct stat st{};
+    if (!::lstat(host, &st) && template_link(st)) {
+      length = preview_zone.size();
+      memcpy(value, preview_zone.data(), preview_zone.size());
+    }
+  }
   if (length > 0) {
     const size_t copied = static_cast<size_t>(length) < size ? static_cast<size_t>(length) : size;
     if (copy_local(target, value, copied) == static_cast<ssize_t>(copied))
@@ -235,6 +351,7 @@ int symlink(const char* target, const char* host) {
 }
 
 void set_root(const char* r_in) {
+  invalidate_directories();
   // Absolute: host paths read back from /proc/self/fd are matched against it.
   char abs[kMax];
   const char* r = realpath(r_in, abs) ? abs : r_in;
@@ -248,9 +365,42 @@ void set_root(const char* r_in) {
 const char* root() { return g_root; }
 size_t root_len() { return g_root_len; }
 
+void names_changed(const char* source, const char* destination, bool directories) {
+  // Check both physical paths, after firmlink translation. Do not infer
+  // volume identity from the user-supplied pathname. Ambiguous paths,
+  // other mounts, changes to Data itself and root resets flush everything.
+  const auto data_child = [](const char* host) {
+    if (!host || !g_root_len || !has_macos_firmlinks()) return false;
+    std::string_view p(host);
+    if (!p.starts_with(std::string_view(g_root, g_root_len))) return false;
+    p.remove_prefix(g_root_len);
+    constexpr std::string_view mount = kMacDataMount;
+    return p.size() > mount.size() && within(p, mount) && absolute_components(p);
+  };
+  const bool data = data_child(source) && (!destination || data_child(destination));
+  macstat::invalidate(data ? macstat::Change::DataNames : macstat::Change::All);
+  if (directories && directory_epoch) directory_epoch->fetch_add(1, std::memory_order_release);
+}
+
+void invalidate_directories() {
+  names_changed(nullptr, nullptr, true);
+}
+
 void configure_macos_firmlinks() {
+  macstat::initialize();
+  mactext::initialize();
+  if (!directory_epoch) {
+    void* p = mmap(nullptr, sizeof(std::atomic<uint64_t>), PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) directory_epoch = new(p) std::atomic<uint64_t>(1);
+  }
+  invalidate_directories();
   g_macos_paths = true;
   g_firmlinks.clear();
+  std::set<size_t> lengths;
+  g_cryptex_mounts.clear();
+  g_firmlink_names.clear();
+  g_mount_parents.clear();
   std::ifstream input(std::string(g_root) + "/usr/share/firmlinks");
   std::string line;
   while (std::getline(input, line)) {
@@ -265,11 +415,67 @@ void configure_macos_firmlinks() {
     // Activate each entry only after its Data directory has been prepared.
     const auto host = std::string(g_root) + kMacDataMount + "/" + target;
     struct stat info{};
-    if (::lstat(host.c_str(), &info) == 0 && S_ISDIR(info.st_mode))
+    if (::lstat(host.c_str(), &info) == 0 && S_ISDIR(info.st_mode)) {
       g_firmlinks.emplace(source, target);
+      lengths.insert(source.size());
+      g_firmlink_names.insert(source.substr(source.rfind('/') + 1));
+      g_mount_parents.emplace(parent_key(source));
+    }
+  }
+  // Preserve longest component match, including for nested Data mounts.
+  g_firmlink_lengths.assign(lengths.rbegin(), lengths.rend());
+  mac_volume::metadata.configure();
+  shares.configure(g_root, g_firmlinks.contains("/Volumes") ?
+                   std::string(g_root) + kMacDataMount + "/" + g_firmlinks.at("/Volumes") :
+                   std::string(g_root) + "/Volumes");
+  if (!shares.root.empty()) {
+    g_mount_parents.emplace("/Volumes");
+    g_firmlink_names.insert("Host");
+    for (const auto& [name,directory] : shares.folders) {
+      g_mount_parents.emplace(macshare::mount);
+      g_firmlink_names.insert(name.substr(macshare::mount.size()+1));
+    }
+    ILOG(kLoad, "macOS Host share mounted folders=%zu",shares.folders.size());
   }
   ILOG(kLoad, "macOS Data firmlinks: %zu", g_firmlinks.size());
 }
+
+bool configure_preview_timezone(const char* zone) {
+#if defined(__OHOS__)
+  preview_zone.clear();
+  if (!zone || !*zone || strlen(zone) > 96 || !has_macos_firmlinks()) return false;
+  for (const char* c = zone; *c; ++c)
+    if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
+          *c == '/' || *c == '_' || *c == '-' || *c == '+')) return false;
+  const std::string target = std::string("/var/db/timezone/zoneinfo/") + zone;
+  char host[kMax], canonical[kMax], value[kMax];
+  if (!absolute_components(target) || resolve(target.c_str(), true, host, canonical) ||
+      !within(canonical, "/usr/share/zoneinfo.default")) return false;
+  int fd = open(host, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st{};
+  const bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+                     read(fd, value, 4) == 4 && !memcmp(value, "TZif", 4);
+  close(fd);
+  if (!valid || resolve("/private/etc/localtime", false, host) ||
+      ::lstat(host, &zone_link) || !S_ISREG(zone_link.st_mode) ||
+      lgetxattr(host, kLinkAttribute, value, sizeof value) != ssize_t(kTemplateTime.size()) ||
+      memcmp(value, kTemplateTime.data(), kTemplateTime.size())) return false;
+  preview_zone = target;
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool has_tlv_runtime() { return !g_tlv_root.empty(); }
+bool has_cxx_runtime() { return g_cxx_runtime; }
+bool has_objc_runtime() { return g_objc_runtime; }
+bool has_source_runtime() { return g_source_runtime; }
+bool has_monitor_runtime() { return g_monitor_runtime; }
+bool has_video_runtime() { return g_video_runtime; }
+bool has_audio_runtime() { return g_audio_runtime; }
+bool has_notification_runtime() { return g_notification_runtime; }
 
 void configure_macos_resources(const char* directory, bool native_gpu) {
   if (!directory || directory[0] != '/') return;
@@ -284,6 +490,38 @@ void configure_macos_resources(const char* directory, bool native_gpu) {
   };
   char resource_dir[kMax];
   if (realpath(directory, resource_dir)) {
+    const auto tlv = std::string(resource_dir) + "/mine-tlv";
+    if (native_gpu && immutable(tlv, true) && immutable(tlv + "/minetlv.dylib", false) &&
+        immutable(tlv + "/minetlv_register.dylib", false) &&
+        immutable(tlv + "/minetlv_call.dylib", false)) {
+      g_tlv_root = tlv;
+      g_objc_runtime = immutable(tlv + "/swapabi.dylib", false) &&
+                       immutable(tlv + "/swapcall.dylib", false) &&
+                       immutable(tlv + "/swapregister.dylib", false);
+      if (g_objc_runtime) ILOG(kLoad, "macOS ARM64 Class methods mounted read-only HAP resources");
+      g_notification_runtime = g_objc_runtime && immutable(tlv + "/noteabi.dylib", false) &&
+                               immutable(tlv + "/notecall.dylib", false) &&
+                               immutable(tlv + "/noteregister.dylib", false);
+      if (g_notification_runtime) ILOG(kLoad, "macOS ARM64 Center mounted read-only HAP resources");
+      g_source_runtime = immutable(tlv + "/cfabi.dylib", false) &&
+                         immutable(tlv + "/sourcecall.dylib", false) &&
+                         immutable(tlv + "/sourceregister.dylib", false);
+      if (g_source_runtime) ILOG(kLoad, "macOS ARM64 CF sources mounted read-only HAP resources");
+      g_video_runtime = immutable(tlv + "/vtabi.dylib", false) &&
+                        immutable(tlv + "/vtregister.dylib", false) &&
+                        immutable(tlv + "/vtnative.dylib", false);
+      g_audio_runtime = immutable(tlv + "/auabi.dylib", false) &&
+                        immutable(tlv + "/caabi.dylib", false) &&
+                        immutable(tlv + "/auregister.dylib", false);
+      g_monitor_runtime = g_notification_runtime && immutable(tlv + "/pathabi.dylib", false) &&
+                          immutable(tlv + "/pathcall.dylib", false) &&
+                          immutable(tlv + "/pathregister.dylib", false);
+      if (g_monitor_runtime) ILOG(kLoad, "macOS ARM64 Connection monitor mounted read-only HAP resources");
+      g_cxx_runtime = immutable(tlv + "/cxx.so", false) &&
+                      immutable(tlv + "/libmine_static_key.dylib", false);
+      if (g_cxx_runtime) ILOG(kLoad, "macOS ARM64 C++ mounted read-only HAP resources");
+      ILOG(kLoad, "macOS ARM64 TLV mounted read-only HAP resources");
+    }
     const auto profile = std::string(resource_dir) + "/VTDecoderSandboxProfile.sb";
     if (immutable(profile, false)) {
       g_decoder_profile = profile;
@@ -314,6 +552,24 @@ void configure_macos_resources(const char* directory, bool native_gpu) {
   g_gpu_bundle = installed;
   ILOG(kLoad, "macOS GPU bundle: using read-only signed HAP resources (%s)",
        native_gpu ? "native PAC" : "prepared");
+}
+
+// prepare_boot.py installs this OS Cryptex library a second time at the
+// traditional /usr/lib path. Only alias identical imported regular files.
+// The native manifest remains the sole source for the original ARM64e slice.
+static bool identical_imports(const std::string& left, const std::string& right) {
+  struct stat a{}, b{};
+  if (path::lstat(left.c_str(), &a) || path::lstat(right.c_str(), &b) ||
+      !S_ISREG(a.st_mode) || !S_ISREG(b.st_mode) || a.st_size <= 0 ||
+      a.st_size != b.st_size) return false;
+  std::ifstream first(left, std::ios::binary), second(right, std::ios::binary);
+  char x[4096], y[4096];
+  for (off_t remaining = a.st_size; remaining > 0;) {
+    const size_t n = remaining > static_cast<off_t>(sizeof x) ? sizeof x : size_t(remaining);
+    if (!first.read(x, n) || !second.read(y, n) || memcmp(x, y, n)) return false;
+    remaining -= n;
+  }
+  return true;
 }
 
 void configure_macos_images(const char* cache) {
@@ -354,12 +610,49 @@ void configure_macos_images(const char* cache) {
   if (input.peek() != EOF || !g_images.count("/sbin/launchd") ||
       !g_images.count("/usr/libexec/xpcproxy") || !g_images.count("/usr/lib/dyld"))
     fatal("incomplete native executable set");
+  constexpr char session_lib[] = "/usr/lib/libLaunchServicesSupport.dylib";
+  const std::string original = std::string("/System/Volumes/Preboot/Cryptexes/OS") + session_lib;
+  auto entry = g_images.find(original);
+  if (entry != g_images.end() && !g_images.count(session_lib) &&
+      identical_imports(std::string(g_root) + session_lib, std::string(g_root) + original)) {
+    g_images.emplace(session_lib, entry->second);
+    ILOG(kLoad, "native PAC session library: %s", session_lib);
+  }
+  for (const auto& item : g_images) g_image_parents.emplace(parent_key(item.first));
   ILOG(kLoad, "native PAC images: %zu", g_images.size());
+}
+
+bool directory_has_images(const char* directory) {
+  const std::string_view key(directory);
+  // The manifest indexes Preboot, not the visible alias. Resolve each
+  // visible child normally, including the Cryptex mount point itself.
+  if (within(key, "/System/Cryptexes")) return true;
+  return g_image_parents.find(key) != g_image_parents.end();
+}
+
+bool directory_has_mounts(const char* directory) {
+  return g_mount_parents.find(std::string_view(directory)) != g_mount_parents.end();
 }
 
 const char* image_host_path(const char* guest) {
   if (g_images.empty()) return nullptr;
-  auto it = g_images.find(guest);
+  // The immutable native-image manifest uses Preboot names. A validated
+  // Cryptex mount keeps its public path throughout resolve(), so use its
+  // backing name only for this lookup, without changing guest identity.
+  std::string_view key(guest);
+  char canonical[kMax];
+  if (key.starts_with("/System/Cryptexes/")) {
+    for (const auto& [mount, backing] : g_cryptex_mounts) {
+      if (!within(key, mount)) continue;
+      auto relative = key.substr(mount.size());
+      if (backing.size() + relative.size() > sizeof canonical) return nullptr;
+      memcpy(canonical, backing.data(), backing.size());
+      memcpy(canonical + backing.size(), relative.data(), relative.size());
+      key = std::string_view(canonical, backing.size() + relative.size());
+      break;
+    }
+  }
+  auto it = g_images.find(key);
   return it == g_images.end() ? nullptr : it->second.c_str();
 }
 
@@ -370,12 +663,15 @@ const char* image_guest_path(const char* host) {
 }
 
 bool protected_resource(const char* host) {
-  return ((!g_gpu_bundle.empty() && within(host, g_gpu_bundle)) ||
+  if (shares.anchor(host)) return true;
+  return ((!g_tlv_root.empty() && within(host, g_tlv_root)) ||
+          (!g_gpu_bundle.empty() && within(host, g_gpu_bundle)) ||
           (!g_decoder_profile.empty() && g_decoder_profile == host)) &&
          access(host, W_OK) != 0 && (errno == EACCES || errno == EROFS);
 }
 
 bool resource_guest_path(const char* host, char* out) {
+  if (shares.reverse(host,out,kMax)) return true;
   if (const char* image = image_guest_path(host)) {
     strcpy(out, image);
     return true;
@@ -385,15 +681,65 @@ bool resource_guest_path(const char* host, char* out) {
     memcpy(out, kDecoderProfile, sizeof(kDecoderProfile));
     return true;
   }
+  if (!g_tlv_root.empty() && within(host, g_tlv_root)) {
+    const int n = snprintf(out, kMax, "%.*s%s", static_cast<int>(kTlvRoot.size()),
+                           kTlvRoot.data(), host + g_tlv_root.size());
+    return n >= 0 && n < static_cast<int>(kMax);
+  }
   if (g_gpu_bundle.empty() || !within(host, g_gpu_bundle)) return false;
   const int n = snprintf(out, kMax, "%.*s%s", static_cast<int>(kGpuBundle.size()),
                          kGpuBundle.data(), host + g_gpu_bundle.size());
   return n >= 0 && n < static_cast<int>(kMax);
 }
 
+// Reverse only a configured same-name Data mount. A volume prefix on
+// its own is not proof that the path also exists in the merged view.
+const char* logical_guest_path(const char* guest) {
+  if (g_firmlinks.empty() || !within(guest, kMacDataMount)) return guest;
+  const auto* relative = guest + sizeof(kMacDataMount) - 1;
+  const auto link = matching_firmlink(relative);
+  if (link == g_firmlinks.end() ||
+      std::string_view(link->first).substr(1) != link->second) return guest;
+  return relative;
+}
+
+bool physical_guest_path(const char* guest, char* out) {
+  const auto link = matching_firmlink(guest);
+  if (link == g_firmlinks.end()) {
+    if (strlen(guest) >= kMax) return false;
+    strcpy(out, guest);
+    return true;
+  }
+  int n = snprintf(out, kMax, "%s/%s%s", kMacDataMount, link->second.c_str(),
+                   guest + link->first.size());
+  return n >= 0 && n < static_cast<int>(kMax);
+}
+
+void mount_cryptex(const char* mount, const char* backing) {
+  g_cryptex_mounts.emplace(mount, backing);
+  g_mount_parents.emplace(parent_key(mount));
+  g_firmlink_names.insert(strrchr(mount, '/') + 1);
+  invalidate_directories();
+}
+
+bool firmlink_name(const char* name) {
+  return g_firmlink_names.find(name) != g_firmlink_names.end();
+}
+
+bool firmlink_entry(const char* guest, char* host, struct stat* info) {
+  // The read-only stub and Data target have different inode numbers.
+  // Resolve just exact mount entries. Never cache metadata across changes.
+  if (!(has_host_share() && (std::string_view(guest) == macshare::mount || shares.folders.contains(guest))) &&
+      g_firmlinks.find(guest) == g_firmlinks.end() &&
+      g_cryptex_mounts.find(guest) == g_cryptex_mounts.end()) return false;
+  return !resolve(guest, false, host) && !path::lstat(host, info) && S_ISDIR(info->st_mode);
+}
+
 bool has_macos_firmlinks() { return !g_firmlinks.empty(); }
+bool has_host_share() { return !shares.root.empty(); }
 
 bool on_macos_data(const char* guest) {
+  if (has_host_share() && within(guest,macshare::mount)) return false;
   return !g_firmlinks.empty() &&
          (within(guest, kMacDataMount) || matching_firmlink(guest) != g_firmlinks.end());
 }
@@ -426,7 +772,7 @@ const char* cwd() { return g_cwd; }
 // parent components have already been resolved. Reuse it only if mapping
 // the name back into this macOS volume still names that exact directory.
 // Virtual mounts, deleted entries and renamed paths retain the full walk.
-bool directory_mapping(int fd, const char* guest, char* mapped) {
+bool directory_mapping(int fd, const char* guest, char* mapped, uint64_t* inode) {
   if (g_macos_paths && absolute_components(guest) &&
       !within(guest, "/dev") && !within(guest, "/.resolve") && !within(guest, "/.nofollow")) {
     struct stat opened{}, named{};
@@ -435,6 +781,7 @@ bool directory_mapping(int fd, const char* guest, char* mapped) {
         !fstat(fd, &opened) && S_ISDIR(opened.st_mode) &&
         !::lstat(mapped, &named) && S_ISDIR(named.st_mode) &&
         named.st_dev == opened.st_dev && named.st_ino == opened.st_ino) {
+      if (inode) *inode = opened.st_ino;
       return true;
     }
   }
@@ -459,12 +806,17 @@ int chdir(const char* guest) {
 }
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
-            const char* base) {
+            const char* base, struct stat* final_stat) {
+  if (final_stat) final_stat->st_mode = 0;
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
-  std::string_view path(guest);
-  if (path.size() >= kMax) return darwin::ENAMETOOLONG_;
-  if (path.empty()) return darwin::ENOENT_;
+  // A stat request can carry a null path (Finder opening Quick Look).
+  // Match the *at entry points before constructing a string view.
+  if (!guest) return darwin::EFAULT_;
+  const size_t length = strnlen(guest, kMax);
+  if (length == kMax) return darwin::ENAMETOOLONG_;
+  if (!length) return darwin::ENOENT_;
+  std::string_view path(guest, length);
   unsigned flags = 0;
   if (g_macos_paths) {
     if (int error = lookup_prefix(path, flags)) return error;
@@ -480,6 +832,30 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   }
   int links = 0;
   size_t pos = 0;
+  bool cacheable = directory_epoch && !flags && path.front() == '/' && !within(path, "/dev") &&
+                   !within(path,macshare::mount);
+  const uint64_t epoch = cacheable ? directory_epoch->load(std::memory_order_acquire) : 0;
+  size_t known = 0;
+  if (cacheable) {
+    // A verified directory chain also proves its ancestors. Bundle scans
+    // walk back up the same hierarchy. Only reuse whole components up
+    // to the parent, never the queried leaf (even with trailing slashes).
+    const size_t last = path.find_last_not_of('/');
+    const size_t parent = last == path.npos ? 0 : path.rfind('/', last);
+    for (unsigned i = 0; known < parent && i < kParents; ++i) {
+      const auto& p = parents[(newest + kParents - i) % kParents];
+      if (p.epoch != epoch || p.length <= known) continue;
+      const size_t n = p.length < parent ? p.length : parent;
+      if (path[n] == '/' && (n == p.length || p.name[n] == '/') &&
+          !memcmp(path.data(), p.name, n)) known = n;
+    }
+    if (known) {
+      olen = pos = known;
+      memcpy(out, path.data(), known);
+      out[known] = 0;
+    }
+  }
+  const size_t reused = known;
   while (true) {
     while (pending[pos] == '/') ++pos;
     if (!pending[pos]) break;
@@ -489,6 +865,9 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     bool last = true;
     for (size_t k = end; pending[k]; ++k)
       if (pending[k] != '/') { last = false; break; }
+    if (cacheable && (pos != olen + (olen != 1) || (n == 1 && pending[pos] == '.') ||
+                      (n == 2 && pending[pos] == '.' && pending[pos+1] == '.')))
+      cacheable = false;
     if (n == 1 && pending[pos] == '.') { pos = end; continue; }
     if (n == 2 && pending[pos] == '.' && pending[pos + 1] == '.') {
       if (flags & kNoDotDot) return kNotCapable;
@@ -507,7 +886,12 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     if (!follow && !(flags & kUnique)) break;
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
-    if (path::lstat(tmp, &st) != 0) continue;
+    if (path::lstat(tmp, &st) != 0) { cacheable = false; continue; }
+    if (!last && cacheable) {
+      if (S_ISDIR(st.st_mode) && olen < sizeof parents[0].name) known = olen;
+      else cacheable = false;
+    }
+    if (last && final_stat && !S_ISLNK(st.st_mode)) *final_stat = st;
     if (last && (flags & kUnique) && !S_ISDIR(st.st_mode) && st.st_nlink > 1)
       return kNotCapable;
     if (!follow || !S_ISLNK(st.st_mode)) continue;
@@ -524,8 +908,17 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     if (link[0] == '/') { out[0] = '/'; out[1] = 0; olen = 1; }
     else { olen = saved; out[olen] = 0; if (olen == 0) { out[0] = '/'; out[1] = 0; olen = 1; } }
   }
+  if (known > reused) {
+    newest = (newest + 1) % kParents;
+    auto& entry = parents[newest];
+    memcpy(entry.name, path.data(), known);
+    entry.name[known] = 0;
+    entry.length = known;
+    entry.epoch = epoch;
+  }
   if (guest_out) memcpy(guest_out, out, olen + 1);
   // Device nodes are the host's (null, zero, random, urandom, tty, ...).
+  if (final_stat && within(out, "/dev")) final_stat->st_mode = 0;
   if (g_macos_paths && !strcmp(out, "/dev/console")) {
     if (!g_console[0]) return darwin::ENXIO_;
     strcpy(host_out, g_console);
@@ -536,6 +929,7 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     return 0;
   }
   if (const char* image = image_host_path(out)) {
+    if (final_stat) final_stat->st_mode = 0;
     strcpy(host_out, image);
     return 0;
   }

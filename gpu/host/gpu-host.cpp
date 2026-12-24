@@ -34,8 +34,7 @@
 // What it does not do yet, and answers kIOReturnUnsupported: pages blocks, the Shared pool and
 // Private blocks, scanouts, batches, deferred and shared pipeline answers,
 // shared textures, surface blocks that are copies (the three-input form), uncached blocks in
-// place, dormant blocks, a surface's seeds. The kext's own feature word says so, and the driver takes no other of the
-// device's features from bit 3.
+// place and dormant blocks. The driver negotiates ordering, shared events and optional refill.
 //
 // The kext's rules it follows are those of reims-vgpu's guest/kext/src (RgfxAccelerator*.cpp),
 // and it builds that tree's plain headers.
@@ -67,6 +66,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -80,15 +80,47 @@
 #include "RgfxRegionSpans.hpp"
 #include "RgfxSharedEventPorts.hpp"
 #include "RgfxSubmitGate.hpp"
+#include "RgfxSurfaceRefill.hpp"
 #include "RgfxUserClientABI.hpp"
 
 #include "gpu_link.h"
 
 #if defined(__OHOS__)
 #include <hilog/log.h>
+#include <native_window/external_window.h>
 class DisplayOut;
+#include "mac_video.h"
+#include "mac_gpu_workers.h"
+#include "mac_panel_recovery.h"
+extern "C" void rvg_ohos_video(const uint64_t*, void (*)(uint8_t*, const uint8_t*), const uint8_t*) __attribute__((weak));
+extern "C" void rvg_ohos_set_native_window(void*) __attribute__((weak));
+extern "C" uint64_t rvg_ohos_presented() __attribute__((weak));
+extern "C" uint64_t rvg_ohos_draw_progress() __attribute__((weak));
+extern "C" uint64_t rvg_ohos_draw_ticket() __attribute__((weak));
+extern "C" uint64_t rvg_ohos_wait_draw(uint64_t, uint64_t, uint32_t) __attribute__((weak));
+extern "C" uint64_t rvg_ohos_wait_presented(uint64_t, uint32_t) __attribute__((weak));
+static const std::atomic<uint64_t>* panel_surface;
+static uint64_t bound_surface;
+static char ohos_adapter[RGFX_DEVICE_NAME_LEN + 1];
+extern "C" __attribute__((visibility("default"))) const char* idroid_gpu_name() { return ohos_adapter; }
+// Registered once before the GPU host creates any workers. Only fixed
+// host format strings with numerical fields are eligible for export.
+static void (*panel_event)(const char*);
+extern "C" __attribute__((visibility("default"))) void idroid_panel_event(void (*sink)(const char*)) {
+  panel_event = sink;
+}
+static std::atomic<uint64_t>* panel_presents;
+static uint32_t panel_width, panel_height;
+extern "C" __attribute__((visibility("default"))) void idroid_ohos_panel(
+    const std::atomic<uint64_t>* surface, uint32_t w, uint32_t h, std::atomic<uint64_t>* presents) {
+  panel_presents = presents;
+  panel_surface = surface;
+  panel_width = w;
+  panel_height = h;
+}
 extern "C" void rvg_ohos_set_log(void (*write)(const uint8_t*, size_t));
 extern "C" int rvg_ohos_dup_region(const RvgGraphicsDevice* device);
+extern "C" uint64_t rvg_ohos_control_submit_offset();
 #else
 #include "display_out.hpp"
 #endif
@@ -202,7 +234,7 @@ struct Record {
   uint32_t features_ext;
   uint32_t device_info_size;
   uint32_t video_caps_size;
-  uint32_t reserved;
+  uint32_t surface_row_alignment;
 };
 constexpr uint32_t kRecordMagic = 0x56444749;
 
@@ -218,6 +250,16 @@ void say(const char* fmt, ...) {
 #if defined(__OHOS__)
   vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
+  if (panel_event && !strncmp(fmt, "OHOS panel ", 11) && !strstr(fmt, "%s")) {
+    const auto event = std::string_view(fmt + 11);
+    if (event.starts_with("fallback surface ") || event.starts_with("draw shown ") ||
+        event.starts_with("readback ") || event.starts_with("recovered surface ") ||
+        event.starts_with("direct ") || event.starts_with("writer ") || event.starts_with("nv12 samples=") ||
+        event.starts_with("control waiting ") || event.starts_with("control finished ") ||
+        event.starts_with("answer id=") || event.starts_with("request id=")) {
+      panel_event(line);
+    }
+  }
   OH_LOG_Print(LOG_APP, LOG_INFO, 0x1200, "IHarmony", "gpu-host: %{public}s", line);
 #else
   va_list again;
@@ -238,6 +280,22 @@ void say(const char* fmt, ...) {
   do { \
     if (g_verbose) say(__VA_ARGS__); \
   } while (0)
+
+// Adapted from tiann/iDroid bea7ecf and dfac508. This host has its own
+// IOSurface storage and accepts only cached in-place blocks. CACHE_EVERY
+// describes that policy to the guest bundle, not a new device operation.
+constexpr bool cache_in_place(uint64_t offered, uint64_t ram) {
+  return ram && (offered & RGFX_FEATURE_SURFACE_PAGES) && (offered & RGFX_FEATURE_SURFACE_CACHE);
+}
+constexpr uint64_t ordered_features(uint64_t offered, bool cached) {
+  const uint64_t mask = RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_COMMIT_ORDER |
+                        (cached ? RGFX_FEATURE_SURFACE_ORDER : 0);
+  return offered & mask;
+}
+constexpr uint64_t bundle_features(uint64_t offered, uint64_t taken, bool cached) {
+  const uint64_t word = (offered & 7) | (taken & ~uint64_t{7});
+  return cached ? word | uint64_t{RGFX_FEATURE_SURFACE_CACHE_EVERY} : word;
+}
 
 uint64_t load64(volatile uint8_t* p) {
   return __atomic_load_n(reinterpret_cast<volatile uint64_t*>(p), __ATOMIC_SEQ_CST);
@@ -277,6 +335,9 @@ struct Queue {
   RgfxQueueCreate create;
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
   uint64_t completed = 0;      // the last command buffer its completion ring says is complete
+#if defined(__OHOS__) && !defined(NDEBUG)
+  uint64_t watched = 0;        // one outstanding late writer, under lock_
+#endif
   uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
 };
 
@@ -289,6 +350,7 @@ struct SurfaceBlock {
   uint64_t ram_offset = 0, length = 0;  // its pages in the surface RAM
   std::map<uint64_t, int> holds;        // client -> its asks not yet let go
   bool making = true;                   // its SURFACE_PAGES is not answered yet
+  bool failed_release = false;         // device never confirmed writeback
   bool releasing = false;               // its BLOCK_RELEASE is not answered yet
   uint64_t cpu_gen = 0;                 // its count of read-write CPU locks
   bool syncing = false;                 // a CPU lock of it is making its pages current
@@ -350,6 +412,7 @@ class Host {
         if (ram_fd_ >= 0) close(ram_fd_);
         ram_fd_ = -1;
       } else {
+        ram_base_ = static_cast<uint8_t*>(ram_mapping);
         ram_size_ = surface_ram_bytes;
         ram_range.physical_address = kSurfaceRamBase;
         ram_range.physical_length = surface_ram_bytes;
@@ -365,7 +428,28 @@ class Host {
     config.callbacks = &cb;
     config.guest_arch = RVG_GUEST_ARCH_ARM64;
     // The display's window, the image reader's: the library draws what is presented into it.
-#if !defined(__OHOS__)
+#if defined(__OHOS__)
+    RvgWindowConfig window = {};
+    if (panel_surface && rvg_ohos_set_native_window && rvg_ohos_presented && rvg_ohos_wait_presented) {
+      OHNativeWindow* output = nullptr;
+      uint64_t id = panel_surface->load();
+      int rc = OH_NativeWindow_CreateNativeWindowFromSurfaceId(id, &output);
+      if (!rc && output) {
+        rc = OH_NativeWindow_NativeWindowHandleOpt(output, SET_BUFFER_GEOMETRY,
+                                                  int(panel_width), int(panel_height));
+        if (!rc) {
+          window.struct_size = sizeof window;
+          window.mode_width = panel_width;
+          window.mode_height = panel_height;
+          rvg_ohos_set_native_window(output);
+          config.window = &window;
+          bound_surface = id;
+        }
+        OH_NativeWindow_DestroyNativeWindow(output);
+      }
+      say("OHOS panel %ux%u enabled %d result %d", panel_width, panel_height, bound_surface != 0, rc);
+    }
+#else
     RvgWindowConfig window = {};
     window.struct_size = sizeof window;
     if (display) {
@@ -383,6 +467,7 @@ class Host {
         munmap(ram_mapping, ram_size_);
         close(ram_fd_);
         ram_fd_ = -1;
+        ram_base_ = nullptr;
         ram_size_ = 0;
       }
       return false;
@@ -404,11 +489,25 @@ class Host {
     features_ = (static_cast<uint64_t>(read_reg(RGFX_REG_FEATURES_HI)) << 32) |
                 read_reg(RGFX_REG_FEATURES_LO);
     features_ext_ = read_reg(RGFX_REG_FEATURES_EXT);
+#if defined(__OHOS__)
+    // Both sides of the in-process transport must use the same header.
+    control_offset_ = rvg_ohos_control_submit_offset();
+    if (!valid_control_offset(control_offset_, kPage, RGFX_RING_HEADER_SIZE,
+                              RGFX_CONTROL_RING_DATA_SIZE, RGFX_CONTROL_COMPLETE_OFFSET)) {
+      say("OHOS panel control invalid layout");
+      return false;
+    }
+    say("OHOS panel control offset %llu", (unsigned long long)control_offset_);
+#endif
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_RESET);
-    // The one feature from bit 3 this driver carries out (RgfxFeatures.hpp).
-    write_reg(RGFX_REG_DRIVER_FEATURES_LO,
-              static_cast<uint32_t>(features_ & RGFX_FEATURE_SHARED_EVENT_NAMES));
-    write_reg(RGFX_REG_DRIVER_FEATURES_HI, 0);
+    // The first import cannot order later repaints of an existing tile.
+    surfaces_in_place_ = cache_in_place(features_, ram_size_);
+    uint64_t wanted = ordered_features(features_, surfaces_in_place_);
+#if defined(__OHOS__) && !defined(NDEBUG)
+    if (ram_base_ && getenv("MINE_PANEL_REFILL")) wanted |= features_ & uint64_t{RGFX_FEATURE_SURFACE_REFILL};
+#endif
+    write_reg(RGFX_REG_DRIVER_FEATURES_LO, static_cast<uint32_t>(wanted));
+    write_reg(RGFX_REG_DRIVER_FEATURES_HI, static_cast<uint32_t>(wanted >> 32));
     produced_ = load64(ring0_submit() + kProducer);
     consumed_ = load64(ring0_complete() + kConsumer);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY);
@@ -433,6 +532,12 @@ class Host {
     service_ = std::thread([this] { service_loop(); });
     RgfxDeviceInfo info;
     memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
+#if defined(__OHOS__)
+    if (info.version == RGFX_DEVICE_INFO_VERSION && info.name_len <= sizeof info.name) {
+      memcpy(ohos_adapter, info.name, info.name_len);
+      ohos_adapter[info.name_len] = 0;
+    }
+#endif
     // A context's units hold twice the device's largest buffer.
     context_units_ = rgfxContextUnitsFor(
         info.version == RGFX_DEVICE_INFO_VERSION ? info.sizes[RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH] : 0);
@@ -440,28 +545,36 @@ class Host {
         "version %u",
         RGFX_VERSION, (unsigned long long)(size_ >> 20), (unsigned long long)features_,
         features_ext_, (unsigned long long)taken_, info.version);
-    // Surfaces in place need both of the device: its use of their pages, and a cache of its own.
-    surfaces_in_place_ = ram_size_ != 0 && (features_ & RGFX_FEATURE_SURFACE_PAGES) &&
-                         (features_ & RGFX_FEATURE_SURFACE_CACHE);
-    say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
+    say("surface cache every=%u surface order=%u commit order=%u",
+        unsigned(surfaces_in_place_), unsigned(bool(taken_ & RGFX_FEATURE_SURFACE_ORDER)),
+        unsigned(bool(taken_ & RGFX_FEATURE_COMMIT_ORDER)));
+    if (surfaces_in_place_ && info.version == RGFX_DEVICE_INFO_VERSION)
+      surface_row_alignment_ = info.linear_row_alignment;
+    say("surfaces: %s (surface RAM %llu MiB, image rows %u bytes, linear texture minimum %llu bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
-        info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
+        surface_row_alignment_,
+        (unsigned long long)(info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0));
     return true;
   }
 
   // One connection, to its end.
   void serve(int fd) {
     Client* client = nullptr;
-    std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
+    // Keep input storage per worker. Only the n bytes just received are
+    // valid. Every connection gets fresh client state and reply storage.
+    constexpr size_t capacity = sizeof(gpulink::Request) + gpulink::kStructMax;
+    static thread_local std::unique_ptr<uint8_t[]> packet;
+    if (!packet) packet.reset(new (std::nothrow) uint8_t[capacity]);
+    if (!packet) { say("no memory for GPU receive buffer"); close(fd); return; }
     std::vector<uint8_t> answer;
     for (;;) {
       ssize_t n;
-      do n = recv(fd, packet.data(), packet.size(), 0);
+      do n = recv(fd, packet.get(), capacity, MSG_TRUNC);
       while (n < 0 && errno == EINTR);
-      if (n <= 0) break;
+      if (n <= 0 || static_cast<size_t>(n)>capacity) break;
       gpulink::Request rq;
       if (static_cast<size_t>(n) < sizeof rq) break;
-      memcpy(&rq, packet.data(), sizeof rq);
+      memcpy(&rq, packet.get(), sizeof rq);
       if (rq.magic != gpulink::kMagic || rq.scalars_in > gpulink::kScalars ||
           rq.scalars_out > gpulink::kScalars ||
           sizeof rq + rq.struct_in_size != static_cast<size_t>(n))
@@ -478,6 +591,7 @@ class Host {
           r.features = features_;
           r.taken = taken_;
           r.features_ext = features_ext_;
+          r.surface_row_alignment = surface_row_alignment_;
           r.device_info_size = sizeof(RgfxDeviceInfo);
           r.video_caps_size = sizeof(RgfxVideoCaps);
           struct_out.resize(sizeof r + r.device_info_size + r.video_caps_size);
@@ -521,8 +635,9 @@ class Host {
           rp.result = display_signal(rq.in[0], rq.in[1]);
           break;
         case gpulink::kPresent:
-          rp.scalars_out = 1;
-          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0]);
+          rp.scalars_out = rq.scalars_out == 6 ? 6 : 1;
+          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0],
+                              rp.scalars_out == 6 ? &rp.out[1] : nullptr, rq.scalars_in == 13 ? rq.in : nullptr);
           break;
         case gpulink::kSurfaceRam:
           if (!surfaces_in_place_) {
@@ -537,7 +652,7 @@ class Host {
           rp.result = surface_lock(fd, static_cast<uint32_t>(rq.in[0]), rq.in[1] != 0, rq.in[2] != 0);
           break;
         case gpulink::kSurfaceGone:
-          rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]));
+          rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]), rq.scalars_in >= 2 && rq.in[1]);
           break;
         case gpulink::kEventExport:
         case gpulink::kEventImport:
@@ -547,7 +662,7 @@ class Host {
             break;
           }
           rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, rq, packet.data() + sizeof rq, rp, struct_out);
+          rp.result = call(*client, fd, rq, packet.get() + sizeof rq, rp, struct_out);
           if (rp.result != kIOReturnSuccess)
             VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
                     rq.selector, rp.result);
@@ -689,8 +804,54 @@ class Host {
   void write_reg(uint32_t offset, uint32_t value) {
     rvg_graphics_device_mmio_write_taking(device_, offset, value);
   }
-  volatile uint8_t* ring0_submit() const { return region_ + RGFX_CONTROL_SUBMIT_OFFSET; }
+  static constexpr bool valid_control_offset(uint64_t offset, uint64_t page, uint64_t header,
+                                             uint64_t data, uint64_t end) {
+    return page && offset == page && offset <= end && header <= end - offset &&
+           data && data <= end - offset - header;
+  }
+  volatile uint8_t* ring0_submit() const { return region_ + control_offset_; }
   volatile uint8_t* ring0_complete() const { return region_ + RGFX_CONTROL_COMPLETE_OFFSET; }
+  static constexpr bool control_notify(uint64_t sent, uint64_t taken, uint32_t idle, uint64_t capacity) {
+    // A nonsensical sleep hint cannot suppress a wake. Only the cursors
+    // determine whether the ring has any work to take.
+    return (idle == RGFX_CONSUMER_ASLEEP || idle > RGFX_CONSUMER_WALKING) &&
+           sent != taken && sent - taken <= capacity;
+  }
+
+  // post_lock_ held. A bell has no payload and does not republish bytes.
+  void notify_control() {
+#if defined(__OHOS__)
+    // The original header's locations are no longer protocol data. Only
+    // sample the two affected fields and never log the contents.
+    if (!control_guard_changed_ && !(seqno_ & 63) &&
+        (load64(region_ + kConsumer) || load32(region_ + kConsumerIdle))) {
+      control_guard_changed_ = true;
+      say("OHOS panel control reserved page changed seq %llu", (unsigned long long)seqno_);
+    }
+#endif
+    const auto idle = load32(ring0_submit() + kConsumerIdle);
+    if (idle <= RGFX_CONSUMER_WALKING && !control_anomaly_) {
+      if (idle == RGFX_CONSUMER_ASLEEP) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+      return;
+    }
+    const auto taken = load64(ring0_submit() + kConsumer);
+    const bool ring = control_notify(produced_, taken, idle, RGFX_CONTROL_RING_DATA_SIZE);
+    if (ring) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+    if (idle > RGFX_CONSUMER_WALKING) {
+      if (!control_anomaly_) {
+        control_anomaly_ = true;
+        control_at_ = taken;
+        say("OHOS panel control abnormal seq %llu submit %llu/%llu idle %u bell %d",
+            (unsigned long long)seqno_, (unsigned long long)produced_, (unsigned long long)taken, idle, ring);
+      }
+    } else if (taken != control_at_) {
+      control_anomaly_ = false;
+      say("OHOS panel control advanced seq %llu submit %llu/%llu idle %u from %llu",
+          (unsigned long long)seqno_, (unsigned long long)produced_, (unsigned long long)taken,
+          idle, (unsigned long long)control_at_);
+    }
+  }
+
   void arm_control() {
     store32(ring0_complete() + kArmed, 1);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -787,7 +948,7 @@ class Host {
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
           memcpy(&h, bytes.data(), sizeof h);
-          if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
+          if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, bytes)) continue;
           std::lock_guard<std::mutex> hold(lock_);
           auto it = waiters_.find(h.seqno);
           if (it != waiters_.end() && it->second.type == h.type) {
@@ -860,12 +1021,12 @@ class Host {
   // posted all the same).
   template <typename Gone>
   int32_t post(std::vector<uint8_t> message, uint32_t reply_type, std::vector<uint8_t>* reply,
-               uint64_t* out_seqno, Gone gone) {
+               uint64_t* out_seqno, Gone gone, bool presenting = false) {
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t seqno;
+    RgfxMsgHeader h = {};
     {
       std::lock_guard<std::mutex> posting(post_lock_);
-      RgfxMsgHeader h = {};
       memcpy(&h, message.data(), sizeof h);
       h.size = static_cast<uint32_t>(message.size());
       h.seqno = seqno = ++seqno_;
@@ -875,7 +1036,7 @@ class Host {
       // Room for it: the host takes the ring as it is rung.
       for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + message.size();
            spins++) {
-        if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+        notify_control();
         std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
       }
       if (pad) {
@@ -891,25 +1052,48 @@ class Host {
         std::lock_guard<std::mutex> hold(lock_);
         waiters_[seqno] = Waiter{reply_type, {}, false, h.type};
       }
+#if defined(__OHOS__)
+      // Mark before the device can see the record. A fast reply will
+      // wait for post_present to insert the exact ID under present_lock_.
+      if (presenting) present_candidates_.fetch_or(present_bit(seqno), std::memory_order_release);
+#else
+      (void)presenting;
+#endif
       store64(ring0_submit() + kProducer, produced_);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
-      if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+      notify_control();
     }
     if (out_seqno) *out_seqno = seqno;
     if (reply_type == 0) return kIOReturnSuccess;
     std::unique_lock<std::mutex> hold(lock_);
     int32_t r = kIOReturnSuccess;
+#if defined(__OHOS__)
+    auto check_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    unsigned misses = 0;
+#endif
     while (!waiters_[seqno].done) {
       changed_.wait_for(hold, std::chrono::milliseconds(200));
       if (waiters_[seqno].done) break;
       hold.unlock();  // (the caller's question may post)
       const bool is_gone = gone();
+#if defined(__OHOS__)
+      // A lifecycle reply can be the last work before the next display
+      // submission. Recheck both rings here even if nobody is presenting.
+      if (!is_gone && std::chrono::steady_clock::now() >= check_at) {
+        panel_progress(seqno, true, h.type, ++misses);
+        check_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      }
+#endif
       hold.lock();
       if (is_gone && !waiters_[seqno].done) {
         r = kIOReturnAborted;
         break;
       }
     }
+#if defined(__OHOS__) && !defined(NDEBUG)
+    if (misses) say("OHOS panel control finished id=%llu type=%u checks=%u result=%d",
+                    (unsigned long long)seqno, h.type, misses, r);
+#endif
     if (r == kIOReturnSuccess && reply) *reply = std::move(waiters_[seqno].reply);
     waiters_.erase(seqno);
     return r;
@@ -934,7 +1118,7 @@ class Host {
       for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + h.size; spins++) {
         store64(ring0_submit() + kProducer, produced_);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+        notify_control();
         std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
       }
       if (pad) {
@@ -951,7 +1135,7 @@ class Host {
     }
     store64(ring0_submit() + kProducer, produced_);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+    notify_control();
   }
 
   static uint32_t status_of(const std::vector<uint8_t>& reply) {
@@ -1038,7 +1222,6 @@ class Host {
       had = c.has_context;
     }
     if (!had) return;
-    surface_let_go_all(c);
     for (const Queue& q : queues) {
       RgfxObjectDestroy destroy = {};
       destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1053,12 +1236,27 @@ class Host {
     const uint32_t status = status_of(reply);
     if (status != RGFX_STATUS_OK)
       say("context %u: its close was answered %u", c.context, status);
+    // CONTEXT_CLOSE drops live objects and drains committed commands.
+    // Until then a final BLOCK_RELEASE may be refused (span_in_use).
+    // Keep the slot reserved until all independent block replies arrive.
+    SurfaceDrain drain{status == RGFX_STATUS_OK};
+    surface_let_go_all(c, drain);
     std::lock_guard<std::mutex> hold(lock_);
     rgfxIdChunksHand(id_owners_, RGFX_RESOURCE_ID_SMALL_CHUNKS, &c, nullptr);
     blocks.swap(c.blocks);
     for (const auto& [offset, bytes] : blocks) give_block(offset, bytes);
     rgfxContextSlotsGive(slots_, c.first_unit, c.units);
     c.has_context = false;
+#if defined(__OHOS__) && !defined(NDEBUG)
+    uint64_t bytes = 0;
+    for (const auto& block : blocks) bytes += block.second;
+    say("OHOS GPU close peer=%s context=%u queues=%zu blocks=%zu returnedKiB=%llu status=%u",
+        c.name.c_str(), c.context, queues.size(), blocks.size(), (unsigned long long)(bytes >> 10), status);
+    if (drain.freed || drain.failed || drain.shared)
+      say("OHOS surface close peer=%s context=%u freed=%u shared=%u failed=%u spansKiB=%llu",
+          c.name.c_str(), c.context, drain.freed, drain.shared, drain.failed,
+          (unsigned long long)(drain.spans >> 10));
+#endif
     VERBOSE("context %u closed (%zu queues, %zu blocks)", c.context, queues.size(), blocks.size());
   }
 
@@ -1174,9 +1372,9 @@ class Host {
     const uint64_t* in = rq.in;
     uint64_t* out = rp.out;
     const uint32_t n_in = rq.scalars_in, n_out = rq.scalars_out;
-    // The device's feature word as the kext answers it: bits 0 to 2 as the host offers them,
-    // and from bit 3 those the driver took.
-    const uint64_t word = (features_ & 7) | (taken_ & ~uint64_t{7});
+    // A cached image copy can use the copy stride, even when its row
+    // cannot back a linear texture directly. Keep linear limits intact.
+    const uint64_t word = bundle_features(features_, taken_, surfaces_in_place_);
     auto gone = [&] {
       if (peer_gone(fd)) return true;
       return c.closed.load();
@@ -1187,6 +1385,7 @@ class Host {
         if (n_in != 0 || n_out != 3) return kIOReturnBadArgument;
         out[0] = word;
         out[1] = kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
+                 (taken_ & RGFX_FEATURE_SURFACE_REFILL ? uint64_t{kRgfxKextFeatureSurfaceSeeds} : 0) |
                  (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0);
         out[2] = kRgfxSelectorMap;
         return kIOReturnSuccess;
@@ -1311,8 +1510,9 @@ class Host {
         // surface it shows until it is told another: a release that waits while one is shown has
         // the display show none (the framebuffer's surfaces go as the panel is turned off).
         bool asked = false;
+        const auto release_started = std::chrono::steady_clock::now();
         post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
-          if (!asked) asked = present_none("a block's release waits");
+          if (!asked) asked = present_none("a block's release waits", &release, release_started);
           return false;
         });
         if (status_of(reply) != RGFX_STATUS_OK) {
@@ -1557,9 +1757,33 @@ class Host {
       case kRgfxAccelMethodWaitCompletions: {
         if ((n_in != 1 && n_in != 2) || n_out != 1) return kIOReturnBadArgument;
         std::unique_lock<std::mutex> hold(lock_);
+        [[maybe_unused]] unsigned stalled = 0;
         while (c.wakes == in[0] && !c.closed) {
-          changed_.wait_for(hold, std::chrono::milliseconds(200));
-          if (c.wakes == in[0] && !c.closed && peer_gone(fd)) break;
+          [[maybe_unused]] const auto result = changed_.wait_for(hold, std::chrono::milliseconds(200));
+          if (c.wakes != in[0] || c.closed || peer_gone(fd)) break;
+#if defined(__OHOS__)
+          if (result != std::cv_status::timeout) continue;
+          bool rescan = false;
+          ++stalled;
+          for (const auto& q : c.queues) {
+            auto* complete = region_ + q.create.complete_offset;
+            const auto produced = load64(complete + kProducer);
+            const auto consumed = load64(complete + kConsumer);
+            rescan |= unobserved_completion(produced, consumed, q.last_producer, q.create.complete_data_size);
+            if (stalled & (stalled - 1)) continue;
+            if (!in_blocks(c, q.create.submit_offset, RGFX_RING_HEADER_SIZE + uint64_t{q.create.submit_data_size})) continue;
+            auto* submit = region_ + q.create.submit_offset;
+            const auto sent = load64(submit + kProducer), taken = load64(submit + kConsumer);
+            if (sent == taken && produced == consumed && !rescan) continue;
+            say("OHOS panel control client %u stalled %u submit %llu/%llu idle %u reply %llu/%llu armed %u seen %llu",
+                c.context, stalled, (unsigned long long)sent, (unsigned long long)taken,
+                load32(submit + kConsumerIdle), (unsigned long long)produced,
+                (unsigned long long)consumed, load32(complete + kArmed), (unsigned long long)q.last_producer);
+          }
+          // Let the regular service thread verify the queue and deliver
+          // the wake. Never increment c.wakes or consume records here.
+          if (rescan) raise(this, RGFX_CONTROL_VECTOR);
+#endif
         }
         out[0] = c.wakes;
         if (c.closed) return kIOReturnNotOpen;
@@ -1586,6 +1810,8 @@ class Host {
           memcpy(pair, struct_in + sizeof words + i * 16, sizeof pair);
           auto it = surfaces_.find(static_cast<uint32_t>(pair[1]));
           if (it == surfaces_.end() || it->second.offset != pair[0]) continue;
+          if ((taken_ & RGFX_FEATURE_SURFACE_REFILL) && pair[1] == it->second.surface && it->second.holds.count(c.id))
+            surface_seeds(it->second).gpu_write();
           it->second.written = true;
           it->second.writes.emplace_back(words[0], words[1]);
         }
@@ -1847,6 +2073,14 @@ class Host {
         memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
         if (h.seqno > q.completed) {
           q.completed = h.seqno;
+#if defined(__OHOS__) && !defined(NDEBUG)
+          if (q.watched && q.completed >= q.watched) {
+            say("OHOS panel writer done q=%llu wanted=%llu completed=%llu",
+                (unsigned long long)q.create.obj_id, (unsigned long long)q.watched,
+                (unsigned long long)q.completed);
+            q.watched = 0;
+          }
+#endif
           moved = true;
         }
         RgfxCbComplete done;
@@ -2138,6 +2372,25 @@ class Host {
     return false;
   }
 
+  // In-place blocks are validated before insertion. Every block's first
+  // pixel is preceded by the shared state page (including both seeds).
+  gpulink::SurfaceSeeds surface_seeds(const SurfaceBlock& b) const {
+    static_assert(kPage == gpulink::SurfaceSeeds::kState);
+    return {ram_base_ + (b.ram_offset - kPage)};
+  }
+
+  void publish_generation(const SurfaceBlock& b) {
+    auto* header = region_ + b.offset;
+    if (taken_ & RGFX_FEATURE_SURFACE_REFILL) {
+      const auto completed = surface_seeds(b).finished();
+      // Install before publishing cpu_gen. The bundle compares generations
+      // when settling an older record, so it cannot erase a newer debt.
+      store64(header + kRgfxSurfaceRefillOffset,
+              rgfxRefillWord(b.cpu_gen, kRgfxRefillOwed, completed));
+    }
+    store64(header + kSurfaceGenAt, b.cpu_gen);
+  }
+
   // The kext's selector 0x109, in place: the block of the surface in[4], whose pages are the
   // in[7] bytes of the surface RAM from in[6]. A new block names them to the device, cached; a
   // block there is shared with the asker's context.
@@ -2149,7 +2402,8 @@ class Host {
     // Cached alone: this device lays no texture over a surface's pages (rt), and refuses a
     // block that is not.
     if (!surfaces_in_place_ || in[3] != 1 || in[5] == 0 || !surface) return kIOReturnUnsupported;
-    if (size == 0 || size > kSurfaceSpan || length == 0 || ram_offset % kPage || length % kPage ||
+    if (!ram_base_ || ram_offset < kPage || size == 0 || size > kSurfaceSpan ||
+        length == 0 || ram_offset % kPage || length % kPage ||
         ram_offset > ram_size_ || length > ram_size_ - ram_offset)
       return kIOReturnUnsupported;
     const bool with_layout = struct_in_size >= sizeof(RgfxSurfacePagesLayout);
@@ -2158,6 +2412,7 @@ class Host {
       auto it = surfaces_.find(surface);
       if (it == surfaces_.end()) break;
       SurfaceBlock& b = it->second;
+      if (b.failed_release) return kIOReturnAborted;
       if (b.making || b.releasing) {
         surface_changed_.wait_for(hold, std::chrono::milliseconds(200));
         if (gone()) return kIOReturnAborted;
@@ -2194,6 +2449,7 @@ class Host {
     // word with them), then the pages' one run.
     memset(const_cast<uint8_t*>(region_) + offset, 0, kSurfaceTaken);
     store32(region_ + offset + kSurfaceClientsAt, 1);
+    publish_generation(b);
     RgfxPageRun run = {kSurfaceRamBase + ram_offset, length};
     memcpy(const_cast<uint8_t*>(region_) + offset + kSurfaceRunsFrom, &run, sizeof run);
     hold.unlock();
@@ -2252,7 +2508,12 @@ class Host {
   // The kext's selector 8: the client lets go of one ask of the block at `offset`, or with
   // `all` of every one it has. Its last unshares the block; the block's last releases it, the
   // device writing what its cache holds to the pages before it answers.
-  int32_t surface_let_go(Client& c, uint64_t offset, bool all) {
+  struct SurfaceDrain {
+    bool closed;
+    unsigned freed = 0, shared = 0, failed = 0;
+    uint64_t spans = 0;
+  };
+  int32_t surface_let_go(Client& c, uint64_t offset, bool all, SurfaceDrain* drain = nullptr) {
     std::unique_lock<std::mutex> hold(surface_lock_);
     auto it = std::find_if(surfaces_.begin(), surfaces_.end(), [&](const auto& e) {
       return e.second.offset == offset && !e.second.making && !e.second.releasing;
@@ -2264,12 +2525,17 @@ class Host {
     if (!all && --mine->second > 0) return kIOReturnSuccess;
     b.holds.erase(mine);
     if (!b.holds.empty()) {
-      RgfxBlockGrant unshare = {};
-      unshare.header.type = RGFX_CMD_BLOCK_UNSHARE;
-      unshare.context = c.context;
-      unshare.offset = b.offset;
-      unshare.size = b.size;
-      post(bytes_of(unshare));
+      if (drain) ++drain->shared;
+      // A successful close already revoked the departing context's
+      // shares. Other clients keep their own grants and views.
+      if (!drain || !drain->closed) {
+        RgfxBlockGrant unshare = {};
+        unshare.header.type = RGFX_CMD_BLOCK_UNSHARE;
+        unshare.context = c.context;
+        unshare.offset = b.offset;
+        unshare.size = b.size;
+        post(bytes_of(unshare));
+      }
       store32(region_ + b.offset + kSurfaceClientsAt, static_cast<uint32_t>(b.holds.size()));
       return kIOReturnSuccess;
     }
@@ -2284,25 +2550,31 @@ class Host {
     std::vector<uint8_t> reply;
     // As a block's free: the display lets go of the surface it shows where the release waits.
     bool asked = false;
+    const auto release_started = std::chrono::steady_clock::now();
     post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
-      if (!asked) asked = present_none("a surface block's release waits");
+      if (!asked) asked = present_none("a surface block's release waits", &release, release_started);
       return false;
     });
     hold.lock();
     if (status_of(reply) == RGFX_STATUS_OK) {
       std::lock_guard<std::mutex> blocks(lock_);
       give_block(offset, kSurfaceTaken);
+      if (drain) { ++drain->freed; drain->spans += b.length; }
+      surfaces_.erase(surface);
     } else {
+      // Keep the entry visible to surface_gone. A failed writeback
+      // must never be mistaken for an acknowledged release.
+      if (drain) ++drain->failed;
+      b.failed_release = true;
       say("surface %u: the release of its block at %#llx was answered %u; it stays held", surface,
           (unsigned long long)offset, status_of(reply));
     }
-    surfaces_.erase(surface);
     surface_changed_.notify_all();
     return kIOReturnSuccess;
   }
 
   // A client's end: every block it holds, let go.
-  void surface_let_go_all(Client& c) {
+  void surface_let_go_all(Client& c, SurfaceDrain& drain) {
     for (;;) {
       uint64_t offset = 0;
       bool found = false;
@@ -2316,9 +2588,33 @@ class Host {
           break;
         }
       }
-      if (!found || surface_let_go(c, offset, true) != kIOReturnSuccess) return;
+      if (!found || surface_let_go(c, offset, true, &drain) != kIOReturnSuccess) return;
     }
   }
+
+#if defined(__OHOS__) && !defined(NDEBUG)
+  // Called with lock_ held. Observe the first unfinished dependency, never
+  // advance the completion ring or infer completion from a consumed submit.
+  void note_late_writer(uint32_t surface, const std::vector<std::pair<uint64_t, uint64_t>>& writes) {
+    for (const auto& [queue, seq] : writes) {
+      for (auto& [id, c] : clients_) {
+        for (Queue& q : c->queues) {
+          if (q.create.obj_id != queue || q.completed >= seq) continue;
+          if (q.watched || late_writers_ >= 16) return;
+          q.watched = seq;
+          ++late_writers_;
+          auto* ring = region_ + q.create.complete_offset;
+          say("OHOS panel writer pending surface=%u q=%llu wanted=%llu completed=%llu reply=%llu/%llu seen=%llu",
+              surface, (unsigned long long)queue, (unsigned long long)seq, (unsigned long long)q.completed,
+              (unsigned long long)load64(ring + kProducer), (unsigned long long)load64(ring + kConsumer),
+              (unsigned long long)q.last_producer);
+          return;
+        }
+      }
+    }
+  }
+  unsigned late_writers_ = 0;
+#endif
 
   // A CPU's lock of a surface (IOSurface's lock, as its device cache's control function hears
   // of it): the command buffers that write the surface are waited for, the device's copy is
@@ -2330,6 +2626,7 @@ class Host {
       auto it = surfaces_.find(surface);
       if (it == surfaces_.end()) return kIOReturnSuccess;  // no block: the pages are the surface
       SurfaceBlock& b = it->second;
+      if (b.failed_release) return kIOReturnAborted;
       if (!b.making && !b.releasing && !b.syncing) break;  // (one lock at a time makes the pages current)
       surface_changed_.wait_for(hold, std::chrono::milliseconds(200));
       if (peer_gone(fd)) return kIOReturnAborted;
@@ -2340,26 +2637,41 @@ class Host {
     // The writes named so far, each until its buffer is complete, retired, or its queue gone.
     const std::vector<std::pair<uint64_t, uint64_t>> writes = b.writes;
     const uint64_t serial = b.serial, offset = b.offset;
+    const double lock_started = trace_now_ms();
     const bool written = b.written;
     b.written = false;
     hold.unlock();
     int32_t result = kIOReturnSuccess;
     if (!writes.empty()) {
-      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      // A native panel which has displayed its first frame can keep that
+      // frame during a late readback. Return timeout with the dirty bit and
+      // all writer dependencies intact so hostlink can process newer frames.
+      int budget_ms = 5000;
+#if defined(__OHOS__)
+      if (require_ready && read_only && bound_surface && panel_presents &&
+          panel_presents->load() && panel_surface->load() == bound_surface && !panel_disabled_.load())
+        budget_ms = kPresentDrawnMs;
+#endif
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
       std::unique_lock<std::mutex> queues(lock_);
       while (result == kIOReturnSuccess &&
              std::any_of(writes.begin(), writes.end(), [&](const auto& w) { return still_runs(w.first, w.second); })) {
         if (std::chrono::steady_clock::now() >= deadline) {
+#if defined(__OHOS__) && !defined(NDEBUG)
+          if (require_ready && read_only) note_late_writer(surface, writes);
+#endif
           if (++surface_waits_out_ <= 8)
-            say("surface %u: CPU lock %s with a GPU write still pending after 5 s",
-                surface, require_ready ? "timed out" : "continued");
+            say("surface %u: CPU lock %s with a GPU write still pending after %d ms",
+                surface, require_ready ? "timed out" : "continued", budget_ms);
           if (require_ready) result = kIOReturnTimeout;
           break;
         }
-        changed_.wait_for(queues, std::chrono::milliseconds(100));
+        changed_.wait_until(queues, std::min(deadline,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(100)));
         if (peer_gone(fd)) result = kIOReturnAborted;
       }
     }
+    const double waited = trace_now_ms();
     if (written && result == kIOReturnSuccess) {
       RgfxSurfaceDownload download = {};
       download.header.type = RGFX_CMD_SURFACE_DOWNLOAD;
@@ -2372,7 +2684,26 @@ class Host {
         if (require_ready) result = kIOReturnInternalError;
       }
     }
+    const double downloaded = trace_now_ms();
+#if defined(__OHOS__)
+    if (require_ready && read_only && written && result == kIOReturnSuccess &&
+        panel_disabled_.load() && downloaded - waited <= kPresentDrawnMs) {
+      panel_recovery_.downloaded(std::chrono::steady_clock::now());
+    }
+#endif
     hold.lock();
+    if (require_ready && read_only) {
+      ++read_count_;
+      read_wait_ += waited - lock_started;
+      read_copy_ += downloaded - waited;
+      if (downloaded - read_report_ >= 1000) {
+        say("OHOS panel readback %u scans writer %.2f ms download %.2f ms each", read_count_,
+            read_wait_ / read_count_, read_copy_ / read_count_);
+        read_report_ = downloaded;
+        read_count_ = 0;
+        read_wait_ = read_copy_ = 0;
+      }
+    }
     auto it = surfaces_.find(surface);
     if (it != surfaces_.end() && it->second.serial == serial) {  // (not another block of the surface's since)
       SurfaceBlock& now = it->second;
@@ -2385,7 +2716,10 @@ class Host {
                                           return std::find(writes.begin(), writes.end(), w) != writes.end();
                                         }),
                          now.writes.end());
-        if (!read_only) store64(region_ + now.offset + kSurfaceGenAt, ++now.cpu_gen);
+        if (!read_only) {
+          ++now.cpu_gen;
+          publish_generation(now);
+        }
       } else if (written) {
         now.written = true;
       }
@@ -2396,15 +2730,18 @@ class Host {
 
   // A surface is gone from every process: its memory is given out again once no block names
   // it. kIOReturnTimeout where one still does after a while (a holder that has not ended).
-  int32_t surface_gone(int fd, uint32_t surface) {
+  int32_t surface_gone(int fd, uint32_t surface, bool poll) {
     std::unique_lock<std::mutex> hold(surface_lock_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (surfaces_.count(surface)) {
+    for (;;) {
+      const auto it = surfaces_.find(surface);
+      if (it == surfaces_.end()) return kIOReturnSuccess;
+      if (it->second.failed_release) return kIOReturnAborted;
+      if (poll) return kIOReturnTimeout;
       if (std::chrono::steady_clock::now() >= deadline) return kIOReturnTimeout;
       surface_changed_.wait_for(hold, std::chrono::milliseconds(100));
       if (peer_gone(fd)) return kIOReturnAborted;
     }
-    return kIOReturnSuccess;
   }
 
   // ---- the display's events -------------------------------------------------------------------
@@ -2536,10 +2873,220 @@ class Host {
   // from here on), so the display needs the surface no more. Presents come one at a time (the
   // swaps' thread of the compositor's process), each after the picture of the one before, so an
   // image that comes after this present's post is this present's.
-  int32_t present(uint32_t surface, uint64_t* copied) {
+#if defined(__OHOS__)
+  bool panel_has_video_ = false;  // protected by present_lock_
+  unsigned video_samples_ = 0, video_sparse_ = 0;
+#ifndef NDEBUG
+  uint32_t video_frames_ = 0;
+  double video_ms_ = 0;
+#endif
+#endif
+  int32_t present(uint32_t surface, uint64_t* copied, [[maybe_unused]] uint64_t* panel,
+                  [[maybe_unused]] const uint64_t* video) {
     *copied = 0;
 #if defined(__OHOS__)
-    return kIOReturnUnsupported;
+    const bool retain = video && !video[2] && !video[7] && !video[8] && (video[12] & 1);
+    if (video && (!ram_base_ || !rvg_ohos_video || (!retain && !mac_video::valid(video, ram_size_))))
+      return kIOReturnBadArgument;
+    // Startup load can delay several replies in a row. Keep readback
+    // active until the release and every old request have been retired.
+    // Probe only with a fresh swap on the original native window.
+    const bool probing = panel_disabled_.load();
+    bool ready = true;
+    if (probing) {
+      std::lock_guard<std::mutex> hold(present_lock_);
+      ready = panel_recovery_.ready(std::chrono::steady_clock::now(), presents_.empty());
+      if (!ready && surface && bound_surface && panel_surface->load() == bound_surface &&
+          panel_recovery_.probe_after_download(std::chrono::steady_clock::now(), presents_.empty())) {
+        ready = true;
+        say("OHOS panel probe after download surface=%u", surface);
+      }
+#ifndef NDEBUG
+      if (surface && (++panel_checks_ == 1 || ready || (panel_checks_ & (panel_checks_-1)) == 0))
+        say("OHOS panel probe surface=%u checks=%u outstanding=%zu ready=%d",
+            surface, panel_checks_, presents_.size(), int(ready));
+#endif
+    }
+    if (!bound_surface || panel_surface->load() != bound_surface || !surface || !ready) {
+      if (rvg_ohos_video) rvg_ohos_video(nullptr, mac_video::rgba, nullptr);
+      if (!surface || (bound_surface && panel_surface->load() != bound_surface)) present_none(nullptr);
+      return kIOReturnUnsupported;
+    }
+    const auto started = trace_now_ms();
+    const auto before = rvg_ohos_presented();
+    const auto sample = [] { return rvg_ohos_draw_progress ? rvg_ohos_draw_progress() : 0ull; };
+    const auto initial = sample();
+    const auto ticket = [] { return rvg_ohos_draw_ticket ? rvg_ohos_draw_ticket() : 0ull; };
+    const auto issued = ticket() >> 1;
+    const int budget_ms = 160;
+    bool answered;
+    double posted, serviced;
+#ifndef NDEBUG
+    static const bool trace_frames = getenv("MINE_PANEL_FRAMES") != nullptr;
+    uint64_t frame_seq=0;
+    double before_post=0;
+    double video_report = 0;
+    uint32_t video_count = 0;
+#endif
+    {
+      std::unique_lock hold(present_lock_);
+      if (presents_.size() >= 3) return kIOReturnUnsupported;
+      // A late response (or a concurrent release) must not acknowledge this frame.
+      panel_accepted_ = false;
+      // Avoid touching the overlay mutex on ordinary desktop presents.
+      if (rvg_ohos_video && (video || panel_has_video_)) {
+        panel_has_video_ = video != nullptr;
+        const mac_video::Source input{video && !retain ? ram_base_ + video[1] : nullptr, video};
+        if (input.pixels) {
+          // The metadata has passed valid() and present_lock_ serializes
+          // writers. Count uploads, not callbacks or retained images.
+          video_sparse_ += mac_video::sparse(input);
+          if (++video_samples_ == 120) {
+            say("OHOS panel nv12 samples=%u sparse=%u", video_samples_, video_sparse_);
+            video_samples_ = 0;
+            video_sparse_ = 0;
+          }
+        }
+#ifndef NDEBUG
+        const auto video_start = input.pixels ? trace_now_ms() : 0;
+#endif
+        rvg_ohos_video(video, mac_video::rgba, reinterpret_cast<const uint8_t*>(&input));
+#ifndef NDEBUG
+        if (input.pixels) {
+          video_ms_ += trace_now_ms() - video_start;
+          if (++video_frames_ == 1 || (video_frames_ - 1) % 30 == 0) {
+            video_count = video_frames_;
+            video_report = video_ms_ / (video_count == 1 ? 1 : 30);
+            video_ms_ = 0;
+          }
+        }
+#endif
+      }
+#ifndef NDEBUG
+      if (trace_frames) before_post=trace_now_ms();
+#endif
+      const auto id = panel_sequence_ = post_present(surface);
+#ifndef NDEBUG
+      frame_seq=id;
+#endif
+      posted = trace_now_ms();
+      const auto waiting = std::chrono::steady_clock::now();
+      const auto deadline = waiting + std::chrono::milliseconds(budget_ms);
+      const auto complete = [&] { return presents_.find(id) == presents_.end(); };
+      if (!panel_done_.wait_until(hold, waiting + std::chrono::milliseconds(40), complete)) {
+        // Never hold present_lock_ across a device callback. The service
+        // thread must be able to retire this exact ID during the recheck.
+        hold.unlock();
+        panel_progress(id, true);
+        hold.lock();
+      }
+      answered = panel_done_.wait_until(hold, deadline, complete) &&
+                 id == panel_sequence_ && panel_accepted_;
+      serviced = answered ? panel_answer_at_ : posted;
+      if (!answered && !complete()) {
+        hold.unlock();
+        panel_progress(id, false);
+      }
+    }
+#ifndef NDEBUG
+    if (video_count)
+      say("OHOS video upload total %u last %ux%u prepare %.3f ms", video_count,
+          (unsigned)video[7], (unsigned)video[8], video_report);
+#endif
+    // Reims tracks the texture's own writers. Only skip the CPU copy after
+    // both a successful present answer and a swapchain image were observed.
+    const double ack_ms = trace_now_ms() - started;
+    const auto at_reply = sample();
+    // A fresh terminal empty draw has no swap to wait for. Keep the
+    // normal count check and the same readback and ownership rules.
+    const auto result = ticket();
+    const bool exhausted = answered && (result & 1) && (result >> 1) > issued;
+    // Keep the full control-ring deadline. After a positive reply the
+    // draw can use at most the usual display grace (three 60 Hz periods).
+    // A missed swap still follows the conservative readback/release path.
+    const double remaining = std::min<double>(budget_ms - ack_ms, kPresentDrawnMs);
+    const uint32_t grace = answered && !exhausted && remaining > 0 ? static_cast<uint32_t>(remaining) : 0;
+    // A final empty draw can also arrive after the reply. The new wait
+    // observes it under the same condition variable as a successful swap.
+    const uint64_t shown = grace && rvg_ohos_wait_draw && rvg_ohos_draw_ticket
+        ? rvg_ohos_wait_draw(before, issued, grace)
+        : rvg_ohos_wait_presented(before, grace);
+    const double elapsed = trace_now_ms() - started;
+#ifndef NDEBUG
+    if (trace_frames) {
+      const bool valid=answered && shown!=before && bound_surface==panel_surface->load();
+      say("OHOS frame host seq=%llu swap=%llu start=%.0f issue=%.0f post=%.0f reply=%.0f resume=%.0f end=%.0f valid=%d",
+          (unsigned long long)frame_seq,(unsigned long long)shown,started*1000,
+          (before_post-started)*1000,(posted-started)*1000,(serviced-started)*1000,
+          ack_ms*1000,elapsed*1000,int(valid));
+    }
+#endif
+    if (!answered || shown == before || bound_surface != panel_surface->load()) {
+      say("OHOS panel fallback surface %u ack %d shown %llu wait %.1f ms budget %d ack_time %.2f", surface, answered,
+          (unsigned long long)shown, elapsed, budget_ms, ack_ms);
+      if (rvg_ohos_draw_progress) {
+        const auto last = sample();
+        const auto delta = [&](unsigned shift, unsigned mask) {
+          return unsigned((last >> shift) - (initial >> shift)) & mask;
+        };
+        const auto final_draw = ticket();
+        const bool late = !exhausted && grace && rvg_ohos_wait_draw && (final_draw & 1)
+            && (final_draw >> 1) > issued;
+        say("OHOS panel draw shown %llu requests %u draws %u retry %u empty %u phase %u/%u/%u terminal %d sites %u/%u",
+            (unsigned long long)shown, delta(0, 65535), delta(16, 65535), delta(32, 255), delta(40, 255),
+            unsigned((initial >> 48) & 255), unsigned((at_reply >> 48) & 255), unsigned((last >> 48) & 255),
+            exhausted ? 1 : late ? 2 : 0, unsigned(last >> 60), unsigned((last >> 56) & 15));
+      }
+      if (const unsigned delay = panel_recovery_.missed(std::chrono::steady_clock::now())) {
+        say("OHOS panel readback retry_in_ms=%u after surface %u", delay, surface);
+#ifndef NDEBUG
+        panel_checks_ = 0;
+#endif
+        panel_disabled_ = true;
+        present_none("OHOS display unavailable");
+      }
+      return kIOReturnUnsupported;
+    }
+    // Only a completed window draw owns a separate swapchain image.
+    // Keep conservative release ordering on the first frame after a timeout.
+    if (panel_recovery_.completed()) *copied = 1;
+    if (probing) {
+      panel_disabled_.store(false);
+      say("OHOS panel recovered surface %u swap %llu", surface, (unsigned long long)shown);
+    }
+    if (panel) {
+      // Durations come from one host clock. The counter identifies the observed
+      // swapchain progress, not a RenderService fence or a physical scanout.
+      auto ns = [](double ms) { return static_cast<uint64_t>(std::max(0., ms) * 1e6); };
+      panel[0] = ns(posted - started);
+      panel[1] = ns(serviced - posted);
+      panel[2] = ns(ack_ms - (serviced - started));
+      panel[3] = ns(elapsed - ack_ms);
+      panel[4] = shown;
+    }
+    panel_presents->store(shown);
+    ++panel_frames_;
+    panel_ms_ += elapsed;
+    panel_ack_ms_ += ack_ms;
+    panel_post_ms_ += posted - started;
+    panel_service_ms_ += serviced - posted;
+    panel_max_swap_ms_ = std::max(panel_max_swap_ms_, elapsed - ack_ms);
+    panel_over_frame_ += elapsed > 1000.0 / 60.0;
+    if (trace_now_ms() - panel_report_ >= 1000) {
+      say("OHOS panel direct %llu presents total %llu wait %.2f ms each ack %.2f swap %.2f ms max_swap %.2f over_frame %u post %.2f service %.2f resume %.2f",
+          (unsigned long long)panel_frames_, (unsigned long long)shown, panel_ms_ / panel_frames_,
+          panel_ack_ms_ / panel_frames_, (panel_ms_ - panel_ack_ms_) / panel_frames_,
+          panel_max_swap_ms_, panel_over_frame_, panel_post_ms_ / panel_frames_,
+          panel_service_ms_ / panel_frames_, (panel_ack_ms_ - panel_post_ms_ - panel_service_ms_) / panel_frames_);
+      panel_post_ms_ = panel_service_ms_ = 0;
+      panel_max_swap_ms_ = 0;
+      panel_over_frame_ = 0;
+      panel_ack_ms_ = 0;
+      panel_report_ = trace_now_ms();
+      panel_frames_ = 0;
+      panel_ms_ = 0;
+    }
+    return kIOReturnSuccess;
 #else
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
@@ -2563,15 +3110,91 @@ class Host {
   }
 
   // The display shows no surface, where it showed one. `why` for the log, null for none.
-  bool present_none(const char* why) {
+  bool present_none(const char* why, const RgfxBlockRelease* release = nullptr,
+                    std::chrono::steady_clock::time_point started = {}) {
     std::lock_guard<std::mutex> hold(present_lock_);
     if (!shown_surface_) return false;
+#if defined(__OHOS__)
+    // The control ring wakes all its waiters on unrelated completions. A
+    // release of other storage must not unseat an in-flight IOSurface on
+    // each such wake. Keep the original escape on any slow dependency.
+    if (release && shown_block_known_) {
+      const bool separate = disjoint_blocks(release->offset, release->size, shown_block_, kSurfaceTotal);
+      if (separate && std::chrono::steady_clock::now() - started < std::chrono::milliseconds(kPresentDrawnMs)) {
+        if (++panel_release_skips_ <= 3 || panel_release_skips_ % 256 == 0)
+          say("OHOS panel release unrelated wake %llu", (unsigned long long)panel_release_skips_);
+        return false;
+      }
+      if (++panel_release_clears_ <= 6 || panel_release_clears_ % 128 == 0)
+        say("OHOS panel release clear %llu separate %d", (unsigned long long)panel_release_clears_, separate);
+    }
+#else
+    (void)release;
+    (void)started;
+#endif
     if (why) VERBOSE("the display lets go of surface %u: %s", shown_surface_, why);
     post_present(0);
     return true;
   }
 
-  void post_present(uint32_t surface) {  // present_lock_ held
+#if defined(__OHOS__)
+  // The consumer may have become idle after the original post. Do not
+  // enqueue another present, touch the cursors, or synthesize a reply.
+  static constexpr bool unobserved_completion(uint64_t producer, uint64_t consumer, uint64_t seen, uint64_t cap) {
+    return producer != seen && producer != consumer && producer - consumer <= cap;
+  }
+
+  static constexpr unsigned panel_wakes(uint64_t sent, uint64_t read, uint32_t idle,
+                                        uint64_t replies, uint64_t consumed, uint64_t cap) {
+    const auto pending = [cap](uint64_t producer, uint64_t consumer) {
+      return producer != consumer && producer - consumer <= cap;
+    };
+    return (control_notify(sent, read, idle, cap) ? 1u : 0u) |
+           (pending(replies, consumed) ? 2u : 0u);
+  }
+
+  void panel_progress(uint64_t id, bool retry, uint32_t op = 0, unsigned misses = 0) {
+    const auto submitted = load64(ring0_submit() + kProducer);
+    const auto taken = load64(ring0_submit() + kConsumer);
+    const auto idle = load32(ring0_submit() + kConsumerIdle);
+    const auto answered = load64(ring0_complete() + kProducer);
+    const auto consumed = load64(ring0_complete() + kConsumer);
+    const auto armed = load32(ring0_complete() + kArmed);
+    const auto action = retry ? panel_wakes(submitted, taken, idle, answered, consumed,
+                                            RGFX_CONTROL_RING_DATA_SIZE) : 0u;
+    if (action & 2u) raise(this, RGFX_CONTROL_VECTOR);
+    bool rung = false;
+    if (action & 1u) {
+      std::unique_lock posting(post_lock_, std::try_to_lock);
+      if (posting && load64(ring0_submit() + kConsumer) == taken &&
+          control_notify(produced_, taken, load32(ring0_submit() + kConsumerIdle),
+                         RGFX_CONTROL_RING_DATA_SIZE)) {
+        write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+        rung = true;
+      }
+    }
+    if (misses) {
+      if (!(misses & (misses - 1)))
+        say("OHOS panel control waiting id %llu type %u checks %u submit %llu/%llu idle %u reply %llu/%llu armed %u wake %u bell %d",
+            (unsigned long long)id, op, misses, (unsigned long long)submitted, (unsigned long long)taken,
+            idle, (unsigned long long)answered, (unsigned long long)consumed, armed, action, rung);
+      return;
+    }
+    if (!retry || action || idle > RGFX_CONSUMER_WALKING || ++panel_slow_ <= 3 || panel_slow_ % 128 == 0)
+      say("OHOS panel control id %llu retry %d submit %llu/%llu idle %u reply %llu/%llu armed %u wake %u bell %d",
+          (unsigned long long)id, retry, (unsigned long long)submitted, (unsigned long long)taken, idle,
+          (unsigned long long)answered, (unsigned long long)consumed, armed, action, rung);
+  }
+
+  static constexpr bool disjoint_blocks(uint64_t a, uint64_t na, uint64_t b, uint64_t nb) {
+    // Valid device spans, including adjacent blocks. Treat empty or
+    // malformed spans conservatively and avoid end-address overflow.
+    if (!na || !nb || na - 1 > UINT64_MAX - a || nb - 1 > UINT64_MAX - b) return false;
+    return a < b ? b - a >= na : a - b >= nb;
+  }
+#endif
+
+  uint64_t post_present(uint32_t surface) {  // present_lock_ held
     struct {
       RgfxPresentSurface show;
       RgfxPresentSurfaceGen gen;
@@ -2583,24 +3206,53 @@ class Host {
     // A surface in place is shown as of its CPU generation: the device reads its pages first
     // where a CPU wrote them since it last did.
     bool cached = false;
+#if defined(__OHOS__)
+    shown_block_known_ = false;
+#endif
     if (surface) {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
       if (it != surfaces_.end() && !it->second.making && !it->second.releasing) {
         cached = true;
         message.gen.cpu_gen = it->second.cpu_gen;
+#if defined(__OHOS__)
+        shown_block_ = it->second.offset;
+        shown_block_known_ = true;
+#endif
       }
     }
     std::vector<uint8_t> bytes(cached ? sizeof message : sizeof message.show);
     memcpy(bytes.data(), &message, bytes.size());
     uint64_t seqno = 0;
-    post(std::move(bytes), 0, nullptr, &seqno, [] { return false; });
+    post(std::move(bytes), 0, nullptr, &seqno, [] { return false; }, true);
     presents_[seqno] = surface;
+#if defined(__OHOS__) && !defined(NDEBUG)
+    if (present_ids_ <= 16 || panel_disabled_.load())
+      say("OHOS panel request id=%llu surface=%u outstanding=%zu", (unsigned long long)seqno,
+          surface, presents_.size());
+#endif
     shown_surface_ = surface;
+    return seqno;
   }
 
   // The control ring's answer `seqno`, where it is a present's (the service thread).
-  bool present_answered(uint64_t seqno, uint32_t status) {
+  bool present_answered(uint64_t seqno, const std::vector<uint8_t>& bytes) {
+#if defined(__OHOS__)
+    const bool candidate = (present_candidates_.load(std::memory_order_acquire) & present_bit(seqno)) != 0;
+#ifndef NDEBUG
+    // Owned only by the service thread. Count candidates, not successful draws.
+    static const bool trace = getenv("MINE_PANEL_FRAMES") != nullptr;
+    if (trace) {
+      ++control_answers_;
+      if (!candidate) ++unrelated_answers_;
+      if ((control_answers_ & 1023) == 0)
+        say("OHOS control answers=%llu skipped_present_lock=%llu",
+            (unsigned long long)control_answers_, (unsigned long long)unrelated_answers_);
+    }
+#endif
+    if (!candidate) return false;
+#endif
+    const uint32_t status = status_of(bytes);
     std::lock_guard<std::mutex> hold(present_lock_);
     auto it = presents_.find(seqno);
     if (it == presents_.end()) return false;
@@ -2612,7 +3264,23 @@ class Host {
         say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
             presents_refused_);
     }
+#if defined(__OHOS__) && !defined(NDEBUG)
+    if (present_ids_ <= 16 || panel_disabled_.load())
+      say("OHOS panel answer id=%llu surface=%u remaining=%zu status=%u",
+          (unsigned long long)seqno, it->second, presents_.size()-1, status);
+#endif
     presents_.erase(it);
+#if defined(__OHOS__)
+    // A different outstanding ID may have the same low six bits.
+    uint64_t remaining = 0;
+    for (const auto& item : presents_) remaining |= present_bit(item.first);
+    present_candidates_.store(remaining, std::memory_order_release);
+    if (seqno == panel_sequence_) {
+      panel_accepted_ = status == RGFX_STATUS_OK;
+      panel_answer_at_ = trace_now_ms();
+      panel_done_.notify_one();
+    }
+#endif
     return true;
   }
 
@@ -2661,6 +3329,10 @@ class Host {
   uint64_t consumed_ = 0;  // the control completion ring's count (the service thread's)
 
   std::mutex post_lock_;  // the control ring's producer side
+  uint64_t control_offset_ = RGFX_CONTROL_SUBMIT_OFFSET;
+  bool control_guard_changed_ = false;
+  bool control_anomaly_ = false;
+  uint64_t control_at_ = 0;
   std::mutex trace_lock_;  // --trace: the three below
   std::map<uint64_t, std::pair<uint32_t, uint32_t>> sizes_;           // a texture's width and height
   std::unordered_map<uint64_t, std::string> names_;  // a compute pipeline's function, by its object
@@ -2696,13 +3368,17 @@ class Host {
   std::atomic<uint64_t> display_complete_{0};  // its completion ring's offset, 0 for none
   uint64_t display_consumed_ = 0;              // the service thread's count of that ring
 
+  uint8_t* ram_base_ = nullptr;  // same mapping the device uses for the surface pages
   int ram_fd_ = -1;        // the surface RAM's file
+  uint32_t surface_row_alignment_ = 0;
   uint64_t ram_size_ = 0;  // its bytes, 0 for none
   bool surfaces_in_place_ = false;
   std::mutex surface_lock_;  // all below; before lock_, and held over no wait for the device
   std::condition_variable surface_changed_;
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID
   uint64_t surface_serials_ = 0;
+  unsigned read_count_ = 0;
+  double read_report_ = 0, read_wait_ = 0, read_copy_ = 0;
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
 
@@ -2710,6 +3386,29 @@ class Host {
   static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
+#if defined(__OHOS__)
+  // The service thread can rule out unrelated completions without
+  // waiting for video preparation. All writers hold present_lock_.
+  static constexpr uint64_t present_bit(uint64_t id) { return uint64_t{1} << (id & 63); }
+  std::atomic<uint64_t> present_candidates_{0};
+#ifndef NDEBUG
+  unsigned panel_checks_ = 0;
+  uint64_t control_answers_ = 0, unrelated_answers_ = 0;
+#endif
+  std::condition_variable panel_done_;
+  uint64_t shown_block_ = 0, panel_release_skips_ = 0, panel_release_clears_ = 0;
+  bool shown_block_known_ = false;
+  uint64_t panel_sequence_ = 0, panel_frames_ = 0;
+  idroid::mac_gpu::PanelRecovery panel_recovery_;
+  unsigned panel_over_frame_ = 0;
+  double panel_max_swap_ms_ = 0;
+  // The service thread stamps the matching answer under present_lock_.
+  double panel_answer_at_ = 0, panel_post_ms_ = 0, panel_service_ms_ = 0;
+  std::atomic<bool> panel_disabled_{false};
+  unsigned panel_slow_ = 0;
+  bool panel_accepted_ = false;
+  double panel_report_ = 0, panel_ms_ = 0, panel_ack_ms_ = 0;
+#endif
   uint32_t present_ids_ = 0;
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
@@ -2804,6 +3503,23 @@ int main(int argc, char** argv) {
   static Host host;
 #if defined(__OHOS__)
   rvg_ohos_set_log([](const uint8_t* message, size_t size) {
+    // Dedicated targets only. No driver messages, device IDs or paths.
+    const auto text = std::string_view(reinterpret_cast<const char*>(message), size);
+    // Events::gpu reduces bounded texture diagnostics to fixed labels before
+    // queueing. Do not pass general pipeline or driver logs to the sink.
+    const bool texture = size < 512 && (
+        text.starts_with("INFO reims_vgpu::pipeline: direct texture remap ") ||
+        text.starts_with("INFO reims_vgpu::pipeline: render surface refused (") ||
+        text.starts_with("INFO reims_vgpu::pipeline: render pipeline refused (") ||
+        text.starts_with("INFO reims_vgpu::pipeline: render command refused ("));
+    if (panel_event && (texture || (size < 200 && (text.starts_with("INFO reims_vgpu::pipeline: create graphics=") ||
+        text.starts_with("INFO reims_vgpu::pipeline: cache bytes=") ||
+        text.starts_with("INFO reims_vgpu::pipeline: cache saved bytes=") ||
+        text.starts_with("INFO reims_vgpu::pipeline: large ") ||
+        text.starts_with("INFO reims_vgpu::startup: "))))) {
+      const std::string line(text);
+      panel_event(line.c_str());
+    }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x1200, "IHarmony", "%{public}.*s",
                  static_cast<int>(size), reinterpret_cast<const char*>(message));
   });
@@ -2833,16 +3549,45 @@ int main(int argc, char** argv) {
       }
   }).detach();
 #endif
+#if defined(__OHOS__)
+  // Workers and the Host have session lifetime. A new short-lived
+  // surface file connection never inherits a previous client's context.
+  static idroid::mac_gpu::Workers workers([](int fd) { host.serve(fd); });
+  unsigned failures=0;
+#endif
   say("listening on %s", path);
   for (;;) {
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
       if (errno == EINTR) continue;
+#if defined(__OHOS__)
+      const int error=errno;
+      if (error==ECONNABORTED) continue;
+      if (error==EMFILE || error==ENFILE || error==ENOMEM || error==ENOBUFS) {
+        if (!(failures++ % 64)) say("OHOS GPU accept deferred errno=%d",error);
+        usleep(20000);
+        continue;
+      }
+#endif
       say("accept: %s", strerror(errno));
       close(listener);
       if (path[0] != '@') unlink(path);
       return 1;
     }
+#if defined(__OHOS__)
+    const int rc=workers.submit(fd);
+    if (rc) {
+      if (!(failures++ % 64)) say("OHOS GPU worker unavailable errno=%d",rc);
+      usleep(20000);
+    } else failures=0;
+#ifndef NDEBUG
+    const auto stats=workers.counts();
+    if (stats.accepted==1 || !(stats.accepted%128) || (rc && failures==1))
+      say("OHOS GPU workers accepted=%u spawned=%u reused=%u failed=%u live=%u peak=%u waiting=%u",
+          stats.accepted,stats.spawned,stats.reused,stats.failed,stats.live,stats.peak,stats.waiting);
+#endif
+#else
     std::thread([fd] { host.serve(fd); }).detach();
+#endif
   }
 }
