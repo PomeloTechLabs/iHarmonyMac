@@ -2,7 +2,7 @@
 
 在 HarmonyOS ARM64 电脑上运行 macOS 用户空间。来宾代码由 ARM64 CPU 原生执行，iKernel 处理 Darwin 系统调用、Mach IPC、进程与内存管理和 IOKit，图形由 reims-vgpu 和 metal2vulkan 提交给 Vulkan。
 
-本仓库直接维护已合并的源码。构建无需检出 Mine 或 iHarmony，也无需从其他工程运行 stage.py。应用沿用 **旧柚果易通 1.0.5** 的身份 `com.pomelotech.hsm`，versionCode 为 100000005，发布目标为 HarmonyOS SDK 26 的 `2in1` 设备。
+本仓库直接维护已合并的源码。构建无需检出 Mine 或 iHarmony，也无需从其他工程运行 stage.py。**旧柚果易通 1.0.6** 沿用包名 `com.pomelotech.hsm`，versionCode 为 100000006，发布目标为 HarmonyOS SDK 26 的 `2in1` 设备。
 
 ## 从哪里开始
 
@@ -17,7 +17,7 @@
 | [src](src)、[sdk](sdk) | 文件事件、网络接口、签名读取和 Darwin ABI 声明等依赖 |
 | [tests](tests) | 使用 Linux 主机验证进程、内存、服务、诊断和图形能力判断 |
 | [性能与内存优化指导方针](docs/ohos-perf-memory-guidelines.md) | 修复优先级、Release 回退、性能采样、实机验收和每轮记录模板 |
-| [桌面内存管理](docs/ohos-desktop-memory.zh-CN.md) | 应用启动预算、缓存回收、诊断与回退，以及 1.0.5 合并验证 |
+| [桌面内存管理](docs/ohos-desktop-memory.zh-CN.md) | 应用启动预算、短时排队、缓存回收、诊断与回退，以及 Pro S 验证记录 |
 
 [账户与 iCloud](docs/apple-account-compatibility.zh-CN.md)与[应用服务](docs/app-service-compatibility.zh-CN.md)记录了兼容范围和待验证的行为。[内建应用逐项记录](docs/builtin-apps-26B131.zh-CN.md)列出 66 个应用的窗口采样、服务及功能边界。实验性 Apple 推送与扩展应用服务分别控制，默认均关闭。Pro S 的测试方法和数据见[图形架构优化](docs/ohos-pros-graphics-architecture.md)。
 

@@ -3954,6 +3954,45 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
          self().pid, getpid(), login, login_proxy);
 
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+#if defined(MINE_TECH_PREVIEW)
+  if (self().gui_client && self().launch_reserve.waiting_window() &&
+      !strcmp(path_buf,"/usr/libexec/xpcproxy")) {
+    // launchd is already free to serve other clients. Only this child
+    // sleeps, before it can execute the GUI image or spawn its helpers.
+    using Trim=pressure::SessionTrim;
+    const auto since=self().launch_reserve.since;
+    for (;;) {
+      const auto seq=self().suspend_seq.load();
+      unsigned spare=0;
+      uint64_t checked=0;
+      if (!recent_capacity(service_clock_ns(),nullptr,&spare,&checked)) spare=0;
+      uint64_t wait=0;
+      {
+        shm::Hold hold(g->lock);
+        const auto now=service_clock_ns();
+        if (now>=since && now-since<Trim::window_timeout) {
+          const auto u=g->service_memory.total(g->procs,now);
+          const pressure::DesktopUsage usage{u.kib,u.measured,u.live,u.pending_kib,u.newest_ns};
+          if (ipc::host_memory_normal() &&
+              Trim::resume_window(usage,since,now,checked,spare,ipc::pace_new_window(now))) {
+            self().launch_reserve=task_memory::LaunchReserve::begin(now,true,false,false,false,true);
+            ILOG(kLoad,"macOS window resumed pid=%d KiB=%llu pendingKiB=%llu waited_ms=%llu",
+                 self().pid,(unsigned long long)u.kib,(unsigned long long)u.pending_kib,
+                 (unsigned long long)((now-since)/1000000));
+            break;
+          }
+          wait=Trim::window_timeout-(now-since);
+        }
+      }
+      if (!wait) {
+        ILOG(kLoad,"macOS window expired pid=%d",self().pid);
+        on_exit(75 << 8);
+        _exit(75);
+      }
+      shm::wait(&self().suspend_seq,seq,wait<Trim::second/2 ? wait : Trim::second/2);
+    }
+  }
+#endif
   if (self().content_worker && !strcmp(path_buf,"/usr/libexec/xpcproxy")) {
     // Only the new child waits. Normal resume and exit accounting remain
     // intact. The parent sampler releases it using post-fork measurements.
@@ -4536,11 +4575,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
                          web_content_job(argv[1]);
     const uint64_t content_owner = content_request ? scope_now() : 0;
 #if defined(MINE_TECH_PREVIEW)
+    bool queue_window=false;
     if ((app_request || content_request) && local_services && background_budget() &&
         reserve_memory() && service_memory_ready.load(std::memory_order_acquire)) {
       const auto u=usage_now();
       const auto spare=room && ipc::host_memory_normal() ? page_mib : 0;
-      const pressure::DesktopUsage raw{u.kib,u.measured,u.live,u.pending_kib};
+      const pressure::DesktopUsage raw{u.kib,u.measured,u.live,u.pending_kib,u.newest_ns};
       const bool trim=ipc::trimming_caches();
       const bool tight=trim && ipc::launch_headroom_low(sample_time);
       bool paced=content_request ?
@@ -4558,7 +4598,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
                u.live,u.measured,(unsigned long long)u.kib,spare);
         }
       }
-      if (raw.defer_window(content_request,spare) || paced) {
+      if (app_request && !content_request) {
+        // A falling pressure signal must not let a second GUI job take
+        // the first one's place between two samples.
+        if (task_memory::LaunchReserve::window_busy(g->procs)) paced=true;
+        else if (tight && paced && !strcmp(gpath,"/usr/libexec/xpcproxy"))
+          queue_window=pressure::SessionTrim::queue_window(raw,sample_time,sampled_at,spare);
+      }
+      if (raw.defer_window(content_request,spare) || (paced && !queue_window)) {
         static uint64_t reported[2]{};
         auto& last=reported[content_request];
         if (!last || sample_time<last || sample_time-last>=(paced ? 9000000000ull : 15000000000ull)) {
@@ -4878,7 +4925,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         reserve_memory() && service_memory_ready.load(std::memory_order_acquire)) {
       static system_jobs::SettingsDiscovery discovery{};
       const auto usage=usage_now();
-      if (discovery.defer(system_jobs::settings_panes,pane,g->procs,demand,clients,pane_owner,sample_time,usage)) {
+      const pressure::DesktopUsage raw{usage.kib,usage.measured,usage.live,usage.pending_kib,usage.newest_ns};
+      const bool preserve=pressure::SessionTrim::pace_discovery(raw,sample_time,ipc::trimming_caches());
+      if (discovery.defer(system_jobs::settings_panes,pane,g->procs,demand,clients,pane_owner,
+                          sample_time,usage,preserve)) {
         ILOG(kLoad,"macOS pane discovery deferred job=%s owner=%d live=%u measured=%u KiB=%llu",
              pane,pane_owner,usage.live,usage.measured,(unsigned long long)usage.kib);
         return trap::Sys::fail(d::EAGAIN_);
@@ -5429,6 +5479,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.content_birth = content_request ? sample_time : 0;
 #if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
     p.desktop_provider = provider_root;
+#if defined(MINE_TECH_PREVIEW)
+    if (queue_window) {
+      p.launch_reserve=task_memory::LaunchReserve::queued_window(sample_time);
+      ILOG(kLoad,"macOS window queued pid=%d KiB=%llu pendingKiB=%llu",pid,
+           (unsigned long long)cached_usage.kib,(unsigned long long)cached_usage.pending_kib);
+    } else
+#endif
     if (overflow_hold.mib) p.launch_reserve=overflow_hold;
     else if (local_services && window_reserve) {
       const bool proxy=self().pid==1 && !strcmp(gpath,"/usr/libexec/xpcproxy");
@@ -6697,8 +6754,13 @@ void pressure_samples(pressure::ResidentProbe* probes, unsigned count) {
   const auto now=service_clock_ns();
   for (unsigned j=0;j<count;++j) {
     auto& probe=probes[j];
-    if (const auto* p=by_pid(probe.pid))
-      g->service_memory.resident_sample(unsigned(p-g->procs),*p,now,probe);
+    if (const auto* p=by_pid(probe.pid);
+        p && g->service_memory.resident_sample(unsigned(p-g->procs),*p,now,probe)) {
+      probe.idle_service=p->ppid==1 && !p->gui_client && !p->content_worker && !p->tty_inode &&
+          !p->suspend_count && p->activity.quiet(now) && probe.stamp>=p->activity.idle_since &&
+          (!strncmp(p->path,"/usr/libexec/",13) || !strncmp(p->path,"/usr/sbin/",10) ||
+           ServiceActivity::system_helper(p->path));
+    }
   }
 }
 #endif

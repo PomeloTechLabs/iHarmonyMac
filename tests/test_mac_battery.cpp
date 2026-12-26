@@ -63,7 +63,10 @@ static void registry() {
   assert(battery::prepare(root) == 1 && root[1].parent == 0 && root[0].children[0] == 1);
 }
 
-static Value reading() { return battery::properties<Value>(hw::read()); }
+static Value reading() {
+  hw::drain();
+  return battery::properties<Value>(hw::read());
+}
 
 int main() {
   registry();

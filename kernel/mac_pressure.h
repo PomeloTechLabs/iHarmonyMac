@@ -363,6 +363,33 @@ struct SessionTrim {
     const auto current=u.measured_kib();
     return tight && current>=3584*mib && (current>gui_limit || u.pending_kib>gui_limit-current);
   }
+  // Settings can request several 96 MiB extension holds before the
+  // first one has faulted in. Keep room for the next foreground app.
+  static bool pace_discovery(const DesktopUsage& u,uint64_t now,bool trimming) {
+    constexpr auto limit=gui_limit-96*mib;
+    return trimming && u.newest_ns && now>=u.newest_ns && now-u.newest_ns<2*second &&
+           u.measured_kib()>=3584*mib && (u.kib>limit || u.pending_kib>limit-u.kib);
+  }
+  // Only an outstanding launch may justify parking one application proxy.
+  // Keep room for the proxy's initial unknown charge. A measured footprint
+  // that already exceeds the guard must never qualify by waiting it out.
+  static constexpr uint64_t window_timeout=14*second;
+  static bool window_sample(const DesktopUsage& u,uint64_t now,uint64_t checked,unsigned spare) {
+    return checked && now>=checked && now-checked<second/2 && u.newest_ns &&
+           now>=u.newest_ns && now-u.newest_ns<2*second && u.kib && u.live &&
+           u.live==u.measured && spare>=320 && spare<=640;
+  }
+  static bool queue_window(const DesktopUsage& u,uint64_t now,uint64_t checked,unsigned spare) {
+    return window_sample(u,now,checked,spare) && u.live<184 && u.kib<=gui_limit-20*mib &&
+           u.pending_kib && reserve_window(u,true) && !u.defer_window(false,spare);
+  }
+  static bool resume_window(const DesktopUsage& u,uint64_t since,uint64_t now,
+                            uint64_t checked,unsigned spare,bool held_back) {
+    return since && now>=since && now-since<window_timeout && u.newest_ns>since &&
+           !held_back && window_sample(u,now,checked,spare) && u.live<=184 &&
+           u.kib<=gui_limit && u.pending_kib<=gui_limit-u.kib &&
+           u.fits_launch(spare,320) && !u.defer_window(false,spare);
+  }
   // A prewarm job may also become a foreground navigation. Permit one
   // additional, fully budgeted worker after input on a settled page.
   // A new worker invalidates the single-page condition, and the action
@@ -404,6 +431,7 @@ struct ResidentProbe {
   uint32_t anon{};
   uint64_t stamp{};
   uint32_t exec{};
+  bool idle_service{};
 };
 
 // Local desktop policy, independent of the host's memory level. At high
@@ -457,9 +485,12 @@ struct DesktopPressure {
   // threshold. Keep the existing rules for a newly launched web process
   // and require substantial growth before sending anything again.
   static constexpr unsigned settled=90, establishedKiB=48*1024;
-  unsigned threshold(const Client& c) const {
+  unsigned threshold(const Client& c,bool idle_service=false) const {
     // One staggered, warning-only trim for long-running subscribers.
     // Do not keep requesting the same cache or disturb a new launch.
+    // Quiet system subscribers on Pro S typically use 14–20 MiB each.
+    // A single warning lets their own allocators choose what to release.
+    if (early && trimming && idle_service && !c.sent && ticks-c.first>=settled) return 12*1024;
     if (crowded && !c.sent && ticks-c.first>=settled) return 32*1024;
     if (trimming && !c.sent && ticks-c.first>=20) return 48*1024;
     return early && !c.sent && ticks-c.first>=settled ? establishedKiB : floorKiB;
@@ -511,15 +542,17 @@ struct DesktopPressure {
     c.resident_exec=p.exec;
     return true;
   }
-  bool sample(unsigned index, uint64_t identity, uint32_t anonKiB, uint8_t* note=nullptr) {
+  bool sample(unsigned index, uint64_t identity, uint32_t anonKiB, uint8_t* note=nullptr,
+              bool idle_service=false) {
     if (!eligible(index,identity)) return false;
     auto& c=clients[index];
     if (c.sampled==ticks) return false;
     c.sampled=ticks;
     const auto previous=c.previous;
-    c.previous=anonKiB>=threshold(c) && (!c.sent || uint64_t(anonKiB)>=uint64_t(c.watermark)+stepKiB)
+    const auto minimum=threshold(c,idle_service);
+    c.previous=anonKiB>=minimum && (!c.sent || uint64_t(anonKiB)>=uint64_t(c.watermark)+stepKiB)
                  ? anonKiB : 0;
-    if (!remaining || previous<threshold(c) || !c.previous || !ticks) return false;
+    if (!remaining || previous<minimum || !c.previous || !ticks) return false;
     // Stagger trim work across tasks. Restoration takes precedence.
     if ((early || large) && remaining<8) return false;
     // A single escalation per identity between host events. Reuse the

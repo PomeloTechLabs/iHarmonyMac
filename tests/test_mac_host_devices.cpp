@@ -31,19 +31,22 @@ static void shared_device_status() {
   assert(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
   const int reader = dup(fd);
   close(fd);
-  assert(attach(reader) && fcntl(reader, F_GETFD) < 0 && errno == EBADF);
+  assert(attach(reader) && input==reader);
   const auto s = mac_hardware::read();
   assert(s.percent == 0 && s.external && s.charging && !s.full && s.wifi == 1 &&
          s.bluetooth == 2 && s.audio == 7 && s.transport == 1 && s.wifi_unit == 512);
 
-  // The UI owns the writer. In this test the forked reader inherits a
-  // writer mapping too, but never calls a publisher method.
+  // The real UI owns the only writer. Close the fixture's duplicate in
+  // the child so that peer shutdown is observable by the launcher.
   int ack[2];
   assert(pipe(ack) == 0);
   pid_t child = fork();
   assert(child >= 0);
   char b = 1;
   if (!child) {
+    pub.disconnect();
+    after_fork();
+    assert(input<0 && fcntl(reader, F_GETFD)<0 && errno==EBADF);
     close(sync[1]); close(ack[0]);
     assert(read(sync[0], &b, 1) == 1);
     const auto next = mac_hardware::read();
@@ -56,8 +59,10 @@ static void shared_device_status() {
   }
   close(sync[0]); close(ack[1]);
   pub.publish({100, true, false, true, 0, 0, 2, 1, 1});
+  drain();
   assert(write(sync[1], &b, 1) == 1 && read(ack[0], &b, 1) == 1);
   pub.disconnect();
+  drain();
   int other = pub.start();
   assert(other >= 0);
   pub.publish(first);
@@ -66,7 +71,9 @@ static void shared_device_status() {
   int status;
   assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   close(sync[1]); close(ack[0]);
-  assert(!munmap(const_cast<Word*>(source), sizeof(Word)));
+  close(input);
+  input=-1;
+  assert(!munmap(source, sizeof(Word)));
   source = nullptr;
 }
 

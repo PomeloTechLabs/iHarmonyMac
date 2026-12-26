@@ -111,6 +111,12 @@ assert.equal(deferred.length,2)
 await journal.snapshot('/copy')
 assert(entries.get(current).includes('guest overflow pid=70 slot=214 fork=0\n'))
 assert(entries.get(current).includes('guest launch deferred page=1 live=278 measured=278'))
+native = '127 mono=14 guest window queued pid=30\n128 mono=15 guest window resumed pid=30 waited_ms=500\n'
+journal.sample({...status,running:true,stageIndex:4})
+assert.equal(deferred.length,2)
+native = '129 mono=16 guest window expired pid=31\n'
+journal.sample({...status,running:true,stageIndex:4})
+assert.equal(deferred.length,3)
 journal.start('/host')
 memAvailable = false
 journal.sample(status)

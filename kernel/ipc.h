@@ -112,6 +112,7 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data);
 // Iterator state follows the port, including when another task holds
 // its last send right. A MIG request receives a lifetime token only.
 uint32_t io_iterator_port(const int* items, size_t count);
+uint64_t battery_interest(uint32_t wake, uint32_t service, uint64_t node, const uint64_t (&refs)[8]);
 int io_iterator_next(uint64_t token);
 bool io_iterator_reset(uint64_t token);
 bool io_iterator_valid(uint64_t token);

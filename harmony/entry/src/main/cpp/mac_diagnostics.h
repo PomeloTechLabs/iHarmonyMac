@@ -408,6 +408,17 @@ class Events {
       if (pid>1 && unsigned(stage)<=3 && size>=4096 && size<=262144 && size%16==0 &&
           same>=0 && same<=size && same%4==0 && (stage==3 || !same))
         record("guest library pid=%d stage=%d sizeKiB=%d sameKiB=%d",pid,stage,size,same);
+    } else if (line.starts_with("macOS window queued pid=") ||
+               line.starts_with("macOS window resumed pid=") ||
+               line.starts_with("macOS window expired pid=")) {
+      const int pid=field(line," pid=");
+      if (pid<=1) return;
+      if (line.starts_with("macOS window expired")) record("guest window expired pid=%d",pid);
+      else if (line.starts_with("macOS window queued")) record("guest window queued pid=%d",pid);
+      else {
+        const int ms=field(line," waited_ms=");
+        if (unsigned(ms)<14000) record("guest window resumed pid=%d waited_ms=%d",pid,ms);
+      }
     } else if (line.starts_with("macOS launch deferred page=")) {
       const int page=field(line," page="), live=field(line," live="), measured=field(line," measured=");
       const int raw=field(line," KiB="), pending=field(line," pendingKiB="), spare=field(line," spareMiB=");

@@ -276,6 +276,8 @@ bool previous_helper(const char* name, char* data, size_t size) {
     return false;
   }
   if (strcmp(name, "mine-desktop-backdrop")) return false;
+  if (size == 188976)  // 1.0.6 internal hardware probe, superseded by native powerd
+    return verify(bytes, size, "1e9c9a087fa4472ffb4ba1a588a4672a4ffb9907da262745f34b8f1afe1b05c2");
   if (size == 188016)  // Window outlines before tab restoration reconciliation
     return verify(bytes, size, "33c2b8dc459e20eaec690c00fcbfe9d1d00f09f35b9ab4f108557e28a8ac51bc");
   if (size == 187392)  // Corner badges for repeated applications

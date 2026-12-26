@@ -4,6 +4,7 @@
 #include <initializer_list>
 #include "mac_task_memory.h"
 #include "mac_pressure.h"
+#include "mac_settings.h"
 
 using namespace idroid;
 using Policy=pressure::DesktopPressure<1>;
@@ -388,6 +389,73 @@ static void launch_guard() {
   u={5801300,173,173,0};
   assert(!u.defer_window(false,0));
 }
+static void idle_service_trim() {
+  Policy hints{};
+  hints.early=true;
+  const auto sample=[&](bool quiet,bool trim=true) {
+    hints.tick(179,{},trim);
+    hints.take(0,42);
+    uint8_t note=0;
+    if (!hints.sample(0,42,14880,&note,quiet)) return false;
+    assert(note==pressure::warning);
+    return true;
+  };
+  for (unsigned i=0;i<Policy::settled;++i) assert(!sample(true));
+  assert(!sample(true,false) && !sample(false));
+  assert(!sample(true) && !sample(false));  // activity breaks the pair
+  assert(!sample(true) && sample(true));
+  for (unsigned i=0;i<2*Policy::cooldown;++i) assert(!sample(true));
+}
+static void settings_discovery() {
+  using namespace pressure;
+  using namespace system_jobs;
+  constexpr uint64_t mib=1024;
+  DesktopUsage u{3606*mib,171,171,379*mib,second};
+  assert(SessionTrim::pace_discovery(u,second,true));
+  assert(!SessionTrim::pace_discovery(u,second,false));
+  assert(!SessionTrim::pace_discovery(u,3*second,true));
+  u.pending_kib=74*mib;
+  assert(!SessionTrim::pace_discovery(u,second,true));
+  ++u.pending_kib;
+  assert(SessionTrim::pace_discovery(u,second,true));
+  u.measured=150;
+  assert(!SessionTrim::pace_discovery(u,second,true));
+  u.measured=171;
+  SettingsPanes catalog{};
+  assert(catalog.add(R"(<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.apple.TestPane</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>EXAppExtensionAttributes</key><dict>
+      <key>EXExtensionPointIdentifier</key><string>com.apple.Settings.extension.ui</string>
+      <key>SettingsExtensionAttributes</key><dict><key>providesAvailabilityCheck</key><true/></dict>
+    </dict></dict></plist>)"));
+  const char* label=catalog.find("com.apple.TestPane");
+  assert(label && catalog.discovery[0]);
+  struct Client : Process {
+    struct { unsigned euid=501; } cred;
+    const char* path="/System/Applications/System Settings.app/Contents/MacOS/System Settings";
+  } tasks[2];
+  tasks[0].gui_client=true;
+  tasks[1].pid=12;
+  tasks[1].execs=1;
+  struct Entry { int pid,slot; uint64_t time; };
+  struct { Entry recent[1]; } demand{{{11,0,second}}};
+  struct { Entry pane; int pane_owner; } clients{{12,1,second},11};
+  SettingsDiscovery policy{};
+  const auto defer=[&](bool reserve) {
+    return policy.defer(catalog,label,tasks,demand,clients,11,second,u,reserve);
+  };
+  assert(defer(true) && !defer(true)); // never delay the same pane twice
+  policy={};
+  assert(!defer(false));
+  policy={};
+  clients.pane_owner=0;
+  assert(!defer(true)); // no selected pane yet
+  policy={};
+  clients.pane_owner=11;
+  catalog.discovery[0]=false;
+  assert(!defer(true)); // normal pane
+}
 static void session_trim() {
   using namespace pressure;
   constexpr uint64_t mib=1024;
@@ -525,6 +593,49 @@ static void session_trim() {
   poll(pros); poll(pros);
   assert(state.held(state.tight_until,u.newest_ns));
   assert(state.reserve_window(u,true) && !state.reserve_window(u,false));
+  // Pro S: a burst of workers left a 604 MiB unspent reservation. Keep
+  // just one waiting proxy and recheck both budgets on a newer poll.
+  using Reserve=task_memory::LaunchReserve;
+  Process jobs[2]{};
+  const uint64_t since=30*second;
+  DesktopUsage burst{3789788,170,170,618092,since};
+  assert(state.queue_window(burst,since,since,640));
+  assert(!state.queue_window(burst,since,since,319));
+  assert(!state.queue_window(burst,since,since-second/2,640));
+  assert(!Reserve::window_busy(jobs));
+  jobs[0].launch_reserve=Reserve::queued_window(since);
+  assert(Reserve::window_busy(jobs) && !jobs[0].launch_reserve.pending(since,0,0));
+  jobs[0].exited=true;
+  assert(!Reserve::window_busy(jobs));
+  jobs[0].exited=false;
+  auto now=since+second;
+  const auto resume=[&] { return state.resume_window(burst,since,now,now,640,false); };
+  burst.newest_ns=now;
+  assert(!resume());
+  ++burst.live;
+  burst.pending_kib=0;
+  assert(!resume());
+  ++burst.measured;
+  burst.kib+=20*mib;
+  assert(resume());
+  assert(!state.resume_window(burst,since,now,now,640,true));
+  assert(!state.resume_window(burst,since,now,now,319,false));
+  burst.newest_ns=since;
+  assert(!resume());
+  now=since+12*second;
+  burst.newest_ns=now;
+  assert(resume());
+  for (auto value:{3882,3931}) {
+    auto high=burst;
+    high.kib=value*mib;
+    high.pending_kib=1024;
+    assert(!state.queue_window(high,now,now,640));
+    high.pending_kib=0;
+    assert(!state.resume_window(high,since,now,now,640,false));
+  }
+  now=since+state.window_timeout;
+  burst.newest_ns=now;
+  assert(!resume());
   u.kib=3882*mib;
   assert(state.reserve_window(u,true));
   auto reclaimed=pros;
@@ -548,6 +659,8 @@ static void session_trim() {
 }
 int main() {
   tier_boundaries();
+  idle_service_trim();
+  settings_discovery();
   session_trim();
   overflow_admission();
   parent_accounting();

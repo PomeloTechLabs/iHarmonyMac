@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { TECH_PREVIEW } from '../runtime/MacStorage';
 import { window } from '@kit.ArkUI';
-import { common } from '@kit.AbilityKit';
+import { bundleManager, common } from '@kit.AbilityKit';
 import {
   defaultLaunchPreferences,
   emptyEnvironmentStatus,
@@ -17,6 +17,15 @@ import { SharedFolderPanel } from './SharedFolderPanel';
 import { StorageCleanupPanel } from './StorageCleanupPanel';
 import { RunningProcessesPanel } from './RunningProcessesPanel';
 import { RuntimeConfigPanel } from './RuntimeConfigPanel';
+
+function launcherSubtitle(): string {
+  if (!TECH_PREVIEW) { return '桌面兼容环境'; }
+  try {
+    const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+    if (info.versionName) { return '鸿蒙桌面 · ' + info.versionName; }
+  } catch (_) {}
+  return '鸿蒙桌面';
+}
 
 @Component
 export struct MacLauncher {
@@ -40,6 +49,7 @@ export struct MacLauncher {
   @State private importState: ImportStatus = emptyImportStatus();
   private importTimer: number = -1;
   private scroller: Scroller = new Scroller();
+  private readonly subtitle: string = launcherSubtitle();
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -234,7 +244,7 @@ export struct MacLauncher {
           Column({ space: 1 }) {
             Text('旧柚果易通').fontSize(15).fontWeight(FontWeight.Bold).fontColor($r('app.color.mac_text'))
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(TECH_PREVIEW ? '鸿蒙桌面 · 1.0.5' : '桌面兼容环境').fontSize(10.5).fontColor($r('app.color.mac_muted'))
+            Text(this.subtitle).fontSize(10.5).fontColor($r('app.color.mac_muted'))
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 
           Button({ type: ButtonType.Circle }) {

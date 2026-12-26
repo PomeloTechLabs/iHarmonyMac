@@ -4,9 +4,9 @@
 #include <cstdint>
 #include <ctime>
 #include <new>
+#include <cerrno>
 #include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/syscall.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 namespace idroid::mac_hardware {
@@ -26,7 +26,8 @@ struct Sample {
 
 using Word = std::atomic<uint64_t>;
 static_assert(Word::is_always_lock_free && sizeof(Word) == 8);
-inline const Word* source = nullptr;
+inline Word* source = nullptr;
+inline int input = -1;
 inline uint32_t now() {
   timespec t{};
   return !clock_gettime(CLOCK_BOOTTIME, &t) ? static_cast<uint32_t>(t.tv_sec) : 0;
@@ -61,50 +62,73 @@ inline Sample read() {
   return decode(snapshot, now());
 }
 
-// Created once per desktop launch by the UI. The slot is a single lock-free
-// word so a reader never combines two samples across a network handoff.
+// Native child launches on Pro S can transfer a descriptor for a memfd
+// without letting the receiver map it. Use the same packet transport as
+// audio. The UI thread never waits, even if the child stops draining.
 class Publisher {
-  Word* destination = nullptr;
+  int output = -1;
   uint64_t last = 0;
+  void send_latest() {
+    if (output >= 0) (void)send(output, &last, sizeof last, MSG_DONTWAIT | MSG_NOSIGNAL);
+  }
 public:
   Publisher() = default;
   Publisher(const Publisher&) = delete;
   Publisher& operator=(const Publisher&) = delete;
   ~Publisher() { disconnect(); }
   void disconnect() {
-    if (destination) {
-      destination->store(0, std::memory_order_release);
-      munmap(destination, sizeof(Word));
-      destination = nullptr;
-    }
+    if (output >= 0) close(output);
+    output = -1;
   }
   void publish(Sample sample) {
     last = encode(sample, now());
-    if (destination) destination->store(last, std::memory_order_release);
+    send_latest();
   }
   int start() {
     disconnect();
-    const int fd = int(syscall(SYS_memfd_create, "mac-host-devices", 1 /* MFD_CLOEXEC */));
-    if (fd < 0) return -1;
-    void* page = MAP_FAILED;
-    if (!ftruncate(fd, sizeof(Word)))
-      page = mmap(nullptr, sizeof(Word), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (page == MAP_FAILED) { close(fd); return -1; }
-    destination = new(page) Word(last);
-    return fd;
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return -1;
+    output = pair[0];
+    send_latest();
+    return pair[1];
   }
 };
 
-// Before launchd starts, map read-only and close the descriptor. Forked guest
-// processes inherit no writer and need no HarmonyOS service or UI libraries.
+// Only the initial native child drains the queue. Use a single lock-free
+// word in a local mapping inherited by fork. One packet is one snapshot.
+inline void drain() {
+  if (!source || input < 0) return;
+  for (unsigned n = 0; n < 16; ++n) {
+    uint64_t word = 0;
+    const auto size = recv(input, &word, sizeof word, MSG_DONTWAIT | MSG_TRUNC);
+    if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+    source->store(size == sizeof word ? word : 0, std::memory_order_release);
+    if (size <= 0) return;
+  }
+}
+
+inline void after_fork() {
+  if (input < 0) return;
+  close(input);
+  input = -1;
+  if (source && mprotect(source,sizeof(Word),PROT_READ)) {
+    munmap(source,sizeof(Word));
+    source=nullptr;
+  }
+}
+
 inline bool attach(int fd) {
-  struct stat st{};
-  void* page = MAP_FAILED;
-  if (!source && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == sizeof(Word))
-    page = mmap(nullptr, sizeof(Word), PROT_READ, MAP_SHARED, fd, 0);
-  close(fd);
-  if (page == MAP_FAILED) return false;
-  source = static_cast<const Word*>(page);
+  int type = 0;
+  socklen_t len = sizeof type;
+  if (source || getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&len) || type != SOCK_SEQPACKET) {
+    close(fd);
+    return false;
+  }
+  void* page = mmap(nullptr,sizeof(Word),PROT_READ | PROT_WRITE,MAP_SHARED | MAP_ANONYMOUS,-1,0);
+  if (page == MAP_FAILED) { close(fd); return false; }
+  source = new(page) Word(0);
+  input = fd;
+  drain();
   return true;
 }
 }  // namespace idroid::mac_hardware

@@ -11,7 +11,7 @@
 
 namespace idroid::mig {
 
-enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kAuditSession, kTaskIdentityToken, kTaskNameOnly, kTaskStats };
+enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kAuditSession, kTaskIdentityToken, kTaskNameOnly, kTaskStats, kIoInterest };
 
 // Identifies a port name as a kernel object of this process (0: not one).
 Kobj kobject(uint32_t name);
@@ -35,6 +35,7 @@ void parse(Request& rq);
 // payload when the payload is not empty).
 struct ReplySpec {
   int32_t ret = 0;
+  uint64_t interest = 0; // kernel-owned right for an IOGeneralInterest reply
   std::vector<uint32_t> ports;  // names in the caller's space
   uint32_t port_disposition = 17;  // MOVE_SEND
   const void* ool = nullptr;
@@ -56,6 +57,6 @@ struct ReplySpec {
 // Builds the reply for a kernel-object request into out (capacity cap). Returns
 // the MACH_MSG return code for the receive side (0 on success) and the reply size.
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
-               uint32_t* out_size);
+               uint32_t* out_size, uint64_t& interest);
 
 }  // namespace idroid::mig

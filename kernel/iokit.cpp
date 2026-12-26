@@ -5,6 +5,7 @@
 #include "mac_hardware.h"
 #include "mac_battery.h"
 #include "mac_link.h"
+#include "mac_wifi.h"
 #include "mac_drag.h"
 #include "mac_video.h"
 #include "iokit.h"
@@ -425,6 +426,7 @@ struct Node {
   std::vector<int> children;
   uint16_t apfs_role = 0;
   uint32_t apfs_index = 0;
+  unsigned wifi_controller = 0;
 };
 
 std::vector<Node> g_nodes;
@@ -733,8 +735,7 @@ void add_macos_network_stack() {
   g_nodes.push_back(std::move(stack));
 }
 
-// Identity of a shared host adapter only. Link changes and addresses come
-// from the live route list and configd, never from this per-process registry.
+// Keep adapter identity fixed and resolve its link status at query time.
 void add_macos_network_devices(const ifaddrs* list) {
   unsigned count=0;
   for (auto* p=list; p && count<16; p=p->ifa_next) {
@@ -771,6 +772,7 @@ void add_macos_network_devices(const ifaddrs* list) {
     Node controller;
     controller.name=std::string("host-")+name;
     controller.cls=wifi ? "IO80211Controller" : "IOEthernetController";
+    if (wifi) controller.wifi_controller=mac_wifi::unit(name);
     controller.chain={"IOEthernetController","IONetworkController","IOService","IORegistryEntry","OSObject"};
     controller.id=parent;
     controller.planes=1;
@@ -791,6 +793,7 @@ void add_macos_network_devices(const ifaddrs* list) {
                       {"BSD Name",string_property(name)},
                       {"IOInterfaceNamePrefix",string_property(std::string(name,prefix).c_str())},
                       {"IOInterfaceUnit",Value{Value::kNumber,unit,32}},
+                      {"IOInterfaceState",Value{Value::kNumber,1,32}}, // registered BSD interface
                       {"IOInterfaceType",Value{Value::kNumber,6,32}}};
     g_nodes[0].children.push_back(parent);
     g_nodes.push_back(std::move(controller));
@@ -1084,6 +1087,16 @@ bool matches(int i, const Value& m);
 // Keep a property pointer valid through serialization, even if the host
 // publishes another reading meanwhile. Never mutate the shared template.
 const Value& properties(int i, Value& snapshot) {
+  if (const auto unit=g_nodes[i].wifi_controller) {
+    // IONetworkMedium.h: Valid=1, Active=2. The radio can be on without
+    // an association. A VPN or a second adapter does not imply link down.
+    const auto s=mac_hardware::read();
+    const bool active=s.transport==1 && s.wifi!=0 && s.wifi_unit==unit;
+    if (!active && s.wifi!=0) return g_nodes[i].props;
+    snapshot=g_nodes[i].props;
+    snapshot.dict.emplace_back("IOLinkStatus",Value{Value::kNumber,active ? 3u : 1u,32});
+    return snapshot;
+  }
   if (i != g_battery) return g_nodes[i].props;
   snapshot = mac_battery::properties<Value>(mac_hardware::read());
   return snapshot;
@@ -1292,6 +1305,22 @@ uint32_t iterator_port(const std::vector<int>& items) {
 class Reader {
  public:
   explicit Reader(const Request& rq) : p_(rq.data) {}
+  // Darwin MIG c_string followed by a counted natural_t or mach_vm_address_t
+  // vector. Do not read beyond the inline request or trust its padding.
+  bool general_interest(const Request& rq, uint64_t (&refs)[8]) {
+    constexpr char type[]="IOGeneralInterest";
+    if (rq.nports!=1 || rq.size<48 || p_!=rq.body+24 || rq.size-48<12) return false;
+    const auto remain=rq.size-48;
+    if (u32() || u32()!=sizeof type) return false;
+    constexpr unsigned padded=(sizeof type+3)&~3u;
+    if (remain<12+padded || memcmp(p_,type,sizeof type)) return false;
+    p_+=padded;
+    const auto count=u32();
+    const bool wide=rq.id==2869;
+    if (count>8 || remain!=12+padded+count*(wide ? 8 : 4)) return false;
+    for (unsigned i=0;i<count;++i) refs[i]=wide ? u64() : u32();
+    return true;
+  }
   uint32_t u32() { uint32_t v; memcpy(&v, p_, 4); p_ += 4; return v; }
   uint64_t u64() { uint64_t v; memcpy(&v, p_, 8); p_ += 8; return v; }
   std::string cstr() {  // c_string[*:N]: offset, count, bytes (count includes the NUL)
@@ -2518,7 +2547,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       case 2805: case 2811: case 2812: case 2844: case 2855:
       case 2878: case 2879: case 2882: case 2888: case 2889: break;
       case 2828: case 2821: case 2862:  // No setters or hardware user client.
-      case 2850: case 2869:  // No kernel-owned IOGeneralInterest notifier yet.
         out.ret = kIOReturnUnsupported;
         return true;
       default:
@@ -2609,6 +2637,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (parse_matching(ms, &m) && (type == "IOServiceFirstPublish" || type == "IOServicePublish" ||
                                      type == "IOServiceFirstMatch" || type == "IOServiceMatched"))
         found = match_all(m);
+      if (const auto* provider=m.get("IOProviderClass"); provider &&
+          (provider->s=="IOPMPowerSource" || provider->s==mac_battery::service))
+        ILOG(kLoad,"macOS battery match pid=%d count=%zu",proc::self_pid(),found.size());
 #ifndef NDEBUG
       if (const auto* provider = m.get("IOProviderClass"); provider && provider->s == "IOMedia")
         ILOG(kLoad, "macOS media notification %.64s count=%zu", type.c_str(), found.size());
@@ -2618,6 +2649,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2850: case 2869:  // io_service_add_interest_notification(_64)
+      if (node>=0 && node==g_battery) {
+        uint64_t refs[8]{};
+        if (!rd.general_interest(rq,refs)) { out.ret=kIOReturnBadArgument; return true; }
+        out.interest=ipc::battery_interest(rq.ports[0],rq.remote,rq.kobj_data,refs);
+        if (out.interest) out.ports.push_back(0);
+        else out.ret=kIOReturnNoMemory;
+        ILOG(kLoad,"macOS battery interest pid=%d registered=%d",proc::self_pid(),int(out.interest!=0));
+        return true;
+      }
       // The notification object: nothing here changes state, so it never fires. A null
       // object reads as a failure (IORegisterForSystemPower's callers give up).
       out.ports.push_back(iterator_port({}));
@@ -2757,7 +2797,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2811: case 2878: case 2888: {  // get_properties (XML), _bin, _bin_buf(buf, bufsize)
       if (!need_node()) return true;
-      Value all = node == g_battery ? mac_battery::properties<Value>(mac_hardware::read()) : g_nodes[node].props;
+      Value all;
+      const auto& props=properties(node,all);
+      if (&props!=&all) all=props;
       if (node == g_battery && all.t != Value::kDict) { out.ret = kIOReturnNoDevice; return true; }
       if (all.t != Value::kDict) all.t = Value::kDict;
       std::vector<uint8_t> bytes;

@@ -25,7 +25,7 @@ struct LaunchReserve {
   uint64_t since;
   uint16_t mib;
   uint8_t max_exec;
-  enum class Role : uint8_t { ordinary, direct, helper, waiting_page, socket_service } role;
+  enum class Role : uint8_t { ordinary, direct, helper, waiting_page, socket_service, waiting_window } role;
   static constexpr uint64_t lifetime=12000000000ull;
   static constexpr unsigned direct_mib=320;
 
@@ -38,6 +38,14 @@ struct LaunchReserve {
   // A parked xpcproxy is already counted as a task. Start its page
   // allowance only on release, even if the queue outlived the allowance.
   static LaunchReserve parked() { return {0,0,0,Role::waiting_page}; }
+  static LaunchReserve queued_window(uint64_t now) { return {now,0,0,Role::waiting_window}; }
+  bool waiting_window() const { return role==Role::waiting_window; }
+  template<class P,size_t N>
+  static bool window_busy(const P (&table)[N]) {
+    for (const auto& p:table)
+      if (p.used && !p.exited && p.launch_reserve.waiting_window()) return true;
+    return false;
+  }
   static LaunchReserve agent(uint64_t now,uint16_t cost,bool proxy) {
     return {now,cost,uint8_t(proxy),Role::ordinary};
   }

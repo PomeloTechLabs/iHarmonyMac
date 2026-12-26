@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include "mac_pressure.h"
+#include "mac_host_devices.h"
 #include "mac_boot.h"
 #include "mac_reclaim.h"
 #include "mac_drag.h"
@@ -292,6 +293,23 @@ struct Task {
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
 };
 
+// OSNotificationHeader64 followed by IOServiceInterestContent64, packed
+// as in XNU and iDroid's battery service. Only the registrar supplies refs.
+struct __attribute__((packed)) BatteryEvent {
+  uint32_t size, type;
+  uint64_t refs[8];
+  uint32_t message;
+  uint64_t argument;
+};
+static_assert(sizeof(BatteryEvent)==84);
+struct BatteryInterest {
+  RegisteredPort notifier, wake, service;
+  BatteryEvent event;
+  Msg* queued;
+  uint32_t state;
+  bool active;
+};
+
 struct Ipc {
   shm::Lock lock;
   // Only the original process owns the pressure channel. Interactive
@@ -307,6 +325,7 @@ struct Ipc {
   uint64_t next_task_serial;
   uint32_t host_port, host_priv_port, clock_port;
   RegisteredPort host_special[64];  // host special ports set by launchd
+  BatteryInterest batteries[16];
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
@@ -779,6 +798,7 @@ bool handle_object(mig::Kobj k) {
   if (k==mig::Kobj::kFileport) return true;
 #endif
   return k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
+         k == mig::Kobj::kIoInterest ||
          k == mig::Kobj::kIoMain || k == mig::Kobj::kMemEntry || k == mig::Kobj::kIoSurface ||
          k == mig::Kobj::kVoucher || k == mig::Kobj::kAuditSession || k == mig::Kobj::kTaskIdentityToken ||
          k == mig::Kobj::kTaskStats;
@@ -829,8 +849,21 @@ void release_right(uint32_t id, uint8_t right) {
   else if (right == R_SEND_ONCE) notify_send_once(id);
 }
 
+// A queued notification carries a weak reference until copyout. Holding
+// a send right here would prevent the last client release from cancelling it.
+static BatteryInterest* take_battery_event(const Msg* m) {
+  if (!m->lifecycle_notice || m->id!=53 || !m->reply_port || m->reply_right) return nullptr;
+  const auto id=carried_port(m->reply_port,m->reply_incarnation);
+  if (id==kDead || g->ports[id].kobj!=mig::Kobj::kIoInterest) return nullptr;
+  auto& b=g->batteries[g->ports[id].kobj_data];
+  if (b.queued!=m) return nullptr;
+  b.queued=nullptr;
+  return &b;
+}
+
 void destroy_msg(Msg* m) {
   if (!m) return;
+  take_battery_event(m);
   release_right(carried_port(m->reply_port, m->reply_incarnation), m->reply_right);
   for (uint32_t i = 0; i < m->ndesc; ++i) {
     Desc& d = m->descs[i];
@@ -972,6 +1005,27 @@ void kill_port(uint32_t id, bool wake_self) {
   }
   p.alive = false;
   p.recv_task = -1;
+  if (p.kind==Kind::kKobj && p.kobj==mig::Kobj::kIoInterest) {
+    auto& b=g->batteries[p.kobj_data];
+    if (const auto dest=b.wake.live(g->ports)) {
+      auto& target=g->ports[dest];
+      // Remove at most one unread callback, leaving unrelated messages in place.
+      if (b.queued) {
+        Msg* prev=nullptr;
+        for (auto* msg=target.head;msg;prev=msg,msg=msg->next) {
+          if (msg!=b.queued) continue;
+          (prev ? prev->next : target.head)=msg->next;
+          if (target.tail==msg) target.tail=prev;
+          --target.count;
+          destroy_msg(msg);
+          break;
+        }
+      }
+      drop_send(dest);
+    }
+    if (const auto service=b.service.live(g->ports)) drop_send(service);
+    b={};
+  }
   if (p.kind == Kind::kKobj && p.kobj == mig::Kobj::kIoIterator) {
     shm::free(p.io_items);
     p.io_items = nullptr;
@@ -1575,6 +1629,10 @@ struct CopyoutMeta {
 CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   CopyoutMeta meta{};
   meta.size = msg_size(m);
+  if (take_battery_event(m)) {
+    ++g->ports[m->reply_port].srights;
+    m->reply_right=R_SEND;
+  }
   meta.reply_name = insert(carried_port(m->reply_port, m->reply_incarnation), m->reply_right);
   m->reply_port = 0;
   Port& dp = g->ports[dest_id];
@@ -1586,7 +1644,11 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
     for (uint32_t i = 0; i < m->ndesc; ++i) {
       Desc& d = m->descs[i];
       if (d.type == 0 || d.type == 4) {
-        d.port = insert(carried_port(d.port, d.incarnation), d.right);
+        const auto live=carried_port(d.port,d.incarnation);
+        if (live && live!=kDead && g->ports[live].kind==Kind::kKobj &&
+            g->ports[live].kobj==mig::Kobj::kIoInterest)
+          g->batteries[g->ports[live].kobj_data].active=true;
+        d.port = insert(live,d.right);
       } else if (d.type == 2) {
         for (uint32_t k = 0; k < d.count; ++k)
           d.ports[k] = insert(carried_port(d.ports[k], d.versions()[k]), d.rights[k]);
@@ -2118,6 +2180,43 @@ pressure::HostSample memory_snapshot() {
   return size>0 ? pressure::HostSample::parse(text) : pressure::HostSample{};
 }
 
+static uint32_t battery_state() {
+  return uint32_t(mac_hardware::encode(mac_hardware::read(),1)&1023);
+}
+
+// One watcher for the session. Sample outside the IPC lock. Never share
+// client callback pointers with another port or run guest code here.
+static void poll_battery(uint32_t state) {
+  IpcHold hold;
+  for (auto& b:g->batteries) {
+    if (!b.active || b.state==state) continue;
+    const auto id=b.notifier.live(g->ports), dest=b.wake.live(g->ports), service=b.service.live(g->ports);
+    if (!id || !dest || !service) continue;
+    b.state=state;
+    if (b.queued) continue; // client re-reads the current gauge
+    auto* m=message_storage(12+sizeof b.event,1);
+    m->lifecycle_notice=true;
+    m->id=53;
+    m->dest_right=R_SEND;
+    m->bits=0x80000000u;
+    m->reply_port=id;
+    m->reply_incarnation=b.notifier.incarnation;
+    m->ndesc=1;
+    m->body_len=sizeof b.event;
+    if (!m->packed) {
+      m->descs=shm::make<Desc>();
+      m->body=static_cast<uint8_t*>(shm::alloc(sizeof b.event));
+    }
+    m->descs[0].port=service;
+    m->descs[0].incarnation=b.service.incarnation;
+    m->descs[0].right=R_SEND;
+    ++g->ports[service].srights;
+    memcpy(m->body,&b.event,sizeof b.event);
+    b.queued=m;
+    enqueue(dest,m);
+  }
+}
+
 // Only the initial native child reads the dedicated session channel.
 // Subscribers use their existing Mach watch thread, outside the IPC lock.
 void* pressure_main(void*) {
@@ -2186,6 +2285,10 @@ void* pressure_main(void*) {
     if (tick) owner=proc::sample_service_memory(footprint,adaptive);
     if (!measured_pressure) footprint={};
 #endif
+    if (tick && mac_hardware::source) {
+      mac_hardware::drain();
+      poll_battery(battery_state());
+    }
     if (tick && !host_normal) {
       if (++sustained_ticks%4==0) (void)shm::trim_idle();
       continue;
@@ -2305,7 +2408,7 @@ void* pressure_main(void*) {
             warned=true;
           }
         }
-        if (!level && probe && local.sample(i,task.identity,anon,&level)) {
+        if (!level && probe && local.sample(i,task.identity,anon,&level,probe->idle_service)) {
           ++growth;
           if (level==pressure::critical) escalated=task.pid;
           if (anon>largest) { largest=anon; largest_pid=task.pid; }
@@ -2825,6 +2928,7 @@ int task_create_for_spawn(int32_t pid, int parent, unsigned* inherited_mask) {
 void become_task(int t) {
   // In a new process (after fork): this process is task t; helper threads restart.
   g_task = t;
+  mac_hardware::after_fork();
   if (pressure_input >= 0) {
     close(pressure_input);
     pressure_input = -1;
@@ -3413,7 +3517,7 @@ int fileport_take(uint32_t name) {
 #endif
 
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
-  if (kind == mig::Kobj::kIoIterator ||
+  if (kind == mig::Kobj::kIoIterator || kind == mig::Kobj::kIoInterest ||
       (kind == mig::Kobj::kIoConnect && !(data & gpu::kEventPortTag))) return 0;
   IpcHold h;
   uint32_t id = kind == mig::Kobj::kTaskStats ? try_alloc_port(Kind::kKobj) : alloc_port(Kind::kKobj);
@@ -3458,6 +3562,36 @@ bool io_client_alive(uint64_t token) {
   return p.used && p.alive && p.kind == Kind::kKobj &&
          p.kobj == mig::Kobj::kIoConnect && p.kobj_data == token &&
          p.io_owner == g->tasks[g_task].identity;
+}
+
+uint64_t battery_interest(uint32_t wake, uint32_t service, uint64_t node, const uint64_t (&refs)[8]) {
+  const auto state=battery_state();
+  IpcHold hold;
+  auto* w=entry(wake);
+  auto* s=entry(service);
+  if (!w || w->dead_urefs || (!w->recv && !w->send_urefs) ||
+      g->ports[w->port].kind!=Kind::kNormal || !s || s->dead_urefs || !s->send_urefs) return 0;
+  const auto& source=g->ports[s->port];
+  if (source.kind!=Kind::kKobj || source.kobj!=mig::Kobj::kIoObject || source.kobj_data!=node) return 0;
+  for (auto& b:g->batteries) {
+    if (b.notifier.id) continue;
+    const auto id=try_alloc_port(Kind::kKobj);
+    if (!id) break;
+    auto& p=g->ports[id];
+    p.kobj=mig::Kobj::kIoInterest;
+    p.kobj_data=&b-g->batteries;
+    p.srights=1;
+    ++g->ports[w->port].srights;
+    ++g->ports[s->port].srights;
+    b.notifier={id,p.incarnation};
+    b.wake={w->port,port_version(w->port)};
+    b.service={s->port,port_version(s->port)};
+    b.event={12,160,{},0xe0024100,0}; // kIOPMMessageBatteryStatusHasChanged
+    memcpy(b.event.refs,refs,sizeof refs);
+    b.state=state;
+    return (uint64_t(p.incarnation)<<32)|id;
+  }
+  return 0;
 }
 
 // Copy the immutable result before taking the IPC lock. No private
@@ -4101,6 +4235,33 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   return result;
 }
 
+// Transfer a single kernel-owned send right. Do not create a temporary
+// name in the caller's space. Cancellation also covers a failed reply.
+static uint64_t send_interest(uint64_t token,uint32_t dest,uint32_t disp,uint32_t msgid) {
+  IpcHold hold;
+  const uint32_t id=uint32_t(token);
+  if (!id || id>=kMaxPorts || carried_port(id,uint32_t(token>>32))!=id ||
+      g->ports[id].kobj!=mig::Kobj::kIoInterest) return MACH_SEND_INVALID_DEST;
+  uint32_t target=0;
+  uint8_t right=R_NONE;
+  if (!dest || (disp!=17 && disp!=18 && disp!=19 && disp!=20 && disp!=21) ||
+      !copyin(dest,disp,&target,&right) || !target || target==kDead) {
+    drop_send(id);
+    return MACH_SEND_INVALID_DEST;
+  }
+  auto* m=message_storage(12,1);
+  if (!m->packed) m->descs=shm::make<Desc>();
+  m->id=msgid;
+  m->bits=0x80000000u;
+  m->ndesc=1;
+  m->descs[0].port=id;
+  m->descs[0].right=R_SEND;
+  m->descs[0].incarnation=port_version(id);
+  bind_destination(m,right);
+  enqueue(target,m);
+  return MACH_MSG_SUCCESS;
+}
+
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
 #if defined(__OHOS__) && !defined(NDEBUG)
   WorkerCall call{};
@@ -4231,11 +4392,13 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       mig::parse(rq);
       uint8_t reply[4096];
       uint32_t rsize = 0;
-      mig::serve(c, kind, rq, reply, sizeof reply, &rsize);
+      uint64_t interest=0;
+      mig::serve(c, kind, rq, reply, sizeof reply, &rsize,interest);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
       uint32_t local_disp = (a.bits >> 8) & 0x1F;
-      if (a.local && rsize) {
-        uint64_t r = kernel_send(a.local, local_disp, reply, rsize);
+      if ((a.local && rsize) || interest) {
+        uint64_t r = interest ? send_interest(interest,rsize==40 ? a.local : 0,local_disp,a.id+100) :
+                                kernel_send(a.local, local_disp, reply, rsize);
         if (r) {
           logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
           return 0x10000009;  // MACH_SEND_INVALID_REPLY

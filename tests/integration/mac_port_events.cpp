@@ -40,7 +40,7 @@ int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { std::abort(); }
 }
 namespace mig {
 void parse(Request&) { std::abort(); }
-uint64_t serve(trap::Ctx&, Kobj, const Request&, uint8_t*, uint32_t, uint32_t*) { std::abort(); }
+uint64_t serve(trap::Ctx&, Kobj, const Request&, uint8_t*, uint32_t, uint32_t*, uint64_t&) { std::abort(); }
 }
 }
 
@@ -428,6 +428,45 @@ void descriptor_bodies() {
   }
 }
 
+void battery_events() {
+  const auto service=ipc::kobject_port(mig::Kobj::kIoObject,19);
+  const auto wake=port(), reply=port();
+  const uint64_t refs[8]={42,0x123456789abcdef0ull,7};
+  CHECK(!ipc::battery_interest(wake,service,20,refs));
+  CHECK(!ipc::battery_interest(port(4),service,19,refs));
+  for (unsigned i=0;i<32;++i) {
+    const auto token=ipc::battery_interest(wake,service,19,refs);
+    CHECK(token && ipc::send_interest(token,0,21,2969)==ipc::MACH_SEND_INVALID_DEST);
+  }
+  const auto token=ipc::battery_interest(wake,service,19,refs);
+  CHECK(token && !ipc::send_interest(token,reply,21,2969));
+  ipc::poll_battery(50);
+  Read(wake).empty(); // no callback before the client receives the registration
+  const Read registered(reply);
+  CHECK(!registered.result && registered.event.size==40 && registered.buf[5]==2969);
+  const auto interest=registered.buf[7];
+  CHECK(ipc::kobject_of(interest)==mig::Kobj::kIoInterest);
+  ipc::poll_battery(50);
+  ipc::poll_battery(51);
+  const Read changed(wake);
+  CHECK(!changed.result && changed.event.size==124 && !changed.event.more);
+  CHECK(changed.buf[2]==interest && changed.buf[5]==53 && changed.buf[6]==1 && changed.buf[7]==service);
+  CHECK(changed.buf[10]==12 && changed.buf[11]==160 && !std::memcmp(&changed.buf[12],refs,sizeof refs));
+  CHECK(changed.buf[28]==0xe0024100u && !changed.buf[29] && !changed.buf[30]);
+  CHECK(!ipc::port_deallocate(interest) && !ipc::port_deallocate(service));
+  ipc::poll_battery(51);
+  Read(wake).empty();
+  send_message(wake,70);
+  ipc::poll_battery(52);
+  send_message(wake,71);
+  CHECK(!ipc::port_deallocate(interest));
+  Read(wake).success(wake,70,true);
+  Read(wake).success(wake,71,false);
+  ipc::poll_battery(53);
+  Read(wake).empty();
+  CHECK(!ipc::port_deallocate(service));
+}
+
 void payload_boundaries() {
   const uint32_t p=port();
   for (unsigned len : {0u,4u,8u,16u,20u,24u,28u,48u,52u,64u,112u,128u,152u,156u,
@@ -457,6 +496,7 @@ void payload_boundaries() {
 int main() {
   idroid::shm::init();
   idroid::ipc::init(25);
+  battery_events();
   direct_and_invalid();
   sizes_and_sets();
   std::puts("PASS direct, invalid, empty, dead, FIFO, short buffers, ordinary mach_msg, multiple sets and member movement");

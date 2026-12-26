@@ -156,6 +156,15 @@ int main() {
   assert(log.take().ends_with("guest launch deferred page=1 live=176 measured=176 KiB=5191036 pendingKiB=0 spareMiB=640\n"));
   log.guest("macOS launch deferred page=0 live=167 measured=167 KiB=3702280 pendingKiB=60000 spareMiB=640 paced=1 private");
   assert(log.take().ends_with("guest launch deferred page=0 live=167 measured=167 KiB=3702280 pendingKiB=60000 spareMiB=640 paced=1\n"));
+  log.guest("macOS window queued pid=21 /Users/private");
+  assert(log.take().ends_with("guest window queued pid=21\n"));
+  log.guest("macOS window resumed pid=21 waited_ms=8033 private");
+  assert(log.take().ends_with("guest window resumed pid=21 waited_ms=8033\n"));
+  log.guest("macOS window expired pid=22 private");
+  assert(log.take().ends_with("guest window expired pid=22\n"));
+  log.guest("macOS window expired pid=1");
+  log.guest("macOS window resumed pid=21 waited_ms=14000");
+  assert(log.take().empty());
   log.guest("macOS cache trim active=1 paced=0 live=168 measured=168 privateMiB=3598 pendingMiB=0 availMiB=5949 freeMiB=465 volatileKiB=608 private");
   log.guest("macOS cache trim active=0 paced=1 live=168 measured=168 privateMiB=3598 pendingMiB=0 availMiB=5949 freeMiB=465 volatileKiB=608");
   assert(log.take().ends_with("guest cache trim active=1 paced=0 live=168 measured=168 privateMiB=3598 pendingMiB=0 availMiB=5949 freeMiB=465 volatileKiB=608\n"));

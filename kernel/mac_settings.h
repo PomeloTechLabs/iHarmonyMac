@@ -153,7 +153,7 @@ struct SettingsDiscovery {
   template<class Process, size_t N, class Demand, class Clients, class Usage>
   bool defer(const SettingsPanes& catalog, const char* label, const Process (&table)[N],
              const Demand& demand, const Clients& clients, int32_t pid, uint64_t now,
-             const Usage& usage) {
+             const Usage& usage,bool preserve_window=false) {
     if (pid<=1 || pid<owner || !now || !label) return false;
     size_t i=0;
     while (i<catalog.count && label!=catalog.labels[i].data()) ++i;
@@ -178,7 +178,7 @@ struct SettingsDiscovery {
       if (delayed>=6 || clients.pane_owner!=pid || pane.pid<=1 || size_t(pane.slot)>=N ||
           pane.time<launch.time ||
           now<pane.time || !usage.live || usage.measured>usage.live ||
-          usage.measured*5<usage.live*4 || usage.kib<(4096ull<<10)) return false;
+          usage.measured*5<usage.live*4 || (!preserve_window && usage.kib<(4096ull<<10))) return false;
       const auto& previous=table[pane.slot];
       if (!previous.used || previous.exited || previous.pid!=pane.pid ||
           previous.host_pid<=0 || !previous.start_ticks || previous.cred.euid!=app.cred.euid ||

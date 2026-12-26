@@ -55,7 +55,8 @@ export class MacJournal {
     try {
       const events = takeDiagnosticLog();
       MacJournal.queue(events);
-      if (s.running && s.stageIndex === 4 && events.includes(' guest launch deferred page=')) {
+      if (s.running && s.stageIndex === 4 &&
+        (events.includes(' guest launch deferred page=') || events.includes(' guest window expired pid='))) {
         AppStorage.setOrCreate('macLaunchDeferredAt', Date.now());
       }
     } catch (_) { MacJournal.lost++; }

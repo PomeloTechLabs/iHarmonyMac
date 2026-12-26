@@ -7,6 +7,16 @@ const ui = new URL('../../harmony/entry/src/main/', import.meta.url)
 const staged = ui
 const path = new URL('ets/pages/PanelConnection.ets', ui)
 assert.match(readFileSync(new URL('ets/runtime/MacStorage.ets', ui), 'utf8'), /TECH_PREVIEW: boolean = true/)
+{
+  const launcher = readFileSync(new URL('ets/components/MacLauncher.ets', ui), 'utf8')
+  const source = launcher.slice(launcher.indexOf('function launcherSubtitle('), launcher.indexOf('@Component'))
+  const subtitle = new Function('TECH_PREVIEW', 'bundleManager', stripTypeScriptTypes(source) + 'return launcherSubtitle()')
+  const manager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ versionName: '2.3.4' }) }
+  assert.equal(subtitle(true, manager), '鸿蒙桌面 · 2.3.4')
+  assert.equal(subtitle(false, manager), '桌面兼容环境')
+  manager.getBundleInfoForSelfSync = () => { throw new Error('bundle unavailable') }
+  assert.equal(subtitle(true, manager), '鸿蒙桌面')
+}
 // Import progress must outlive the image page. Exercise the launcher's real
 // timer and completion logic with a fake native status and no window calls.
 {

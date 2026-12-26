@@ -52,13 +52,65 @@ static void network() {
   const auto& props = g_nodes[wireless.front()].props;
   assert(props.get("IOInterfaceNamePrefix")->s == "wlan");
   assert(props.get("IOInterfaceUnit")->num == 0 && props.get("IOInterfaceType")->num == 6);
+  assert(props.get("IOInterfaceState")->num==1);
   assert(!props.get("IOMACAddress") && !props.get("SSID"));
   round_trip(props);
+}
+
+static void interest_requests() {
+  for (unsigned id : {2850u,2869u}) {
+    mig::ReplySpec bytes;
+    bytes.payload.resize(24);  // body, port descriptor and NDR
+    bytes.cstr("IOGeneralInterest",sizeof "IOGeneralInterest");
+    const auto count_offset=bytes.payload.size();
+    bytes.u32(2);
+    bytes.u32(7);
+    if (id==2869) bytes.u32(1);
+    bytes.u32(99);
+    if (id==2869) bytes.u32(0);
+    mig::Request rq{};
+    rq.id=id;
+    rq.body=bytes.payload.data();
+    rq.data=rq.body+24;
+    rq.nports=1;
+    rq.size=24+bytes.payload.size();
+    uint64_t refs[8]{};
+    assert(Reader(rq).general_interest(rq,refs));
+    assert(refs[0]==(id==2869 ? 0x100000007ull : 7) && refs[1]==99 && refs[2]==0);
+    --rq.size;
+    assert(!Reader(rq).general_interest(rq,refs));
+    ++rq.size;
+    rq.nports=0;
+    assert(!Reader(rq).general_interest(rq,refs));
+    rq.nports=1;
+    bytes.payload[count_offset]=9;
+    assert(!Reader(rq).general_interest(rq,refs));
+    bytes.payload[count_offset]=2;
+    bytes.payload[32]='X';
+    assert(!Reader(rq).general_interest(rq,refs));
+  }
 }
 
 static void battery() {
   mac_hardware::Publisher host;
   assert(mac_hardware::attach(host.start()));
+  const auto iface=match_all(parsed("<dict><key>IOBSDName</key><string>wlan0</string></dict>")).at(0);
+  const int controller=g_nodes[iface].parent;
+  const auto status=[&]() {
+    mac_hardware::drain();
+    Value snapshot;
+    const auto* value=properties(controller,snapshot).get("IOLinkStatus");
+    return value ? int(value->num) : -1;
+  };
+  assert(status()==-1);
+  host.publish({-1,false,false,false,1,-1,1,0,1});
+  assert(status()==3);
+  host.publish({-1,false,false,false,1,-1,1,0,2});
+  assert(status()==-1);
+  host.publish({-1,false,false,false,1,-1,4,0,0});
+  assert(status()==-1);
+  host.publish({-1,false,false,false,0});
+  assert(status()==1);
   g_battery = mac_battery::prepare(g_nodes);
   assert(g_battery > 0);
   const auto power = parsed("<dict><key>IOProviderClass</key><string>IOPMPowerSource</string></dict>");
@@ -70,11 +122,13 @@ static void battery() {
   constexpr char path[] = "IOPower:/IOPowerConnection/AppleSmartBattery";
   assert(match_all(power).empty() && from_path(path) == -1 && from_path(service) == -1);
   host.publish({38, true, true, false});
+  mac_hardware::drain();
   assert(match_all(power) == std::vector<int>{g_battery} && match_all(charging) == match_all(power));
   assert(from_path(path) == g_battery && from_path(service) == g_battery);
   Value first, second;
   const auto& snapshot = properties(g_battery, first);
   host.publish({67, false, false, false});
+  mac_hardware::drain();
   assert(match_all(charging).empty() && match_all(power) == std::vector<int>{g_battery});
   const auto& next = properties(g_battery, second);
   assert(next.get("CurrentCapacity")->num == 67 && !next.get("IsCharging")->b);
@@ -85,6 +139,7 @@ static void battery() {
   round_trip(snapshot);
   round_trip(next);
   host.disconnect();
+  mac_hardware::drain();
   assert(match_all(power).empty() && from_path(path) == -1 && from_path(service) == -1);
   assert(properties(g_battery, second).t == Value::kNone);
 }
@@ -97,5 +152,6 @@ int main() {
   root.cls = "IORegistryEntry";
   root.planes = 3;
   network();
+  interest_requests();
   battery();
 }

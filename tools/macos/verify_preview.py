@@ -33,7 +33,11 @@ def audit_zip(z):
 HELPERS = ("mine-desktop-backdrop", "mine-web-start")
 UPGRADE_FILES = HELPERS + ("mine-speaker", "mine-speaker.plist")
 STORE_BUNDLES = ("com.pomelotech.hsm", "com.pomelotech.iharmonymac")
-RELEASE_CODES = {"0.1.3": 103, "0.1.4": 104, "0.1.5": 105, "0.1.6": 106, "0.1.7": 107, "0.1.8": 108, "0.1.9": 109, "0.1.10": 110, "0.1.11": 111, "0.1.12": 112, "0.1.13": 113, "0.1.14": 114, "1.0.4": 115, "1.0.5": 100000005}
+RELEASE_CODES = {
+    "0.1.3": 103, "0.1.4": 104, "0.1.5": 105, "0.1.6": 106, "0.1.7": 107, "0.1.8": 108,
+    "0.1.9": 109, "0.1.10": 110, "0.1.11": 111, "0.1.12": 112, "0.1.13": 113, "0.1.14": 114,
+    "1.0.4": 115, "1.0.5": 100000005, "1.0.6": 100000006,
+}
 
 
 def audit_unsigned_preview(z):
