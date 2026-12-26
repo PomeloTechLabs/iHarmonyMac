@@ -344,6 +344,16 @@ class Events {
       const auto physical=field(line,"physicalKiB="), guest=field(line," guestKiB=");
       if (guest>0 && guest<=physical)
         record("memory view physicalKiB=%d guestKiB=%d",physical,guest);
+    } else if (line.starts_with("macOS cache trim active=")) {
+      const int active=field(line," active="), paced=field(line," paced=");
+      const int live=field(line," live="), measured=field(line," measured=");
+      const int mem=field(line," privateMiB="), pending=field(line," pendingMiB=");
+      const int avail=field(line," availMiB="), free=field(line," freeMiB="), advised=field(line," volatileKiB=");
+      if (unsigned(active)<=1 && unsigned(paced)<=unsigned(active) && unsigned(live)<=desktop_slots &&
+          unsigned(measured)<=unsigned(live) && unsigned(mem)<=1048576 && unsigned(pending)<=desktop_slots*320 &&
+          unsigned(avail)<=1048576 && unsigned(free)<=unsigned(avail) && advised>=0)
+        record("guest cache trim active=%d paced=%d live=%d measured=%d privateMiB=%d pendingMiB=%d availMiB=%d freeMiB=%d volatileKiB=%d",
+               active,paced,live,measured,mem,pending,avail,free,advised);
     } else if (line.starts_with("macOS resident samples fresh=")) {
       const auto fresh=field(line," fresh="), reused=field(line," reused=");
       const auto missing=field(line," missing="), notices=field(line," notices=");
@@ -367,7 +377,7 @@ class Events {
       const int subscribed=field(line," subscribed="), warned=field(line," warned=");
       if (pid>1 && sole>=128*1024 && sole<=active && active<=surface_limit_kib &&
           unsigned(subscribed)<=1 && unsigned(warned)<=unsigned(subscribed) &&
-          (!warned || active>=384*1024))
+          (!warned || active>=384*1024 || (sole>=224*1024 && sole>=active-active/4)))
         record("surface pressure pid=%d soleKiB=%d activeKiB=%d subscribed=%d warned=%d",
                pid,sole,active,subscribed,warned);
     } else if (line.starts_with("macOS surface owners slots=")) {
@@ -401,10 +411,12 @@ class Events {
     } else if (line.starts_with("macOS launch deferred page=")) {
       const int page=field(line," page="), live=field(line," live="), measured=field(line," measured=");
       const int raw=field(line," KiB="), pending=field(line," pendingKiB="), spare=field(line," spareMiB=");
-      if (unsigned(page)<=1 && live>=(page ? 176 : 184) && live<=desktop_slots && measured>=0 && measured<=live &&
+      const bool paced=field(line," paced=")==1;
+      if (unsigned(page)<=1 && live>0 && live<=desktop_slots && measured>=0 && measured<=live &&
+          (paced ? measured*5>=live*4 && raw>=(3072+20*(live-measured))*1024 : live>=(page ? 176 : 184)) &&
           raw>0 && pending>=0 && unsigned(spare)<=640)
-        record("guest launch deferred page=%d live=%d measured=%d KiB=%d pendingKiB=%d spareMiB=%d",
-               page,live,measured,raw,pending,spare);
+        record("guest launch deferred page=%d live=%d measured=%d KiB=%d pendingKiB=%d spareMiB=%d%s",
+               page,live,measured,raw,pending,spare,paced ? " paced=1" : "");
     } else if (line.starts_with("macOS family budget slotOk=")) {
       const int ok=field(line," slotOk="), focused=field(line," focused="), room=field(line," uiRoom=");
       const int raw=field(line," KiB="), pending=field(line," pendingKiB="), paired=field(line," paired=");

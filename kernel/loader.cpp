@@ -10,6 +10,7 @@
 #endif
 #include "mac_tlv.h"
 #include "mac_cache_data.h"
+#include "mac_snapshot.h"
 #include "mac_pressure.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -116,7 +117,7 @@ WrMap g_wr_maps[kMaxWrMaps];
 int g_nwr_maps = 0;
 
 // The launch process and its fork descendants use the same hardware PAC
-// keys and fixed guest addresses. Take a single pristine, sealed snapshot
+// keys and fixed guest addresses. Take a single pristine, read-only snapshot
 // before entering dyld. MAP_PRIVATE gives each exec independent dirty pages.
 int g_pac_snapshot = -1;
 uint64_t g_snapshot_ino = 0;
@@ -147,15 +148,7 @@ size_t fill_snapshot(uint8_t* dst, const uint8_t* src, size_t len) {
   return skipped;
 }
 
-void build_snapshot() {
-  if (g_native_root.empty() || !g_nwr_maps) return;
-  uint64_t size = 0;
-  for (int i = 0; i < g_nwr_maps; ++i) {
-    auto& m = g_wr_maps[i];
-    if (m.init_prot & ~3u) return;
-    m.snapshot_offset = size;
-    size += m.size;
-  }
+void build_memory_snapshot(uint64_t size) {
   int fd = int(syscall(SYS_memfd_create, "mine-native-cache", 3 /* CLOEXEC | ALLOW_SEALING */));
   if (fd < 0 || ftruncate(fd, off_t(size))) {
     ILOG(kLoad, "native PAC snapshot unavailable errno %d", errno);
@@ -186,8 +179,36 @@ void build_snapshot() {
   if (sealed == 0) g_pac_snapshot = fcntl(fd, F_DUPFD_CLOEXEC, 1024);
   if (g_pac_snapshot < 0) ILOG(kLoad, "native PAC snapshot seal=%d errno=%d", sealed, errno);
   close(fd);
+}
+
+void build_snapshot() {
+  if (g_native_root.empty() || !g_nwr_maps) return;
+  uint64_t size = 0;
+  for (int i = 0; i < g_nwr_maps; ++i) {
+    auto& m = g_wr_maps[i];
+    if ((m.init_prot & ~3u) || m.size>UINT64_MAX-size) return;
+    m.snapshot_offset = size;
+    size += m.size;
+  }
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+  const char* enabled=getenv("MINE_TEST_FILE_SNAPSHOT");
+  if (g_macos && getenv("MINE_TEST_VIRTUAL_DISPLAY") && enabled && !strcmp(enabled,"1")) {
+    cache_data::FileSnapshot file;
+    uint64_t skipped=0;
+    bool ok=file.create(path::shm_dir(),size);
+    for (int i=0;ok && i<g_nwr_maps;++i) {
+      const auto& m=g_wr_maps[i];
+      ok=file.append(reinterpret_cast<const uint8_t*>(m.addr),m.snapshot_offset,m.size,skipped);
+    }
+    if (ok) g_pac_snapshot=file.finish();
+    ILOG(kLoad,"macOS desktop snapshot file=%d sizeKiB=%llu sparseKiB=%llu errno=%d",
+         int(g_pac_snapshot>=0),(unsigned long long)(size>>10),(unsigned long long)(skipped>>10),
+         g_pac_snapshot>=0 ? 0 : errno);
+  }
+#endif
+  if (g_pac_snapshot<0) build_memory_snapshot(size);
   if (restore_snapshot()) {
-    ILOG(kLoad, "native PAC snapshot sealed %llu bytes", (unsigned long long)size);
+    ILOG(kLoad, "native PAC snapshot ready %llu bytes", (unsigned long long)size);
     // Some OHOS devices do not return stat information for a memfd.
     // Record the kernel's identity for our just-mapped private snapshot
     // before any guest code runs. Compare subsequent VMAs in the same namespace.
@@ -1059,7 +1080,7 @@ void* account_cache_view(void*) {
   return nullptr;
 }
 #endif
-// A private mapping of our sealed snapshot already supplies copy-on-write.
+// A private mapping of our read-only snapshot already supplies copy-on-write.
 // Check the backing object as well as the range and offset. Paths alone
 // cannot distinguish two memfds bearing the same name.
 bool snapshot_mapping(uint64_t addr, uint64_t bytes, uint64_t offset,
@@ -1469,7 +1490,8 @@ void map_shared_cache(const char* guest_dir) {
 #endif
   release_inputs=g_macos && getenv("MINE_TEST_CACHE_SOURCE");
   compact_file_data=g_macos && getenv("MINE_TEST_CACHE_COMPACT");
-  long_file_data=compact_file_data && getenv("MINE_TEST_CACHE_LONG");
+  const char* long_data=getenv("MINE_TEST_CACHE_LONG");
+  long_file_data=compact_file_data && long_data && strcmp(long_data,"0");
 #endif
 #endif
   g_nknown = 0;

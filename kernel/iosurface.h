@@ -34,6 +34,14 @@ struct Props {
 
 // Creates the shared table (first process, before any fork).
 void init();
+#if !defined(NDEBUG) || (defined(__OHOS__) && defined(MINE_TECH_PREVIEW))
+struct OwnerSample {
+  int task=-1;
+  int32_t pid{};
+  uint64_t epoch{}, sole_kib{}, active_kib{};
+};
+OwnerSample pressure_owner();
+#endif
 #ifndef NDEBUG
 void report_owners();
 #endif

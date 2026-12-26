@@ -29,6 +29,36 @@ inline constexpr HostRamTier host_ram_tier(uint64_t total_kib) {
   return {0, 0, 0, 5120ull << 10, 0};
 }
 
+// Read only the first few lines of /proc/meminfo. A truncated, absent or
+// malformed MemFree must never look like a host with zero pages left.
+struct HostSample {
+  uint64_t total{}, available{}, free{};
+  bool valid_free{};
+  static HostSample parse(const char* text) {
+    auto amount=[](const char* p,uint64_t& out) {
+      while (*p==' ' || *p=='\t') ++p;
+      if (*p<'0' || *p>'9') return false;
+      uint64_t value=0;
+      while (*p>='0' && *p<='9') {
+        unsigned digit=*p++-'0';
+        if (value>(UINT64_MAX-digit)/10) return false;
+        value=value*10+digit;
+      }
+      while (*p==' ' || *p=='\t') ++p;
+      if (strncmp(p,"kB\n",3)) return false;
+      out=value;
+      return true;
+    };
+    HostSample s{};
+    const char* avail=strstr(text,"\nMemAvailable:");
+    if (strncmp(text,"MemTotal:",9) || !amount(text+9,s.total) ||
+        !avail || !amount(avail+14,s.available) || s.available>s.total) return {};
+    const char* row=strstr(text,"\nMemFree:");
+    s.valid_free=row && amount(row+9,s.free) && s.free<=s.available;
+    return s;
+  }
+};
+
 // Publish the tier as a single value, including across a host fork.
 inline std::atomic<uint64_t>& runtime_ram_kib() {
   static std::atomic<uint64_t> value{0};
@@ -103,9 +133,10 @@ struct PoolOwner {
 
 template<class Process, size_t N>
 PoolOwner pool_owner(const Process (&procs)[N], uint64_t kib, unsigned measured,
-                     unsigned live, uint64_t now) {
+                     unsigned live, uint64_t now, bool pretrim=false) {
   PoolOwner result;
-  if (!now || !live || measured*5<live*4 || kib<3800ull*1024+runtime_extra_ceiling_kib()) return result;
+  if (!now || !live || measured>live || measured*5<live*4 ||
+      kib<3800ull*1024+(pretrim ? 20ull*1024*(live-measured) : runtime_extra_ceiling_kib())) return result;
   for (const auto& app:procs) {
     if (!app.used || app.exited || !app.gui_client || app.pid<=1 ||
         app.task<0 || app.host_pid<=0) continue;
@@ -131,6 +162,12 @@ struct DesktopUsage {
   uint64_t kib{};
   unsigned measured{}, live{};
   uint64_t pending_kib{};
+  uint64_t newest_ns{};
+  uint64_t measured_kib() const {
+    if (!live || measured>live || measured*5<live*4) return 0;
+    const auto unseen=20ull*1024*(live-measured);
+    return kib>unseen ? kib-unseen : 0;
+  }
   static constexpr uint64_t launch_ceiling=host_ram_tier(0).launch_ceiling_kib;
   static void configure_for_ram(uint64_t total_kib) {
     runtime_ram_kib().store(total_kib,std::memory_order_relaxed);
@@ -254,6 +291,112 @@ struct DesktopUsage {
   }
 };
 
+// Local cache pressure is independent of the extra launch slots and
+// admission ceiling on larger machines. Require fresh ledger updates,
+// not just repeated polls of one high reading. No PID-count threshold.
+struct SessionTrim {
+  static constexpr uint64_t mib=1024, second=1000000000ull;
+  // Match the existing direct-worker allowance. A GUI launch may
+  // immediately fault in both its window and a family of XPC helpers.
+  static constexpr uint64_t gui_limit=(4096-320)*mib;
+  uint64_t stamp{}, baseline{}, since{}, start_kib{}, hold_until{}, tight_until{};
+  unsigned hot{}, cool{};
+  bool active{};
+
+  void update(const DesktopUsage& u,HostSample host,uint64_t now) {
+    const auto current=u.measured_kib();
+    if (!current || !u.newest_ns || now<u.newest_ns || now-u.newest_ns>=6*second ||
+        u.newest_ns<stamp) { *this={}; return; }
+    if (stamp==u.newest_ns) return;
+    const auto tier=host_ram_tier(host.total);
+    const bool scarce=tier.floor_kib && host.available<tier.expand_avail_kib &&
+                      host.valid_free && host.free<tier.expand_free_kib/2;
+    const bool low=tier.floor_kib && host.available<tier.floor_kib+512*mib;
+    // A busy service pool can have little package headroom even if the
+    // host has just reclaimed file pages. Do not toggle on MemFree alone.
+    const bool limited=tier.floor_kib && host.available<tier.expand_avail_kib &&
+                       u.live>=176 && current>gui_limit;
+    // A short run of growth or outstanding launch allocations can fill
+    // the remaining headroom before the next round of self reports.
+    if (!stamp || u.newest_ns-stamp>=6*second) *this={};
+    stamp=u.newest_ns;
+    if (!since || now-since>6*second || current<baseline) {
+      since=now;
+      baseline=current;
+    }
+    const bool burst=current-baseline>=192*mib || u.pending_kib>=192*mib;
+    const bool warm=limited || current>=4096*mib || (current>=3584*mib && (scarce || burst)) ||
+                    (current>=3072*mib && low);
+    if (warm) {
+      cool=0;
+      if (!hot) start_kib=current;
+      if (hot<6) ++hot;
+      if (hot>=2) active=true;
+    } else {
+      hot=0;
+      hold_until=tight_until=0;
+      if (current>=3968*mib) cool=0;
+      else if (++cool>=4) active=false;
+      return;
+    }
+    // A launchd retry can arrive ten seconds later. Re-evaluate host
+    // headroom from new samples only, never from the retry itself.
+    tight_until=active && (low || scarce || limited) && current>=3584*mib ? now+2*second : 0;
+    // After at least two seconds of trimming, briefly pace only new
+    // windows if the footprint is still rising into a tight host.
+    // A flat high reading, reservations alone and stale samples cannot
+    // renew the hold. It expires even if the pressure worker stalls.
+    if (hot>=6 && current>=start_kib+128*mib &&
+        (low || (scarce && current>=4096*mib) ||
+         (host.valid_free && host.free<512*mib && current>=4608*mib))) {
+      hold_until=now+2*second;
+      start_kib=current;
+    }
+  }
+  static bool held(uint64_t until,uint64_t now) {
+    return now && now<until && until-now<=2*second;
+  }
+  // A stable desktop can still lack the headroom to open another app.
+  // Check only new GUI jobs. Existing windows, their XPC dependencies,
+  // terminal commands and desktop services need to keep running.
+  static bool reserve_window(const DesktopUsage& u,bool tight) {
+    const auto current=u.measured_kib();
+    return tight && current>=3584*mib && (current>gui_limit || u.pending_kib>gui_limit-current);
+  }
+  // A prewarm job may also become a foreground navigation. Permit one
+  // additional, fully budgeted worker after input on a settled page.
+  // A new worker invalidates the single-page condition, and the action
+  // must postdate the existing page, so a restore click cannot qualify.
+  template<class Focus,class Workers>
+  static bool navigation(const Focus& focus,const Workers& workers,const DesktopUsage& u,
+                         uint64_t action,uint64_t now,unsigned spare) {
+    return workers.live==1 && workers.measured==1 && workers.settled==1 &&
+           workers.oldest && action>=workers.oldest && action-workers.oldest>=3*second &&
+           focus.front_pid>1 && focus.front_since && action>=focus.front_since &&
+           focus.front_seen>=focus.front_since && now>=focus.front_seen && now-focus.front_seen<=second &&
+           action>focus.admitted_at && now>=action && now-action<=12*second &&
+           u.kib<=4096*mib && !u.pending_kib &&
+           workers.largest && workers.largest<=320*mib && u.fits_launch(spare,320);
+  }
+  // The networking and GPU processes are not pages. Never delay a
+  // browser's first WebContent for a local hint. A second page in the
+  // same coalition can follow before the first publishes its footprint.
+  // After the burst window, recheck both current usage and the worker's
+  // short-lived low-headroom signal. A denial extends neither interval.
+  template<class Process,size_t N>
+  static bool overlap(const Process (&table)[N],uint64_t owner,uint64_t now,
+                      const DesktopUsage& usage,bool tight=false) {
+    const auto current=usage.measured_kib();
+    if (owner<=2 || !now || current<3584*mib) return false;
+    for (const auto& p:table) {
+      if (!p.used || p.exited || !p.content_worker || p.content_owner!=owner ||
+          !p.content_birth || now<p.content_birth) continue;
+      if (now-p.content_birth<3*second || (tight && current>=3968*mib)) return true;
+    }
+    return false;
+  }
+};
+
 struct ResidentProbe {
   unsigned slot;
   int32_t pid;
@@ -288,21 +431,22 @@ struct DesktopPressure {
   } clients[Slots]{};
   static constexpr unsigned grace=6, duration=20;
   uint32_t ticks{};
-  bool high{}, early{}, busy{}, large{}, crowded{};
+  bool high{}, early{}, busy{}, large{}, crowded{}, trimming{};
   unsigned remaining{};
   void host_event() {
-    high=busy=large=crowded=false;
+    high=busy=large=crowded=trimming=false;
     for (auto& c:clients) c={};
     remaining=0;
   }
-  void tick(unsigned used, DesktopUsage usage={}) {
+  void tick(unsigned used, DesktopUsage usage={},bool trim=false) {
     ++ticks;
     const unsigned extra=DesktopUsage::extra_slots();
     if (used>=(early ? 174u : 190u)+extra) busy=true;
     if (used<=(early ? 164u : 180u)+extra) busy=false;
     large=usage.large(large);
     crowded=usage.crowded();
-    high=busy || large;
+    trimming=trim;
+    high=busy || large || trimming;
     remaining=8;
   }
   // Slot occupancy alone says nothing about a particular task's footprint.
@@ -317,6 +461,7 @@ struct DesktopPressure {
     // One staggered, warning-only trim for long-running subscribers.
     // Do not keep requesting the same cache or disturb a new launch.
     if (crowded && !c.sent && ticks-c.first>=settled) return 32*1024;
+    if (trimming && !c.sent && ticks-c.first>=20) return 48*1024;
     return early && !c.sent && ticks-c.first>=settled ? establishedKiB : floorKiB;
   }
   // Probes are queued before tick() increments the counter. A follow-up
@@ -406,7 +551,7 @@ struct DesktopPressure {
     // Under high aggregate private-memory pressure a single
     // cache can own most of a smaller live pool. Ask it to trim at the
     // normal cadence, even if the IOSurface allocator has free space.
-    const bool concentrated=large && sole_kib>=224ull*1024 &&
+    const bool concentrated=(large || trimming) && sole_kib>=224ull*1024 &&
                             sole_kib>=active_kib-active_kib/4;
     if (index>=Slots || !identity || !ticks || sole_kib>active_kib ||
         active_kib>surface_limit_kib || (!concentrated && active_kib<384ull*1024) || sole_kib<128ull*1024)

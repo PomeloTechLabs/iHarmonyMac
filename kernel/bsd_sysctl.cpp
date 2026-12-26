@@ -16,6 +16,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "ipc.h"
 #include "mac_hardware.h"
 #include "mac_host_memory.h"
 #include "mac_reclaim.h"
@@ -197,9 +198,10 @@ const Entry kEntries[] = {
     // Synchronous reclamation for the terminal session and child programs.
     {"vm.reclaim.enabled", {0}, [] { return i32(reclaim::available(has_terminal()) ? 1 : 0); }},
     {"vfs.generic.vfsidlist", {0}, [] { return Value{T::kOpaque}; }},
+    {"kern.memorystatus_vm_pressure_level", {0}, [] { return i32(ipc::memory_pressure_level()); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
-constexpr int kCommonCount = kCount - 6;
+constexpr int kCommonCount = kCount - 7;
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
 
 const Entry* by_name(const char* n, size_t len) {

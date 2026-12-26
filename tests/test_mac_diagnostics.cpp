@@ -154,6 +154,11 @@ int main() {
   log.guest("macOS launch deferred page=0 live=183 measured=183 KiB=5191036 pendingKiB=0 spareMiB=640");
   log.guest("macOS launch deferred page=1 live=175 measured=175 KiB=5191036 pendingKiB=0 spareMiB=640");
   assert(log.take().ends_with("guest launch deferred page=1 live=176 measured=176 KiB=5191036 pendingKiB=0 spareMiB=640\n"));
+  log.guest("macOS launch deferred page=0 live=167 measured=167 KiB=3702280 pendingKiB=60000 spareMiB=640 paced=1 private");
+  assert(log.take().ends_with("guest launch deferred page=0 live=167 measured=167 KiB=3702280 pendingKiB=60000 spareMiB=640 paced=1\n"));
+  log.guest("macOS cache trim active=1 paced=0 live=168 measured=168 privateMiB=3598 pendingMiB=0 availMiB=5949 freeMiB=465 volatileKiB=608 private");
+  log.guest("macOS cache trim active=0 paced=1 live=168 measured=168 privateMiB=3598 pendingMiB=0 availMiB=5949 freeMiB=465 volatileKiB=608");
+  assert(log.take().ends_with("guest cache trim active=1 paced=0 live=168 measured=168 privateMiB=3598 pendingMiB=0 availMiB=5949 freeMiB=465 volatileKiB=608\n"));
   log.guest("macOS web sample run=2 interval=3 origin=3 private");
   log.guest("macOS web sample run=16 interval=3 origin=3");
   assert(log.take().ends_with("guest web sample run=2 interval=3 origin=3\n"));

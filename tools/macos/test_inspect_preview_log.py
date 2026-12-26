@@ -159,6 +159,17 @@ class PreviewLogTests(unittest.TestCase):
         self.assertEqual(len(second["family_budget_samples"]), 16)
         self.assertEqual(len(second["deferred_launch_samples"]), 16)
 
+    def test_cache_trim_and_short_window_hold(self):
+        first, second = summarize("""1 launch requested
+2 mono=1 guest cache trim active=1 paced=0 live=168 measured=168 privateMiB=3598 pendingMiB=0 availMiB=5949 freeMiB=465 volatileKiB=608
+3 mono=2 guest cache trim active=0 paced=1 live=168 measured=168 privateMiB=3598 pendingMiB=0 availMiB=5949 freeMiB=465 volatileKiB=608
+4 mono=3 guest launch deferred page=0 live=167 measured=167 KiB=3702280 pendingKiB=60000 spareMiB=640 paced=1
+5 mono=4 guest launch deferred page=0 live=167 measured=120 KiB=3702280 pendingKiB=60000 spareMiB=640 paced=1
+6 launch requested""".splitlines())
+        self.assertEqual([s["volatile_advised_kib"] for s in first["cache_trim_samples"]], [608])
+        self.assertEqual([s["paced"] for s in first["deferred_launch_samples"]], [True])
+        self.assertNotIn("cache_trim_samples", second)
+
     def test_cache_pressure_counts_bound_unique_observations(self):
         first, next_run = summarize("""1 launch requested
 2 mono=1 guest resident samples fresh=71 reused=16 missing=7 notices=3

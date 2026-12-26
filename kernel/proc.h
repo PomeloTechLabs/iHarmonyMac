@@ -34,7 +34,7 @@ void note_service_connect(uint64_t stamp);
 void publish_service_memory();
 void pressure_samples(pressure::ResidentProbe* probes, unsigned count);
 #endif
-pressure::PoolOwner sample_service_memory(pressure::DesktopUsage& footprint);
+pressure::PoolOwner sample_service_memory(pressure::DesktopUsage& footprint,bool pretrim);
 #endif
 int32_t group_of(int32_t pid, bool session);
 void set_controlling_tty(uint64_t inode, int device);

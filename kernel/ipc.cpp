@@ -4,6 +4,7 @@
 #include "ipc.h"
 
 #include <cstdlib>
+#include <fcntl.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <poll.h>
@@ -226,6 +227,7 @@ constexpr unsigned kExceptionTypes=14;  // arm/exception.h, including unused slo
 struct Task {
   ExceptionAction actions[kExceptionTypes];
   bool memory_listener;
+  std::atomic<uint8_t> local_pressure;
   pressure::Pending memory_pending;
   bool used;
   int32_t pid;
@@ -253,7 +255,9 @@ struct Ipc {
   shm::Lock lock;
   // Only the original process owns the pressure channel. Interactive
   // descendants need fresh state after fork, including channel loss.
-  std::atomic<uint32_t> host_memory_ok{0};
+  std::atomic<uint32_t> host_pressure{0};
+  std::atomic<bool> trim_active{false};
+  std::atomic<uint64_t> hold_until{0}, tight_until{0}, volatile_advised{0};
   std::atomic<uint32_t> owner_site;  // line of the IPC critical section on long waits
   uint32_t port_hi;             // one past highest port id ever allocated (1..kMaxPorts)
   uint32_t port_free_head;      // FIFO ring head of recycled port ids
@@ -2042,10 +2046,19 @@ ReadyHooks g_ready_hooks;
 PressureHook g_pressure_hook = nullptr;
 int pressure_input = -1;
 
+pressure::HostSample memory_snapshot() {
+  const int fd=open("/proc/meminfo",O_RDONLY|O_CLOEXEC);
+  if (fd<0) return {};
+  char text[512]{};
+  const auto size=read(fd,text,sizeof(text)-1);
+  close(fd);
+  return size>0 ? pressure::HostSample::parse(text) : pressure::HostSample{};
+}
+
 // Only the initial native child reads the dedicated session channel.
 // Subscribers use their existing Mach watch thread, outside the IPC lock.
 void* pressure_main(void*) {
-  g->host_memory_ok.store(true, std::memory_order_release);
+  g->host_pressure.store(pressure::normal, std::memory_order_release);
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
   const bool reduced = getenv("MINE_TEST_RESERVE_MEMORY") != nullptr;
   const bool budget = reduced || getenv("MINE_TEST_CACHE_PRESSURE") != nullptr;
@@ -2070,25 +2083,22 @@ void* pressure_main(void*) {
 #else
   constexpr bool ledger=false;
 #endif
+  const bool adaptive=ledger && local.early;
+  pressure::SessionTrim trim{};
   unsigned fresh=0,reused=0,missing=0,notices=0,sustained_ticks=0;
   bool host_normal=true;
   for (;;) {
     bool tick=false;
     uint8_t note=0;
     if (budget) {
-      // Keep exit processing alive during a host pressure event without
-      // generating synthetic pressure notifications or sampling services.
+      // Keep exit processing and ledger sampling alive during a host
+      // event, without generating a synthetic return to normal.
       iosurface::ClientExit::collect(true);
       pollfd input{pressure_input,POLLIN,0};
       int rc=poll(&input,1,500);
       if (rc<0 && errno==EINTR) continue;
       if (rc<0) break;
       tick=rc==0;
-      if (tick && !host_normal) {
-        // Keep periodic idle IPC trimming alive even under sustained host pressure.
-        if (++sustained_ticks % 20 == 0) (void)shm::trim_idle();
-        continue;
-      }
     }
     if (!tick) {
       ssize_t n = recv(pressure_input, &note, 1, 0);
@@ -2096,7 +2106,12 @@ void* pressure_main(void*) {
       if (n != 1) break;
       if (note != pressure::normal && note != pressure::warning && note != pressure::critical) continue;
       host_normal=note==pressure::normal;
-      g->host_memory_ok.store(host_normal, std::memory_order_release);
+      g->host_pressure.store(note, std::memory_order_release);
+      g->trim_active.store(!host_normal && adaptive,std::memory_order_release);
+      g->hold_until.store(0,std::memory_order_release);
+      g->tight_until.store(0,std::memory_order_release);
+      trim={};
+      sustained_ticks=0;
       local.host_event();
       fresh=reused=missing=notices=0;
     }
@@ -2105,8 +2120,37 @@ void* pressure_main(void*) {
     bool warned=false,subscribed=false;
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
     const bool was_large=local.large;
-    if (tick) owner=proc::sample_service_memory(footprint);
+    if (tick) owner=proc::sample_service_memory(footprint,adaptive);
     if (!measured_pressure) footprint={};
+#endif
+    if (tick && !host_normal) {
+      if (++sustained_ticks%4==0) (void)shm::trim_idle();
+      continue;
+    }
+    if (tick && adaptive) {
+      const auto host=memory_snapshot();
+      const auto now=drag_meter::nanos(CLOCK_MONOTONIC);
+      const bool was_active=trim.active;
+      const auto previous=trim.hold_until;
+      trim.update(footprint,host,now);
+      g->trim_active.store(trim.active,std::memory_order_release);
+      g->hold_until.store(trim.hold_until,std::memory_order_release);
+      g->tight_until.store(trim.tight_until,std::memory_order_release);
+      if (was_active!=trim.active || previous!=trim.hold_until ||
+          (trim.active && (local.ticks+1)%20==0)) {
+        const auto advised=g->volatile_advised.exchange(0,std::memory_order_relaxed);
+        ILOG(kLoad,"macOS cache trim active=%d paced=%d live=%u measured=%u privateMiB=%llu pendingMiB=%llu availMiB=%llu freeMiB=%llu volatileKiB=%llu",
+             int(trim.active),int(trim.held(trim.hold_until,now)),footprint.live,footprint.measured,
+             (unsigned long long)(footprint.measured_kib()>>10),(unsigned long long)(footprint.pending_kib>>10),
+             (unsigned long long)(host.available>>10),(unsigned long long)(host.free>>10),
+             (unsigned long long)(advised>>10));
+      }
+    }
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+    iosurface::OwnerSample surface{};
+    bool surface_subscriber=false,surface_warned=false;
+    if (tick && adaptive && (local.ticks+1)%local.surface_interval==0)
+      surface=iosurface::pressure_owner();
 #endif
     // Snapshot a bounded group, read outside the IPC and process locks,
     // then revalidate each creation serial before requesting a hint.
@@ -2163,7 +2207,7 @@ void* pressure_main(void*) {
       shm::Hold hold(g->lock);
       if (tick) {
         for (uint32_t i=0; i<g->task_hi; ++i) occupied+=g->tasks[i].used;
-        local.tick(occupied,footprint);
+        local.tick(occupied,footprint,trim.active);
       }
       for (uint32_t i = 0; i < g->task_hi; ++i) {
         Task& task = g->tasks[i];
@@ -2181,6 +2225,16 @@ void* pressure_main(void*) {
         }
         const unsigned anon=probe ? probe->anon : 0;
         auto level=tick ? local.take(i,task.identity,anon) : note;
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+        if (surface.task==int(i) && surface.pid==task.pid) {
+          surface_subscriber=true;
+          if (!level && local.surface_warning(i,task.identity,surface.epoch,
+                                              surface.sole_kib,surface.active_kib)) {
+            level=pressure::warning;
+            surface_warned=true;
+          }
+        }
+#endif
         if (tick && owner.task==int(i) && task.pid==owner.pid) {
           subscribed=true;
           if (!level && local.pool_warning(i,task.identity,owner)) {
@@ -2202,6 +2256,7 @@ void* pressure_main(void*) {
             follow_pid=task.pid;
           }
         }
+        task.local_pressure.store(tick ? level : pressure::normal,std::memory_order_release);
         task.memory_pending.push(level);
         task.events.fetch_add(1, std::memory_order_release);
         if (task.waiters.load(std::memory_order_relaxed)) wakes[sleeping++] = &task.events;
@@ -2210,6 +2265,12 @@ void* pressure_main(void*) {
     }
     for (unsigned i = 0; i < sleeping; ++i) shm::futex_wake_all(wakes[i]);
     if (tick) {
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+      if (surface.sole_kib>=128*1024 && (surface_warned || local.ticks%40==0))
+        ILOG(kLoad,"macOS surface pressure guestPid=%d soleKiB=%llu activeKiB=%llu subscribed=%d warned=%d",
+             surface.pid,(unsigned long long)surface.sole_kib,(unsigned long long)surface.active_kib,
+             surface_subscriber,surface_warned);
+#endif
 #if defined(__OHOS__) && !defined(NDEBUG)
       if (survey) loader::sample_cache_residency();
       if (local.ticks && local.ticks%20==0) iosurface::report_owners();
@@ -2232,7 +2293,8 @@ void* pressure_main(void*) {
           fresh=reused=missing=notices=0;
         }
       }
-      if (local.ticks && ((local.busy && local.ticks%10==0) || local.ticks%20==0)) {
+      if (local.ticks && ((trim.active && local.ticks%4==0) ||
+                          (local.busy && local.ticks%10==0) || local.ticks%20==0)) {
         const auto bytes=shm::trim_idle();
         if (bytes || (local.busy && local.ticks%120==0))
           ILOG(kLoad,"macOS idle IPC advisedKiB=%llu tasks=%u",(unsigned long long)(bytes>>10),occupied);
@@ -2244,7 +2306,10 @@ void* pressure_main(void*) {
     }
   }
   if (budget) iosurface::ClientExit::collect(false);
-  g->host_memory_ok.store(false, std::memory_order_release);
+  g->host_pressure.store(0, std::memory_order_release);
+  g->trim_active.store(false,std::memory_order_release);
+  g->hold_until.store(0,std::memory_order_release);
+  g->tight_until.store(0,std::memory_order_release);
   return nullptr;
 }
 
@@ -2376,8 +2441,10 @@ void* watch_main(void*) {
     // Deliver guest pressure notifications first so latency stays minimal, then run
     // a bounded, re-validated volatile-object purge batch.
     if (pressure_hook) pressure_hook(pending);
-    if (pending.latest(pressure::warning | pressure::critical))
-      (void)vm::purge_volatile();
+    if (pending.latest(pressure::warning | pressure::critical)) {
+      const auto bytes=vm::purge_volatile();
+      if (bytes) g->volatile_advised.fetch_add(bytes,std::memory_order_relaxed);
+    }
     if (ready_hook)
       for (uint32_t i = 0; i < batch.count; ++i) ready_hook(batch.cookies[i]);
     // A client close can call the GPU and VM. Deliver queued kevents
@@ -2444,6 +2511,14 @@ void* watch_main(void*) {
       if (report) {
         const uint64_t now=drag_meter::nanos(CLOCK_MONOTONIC);
         if (now>=report_at) {
+          // Even tasks without an EVFILT_MEMORYSTATUS knote may own
+          // volatile objects. Reuse the staggered 3.5-4.5 s report timer,
+          // without a wake storm, callbacks or any IPC lock held.
+          if (g->trim_active.load(std::memory_order_acquire) &&
+              !pending.latest(pressure::warning | pressure::critical)) {
+            const auto bytes=vm::purge_volatile();
+            if (bytes) g->volatile_advised.fetch_add(bytes,std::memory_order_relaxed);
+          }
           proc::publish_service_memory();
           report_at=now+3500000000ull+(getpid()%1000)*1000000ull;
         }
@@ -2508,7 +2583,26 @@ void report_boot_failure() {
   const bool sent = boot::report(pressure_input);
   logf("macOS first child unavailable, recovery notice sent=%d", int(sent));
 }
-bool host_memory_normal() { return g && g->host_memory_ok.load(std::memory_order_acquire); }
+bool host_memory_normal() {
+  return g && g->host_pressure.load(std::memory_order_acquire)==pressure::normal;
+}
+bool pace_new_window(uint64_t now) {
+  return g && pressure::SessionTrim::held(g->hold_until.load(std::memory_order_acquire),now);
+}
+bool trimming_caches() {
+  return g && g->trim_active.load(std::memory_order_acquire);
+}
+bool launch_headroom_low(uint64_t now) {
+  return g && (!host_memory_normal() ||
+               pressure::SessionTrim::held(g->tight_until.load(std::memory_order_acquire),now));
+}
+uint32_t memory_pressure_level() {
+  if (!g) return pressure::normal;
+  const auto host=g->host_pressure.load(std::memory_order_acquire);
+  if (host!=pressure::normal || unsigned(g_task)>=kMaxTasks) return host ? host : pressure::normal;
+  const auto level=g->tasks[g_task].local_pressure.load(std::memory_order_acquire);
+  return level ? level : pressure::normal;
+}
 
 // Snapshot before acquiring the process-table lock. Multiple eligible
 // requestors fall back to ordinary launchd scheduling.

@@ -152,6 +152,7 @@ struct ServiceBudget {
     uint64_t shared_anon_kib{}, gui_kib{};
     unsigned resident_checks{}, resident_sharing{};
     uint64_t pending_kib{};
+    uint64_t newest_ns{};
     // Only request the existing staggered self reports when enough swap
     // is present to change a foreground decision. Keep the raw pressure
     // signal and background service budget independent of this review.
@@ -390,6 +391,7 @@ struct ServiceBudget {
       }
       t.kib+=charge;
       if (missing==Gap::none) {
+        if (entry.time>t.newest_ns) t.newest_ns=entry.time;
         t.swap_kib+=entry.swap>>10;
         if constexpr (requires { p.cow_parent; }) {
           if (credit) {

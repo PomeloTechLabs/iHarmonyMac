@@ -140,6 +140,19 @@ def observe_process(run, event, mono=None):
                                 ordinary_vacancies=free, pending_kib=pending, slot_granted=bool(granted)))
             del history[:-32]
         return
+    trim = re.fullmatch(
+        r"guest cache trim active=([01]) paced=([01]) live=(\d{1,3}) measured=(\d{1,3}) "
+        r"privateMiB=(\d{1,7}) pendingMiB=(\d{1,5}) availMiB=(\d{1,7}) freeMiB=(\d{1,7}) volatileKiB=(\d{1,10})", event)
+    if trim:
+        active, paced, live, measured, mem, pending, avail, free, advised = map(int, trim.groups())
+        if (paced <= active and measured <= live <= DESKTOP_SLOTS and mem <= 1048576
+                and pending <= live * 320 and free <= avail <= 1048576 and advised <= 2147483647):
+            history = run.setdefault("cache_trim_samples", [])
+            history.append(dict(mono_ms=mono, active=bool(active), paced=bool(paced), live=live, measured=measured,
+                                private_mib=mem, pending_mib=pending, available_mib=avail, free_mib=free,
+                                volatile_advised_kib=advised))
+            del history[:-32]
+        return
     resident = re.fullmatch(
         r"guest resident samples fresh=([0-9]{1,3}) reused=([0-9]{1,3}) missing=([0-9]{1,3}) notices=([0-9]{1,3})", event)
     if resident:
@@ -152,17 +165,20 @@ def observe_process(run, event, mono=None):
         return
     deferred = re.fullmatch(
         r"guest launch deferred page=([01]) live=([0-9]{1,3}) measured=([0-9]{1,3}) "
-        r"KiB=([0-9]{1,10}) pendingKiB=([0-9]{1,8}) spareMiB=([0-9]{1,3})", event)
+        r"KiB=([0-9]{1,10}) pendingKiB=([0-9]{1,8}) spareMiB=([0-9]{1,3})( paced=1)?", event)
     if deferred:
-        page, live, measured, total, pending, spare = map(int, deferred.groups())
+        page, live, measured, total, pending, spare = map(int, deferred.groups()[:6])
+        paced = bool(deferred[7])
         # defer_window can also reject a pending launch below the crowded watermark.
-        floor = (4096 if pending else 4864) + 20 * (live - measured)
-        if ((176 if page else 184) <= live <= DESKTOP_SLOTS and measured <= live and measured * 5 >= live * 4
+        floor = (3072 if paced else 4096 if pending else 4864) + 20 * (live - measured)
+        if ((1 if paced else 176 if page else 184) <= live <= DESKTOP_SLOTS and measured <= live and measured * 5 >= live * 4
                 and floor * 1024 <= total <= 2147483647
                 and pending <= live * 320 * 1024 and spare <= 640):
             history = run.setdefault("deferred_launch_samples", [])
             history.append(dict(mono_ms=mono, page=bool(page), live=live, measured=measured,
                                 estimated_kib=total, reserved_growth_kib=pending, host_growth_budget_mib=spare))
+            if paced:
+                history[-1]["paced"] = True
             del history[:-16]
         return
     family = re.fullmatch(
@@ -727,7 +743,8 @@ def summarize(lines):
         if hint:
             pid, sole, active, subscriber, warned = map(int, hint.groups())
             if (1 < pid <= 2147483647 and 128 * 1024 <= sole <= active <= pool_limit and
-                    warned <= subscriber and (not warned or active >= 384 * 1024)):
+                    warned <= subscriber and (not warned or active >= 384 * 1024 or
+                                               (sole >= 224 * 1024 and sole >= active - active // 4))):
                 sample = dict(time_ms=int(at), guest_pid=pid, sole_kib=sole, active_kib=active,
                               subscribed=bool(subscriber), warned=bool(warned))
                 current["last_surface_pressure"] = sample

@@ -388,8 +388,167 @@ static void launch_guard() {
   u={5801300,173,173,0};
   assert(!u.defer_window(false,0));
 }
+static void session_trim() {
+  using namespace pressure;
+  constexpr uint64_t mib=1024;
+  const auto x90=HostSample::parse("MemTotal: 32679856 kB\nMemFree: 429156 kB\nMemAvailable: 12506112 kB\n");
+  const auto pros=HostSample::parse("MemTotal: 24449264 kB\nMemFree: 475936 kB\nMemAvailable: 6159360 kB\n");
+  const auto missing=HostSample::parse("MemTotal: 24449264 kB\nMemAvailable: 6159360 kB\n");
+  assert(!missing.valid_free && pros.valid_free && x90.free==429156);
+  DesktopUsage::configure_for_ram(x90.total);
+  SessionTrim state{};
+  DesktopUsage u{4838936,197,197,0,second};
+  const auto poll=[&](HostSample host) {
+    state.update(u,host,u.newest_ns);
+    u.newest_ns+=second/2;
+  };
+  assert(!u.large(false) && !u.defer_window(true,640));
+  poll(x90);
+  state.update(u,x90,u.newest_ns-1); // sample from the future
+  assert(!state.active);
+  poll(x90);
+  for (int i=0;i<5;++i) {
+    auto cached=u;
+    cached.newest_ns-=second/2;
+    state.update(cached,x90,u.newest_ns);
+    assert(!state.active);
+  }
+  poll(x90);
+  assert(state.active && !state.hold_until && !u.defer_window(true,640));
+  Policy local{};
+  local.early=true;
+  local.tick(197,u,state.active);
+  assert(local.high && !local.large && !local.busy);
+  assert(!local.take(0,33));
+  for (unsigned i=0;i<20;++i) local.tick(197,u,state.active);
+  assert(!local.sample(0,33,64*1024));
+  local.tick(197,u,state.active);
+  uint8_t note=0;
+  assert(local.sample(0,33,64*1024,&note) && note==warning);
+  local.host_event();
+  assert(!local.trimming && !local.high && !local.take(0,33));
+  for (int i=0;i<8;++i) poll(x90);
+  assert(!state.hold_until); // flat, high working set
+  u.kib+=128*mib;
+  poll(x90);
+  assert(state.held(state.hold_until,u.newest_ns));
+  assert(!state.held(state.hold_until,u.newest_ns+2*second));
+  u.kib=4000*mib;
+  poll(x90);
+  assert(!state.hold_until && state.active);
+  u.kib=3900*mib;
+  for (int i=0;i<3;++i) { poll(x90); assert(state.active); }
+  poll(x90); assert(!state.active);
+  DesktopUsage::configure_for_ram(pros.total);
+  state={};
+  u={3702280,169,169,0,second};
+  poll(missing); poll(missing); assert(!state.active);
+  poll(pros); poll(pros); assert(state.active && !state.hold_until);
+  state.update(u,pros,u.newest_ns+6*second);
+  assert(!state.active && !state.hold_until);
+  // Small process sets and outstanding launch holds may request
+  // reclaim, never reject an app based on reservations alone.
+  u={3584*mib,5,5,192*mib,second};
+  for (int i=0;i<10;++i) poll(x90);
+  assert(state.active && !state.hold_until);
+  u.measured=3; u.kib=7000*mib;
+  poll(pros); assert(!state.active && !state.hold_until);
+  u={4100*mib,4,5,0,second};
+  poll(x90); poll(x90);
+  assert(!state.active && u.measured_kib()==4080*mib);
+  u={3456*mib,5,5,0,4*second};
+  poll(x90); u.kib+=192*mib;
+  poll(x90); poll(x90); assert(state.active && !state.hold_until);
+  struct Page {
+    bool used=true,exited=false,content_worker=false;
+    uint64_t content_owner=71,content_birth=second;
+  } pages[1];
+  assert(!state.overlap(pages,71,second,u)); // GPU, network, other helpers
+  pages[0].content_worker=true;
+  assert(!state.overlap(pages,72,second,u));
+  assert(!state.overlap(pages,71,second-1,u));
+  assert(state.overlap(pages,71,second,u));
+  assert(state.overlap(pages,71,4*second-1,u));
+  assert(!state.overlap(pages,71,4*second,u));
+  // A ten-second retry on Pro S overlapped a 4044 MiB desktop despite
+  // 5945 MiB available system-wide. A fresh tight sample is mandatory.
+  state={};
+  u={4044*mib,183,183,102*mib,10*second};
+  poll(pros);
+  assert(!state.tight_until);
+  poll(pros);
+  assert(state.held(state.tight_until,11*second) && !state.hold_until);
+  assert(!state.held(state.tight_until,13*second));
+  assert(state.overlap(pages,71,11*second,u,true));
+  assert(!state.overlap(pages,71,11*second,u,false));
+  assert(!state.overlap(pages,72,11*second,u,true));
+  assert(!state.overlap(pages,2,11*second,u,true));
+  struct Focus { int front_pid=7; uint64_t front_since=second,front_seen=20*second,admitted_at{}; } focus;
+  task_memory::ServiceBudget<2>::WebWorkers web{1,1,140*mib,140*mib,second,1};
+  auto navigate=[&](uint64_t action=10*second,unsigned spare=640) {
+    return state.navigation(focus,web,u,action,20*second,spare);
+  };
+  assert(!navigate()); // still reserved for an in-flight launch
+  u.pending_kib=0;
+  assert(navigate() && !navigate(7*second) && !navigate(21*second) && !navigate(10*second,319));
+  focus.admitted_at=10*second;
+  assert(!navigate());
+  focus.admitted_at=0;
+  web.oldest=9*second;
+  assert(!navigate()); // original restore input
+  web.oldest=second;
+  ++web.live;
+  assert(!navigate());
+  --web.live;
+  --u.measured;
+  assert(!navigate());
+  ++u.measured;
+  focus.front_seen=18*second;
+  assert(!navigate());
+  focus.front_seen=20*second;
+  u.kib=4096*mib+1;
+  assert(!navigate());
+  u.kib=3968*mib-1;
+  assert(!state.overlap(pages,71,11*second,u,true));
+  poll(pros);
+  assert(state.tight_until);
+  ++u.kib;
+  poll(pros);
+  assert(state.tight_until);
+  poll(x90);
+  assert(!state.tight_until);
+  pages[0].exited=true;
+  assert(!state.overlap(pages,71,2*second,u,true));
+  // On Pro S, opening a fourth app after closing a browser exhausted
+  // the group despite a flat 3931 MiB estimate and 6214 MiB available.
+  u={3931*mib,181,181,0,20*second};
+  poll(pros); poll(pros);
+  assert(state.held(state.tight_until,u.newest_ns));
+  assert(state.reserve_window(u,true) && !state.reserve_window(u,false));
+  u.kib=3882*mib;
+  assert(state.reserve_window(u,true));
+  auto reclaimed=pros;
+  reclaimed.free=900*mib;
+  poll(reclaimed);
+  assert(state.held(state.tight_until,u.newest_ns));
+  reclaimed.available=8000*mib;
+  poll(reclaimed);
+  assert(!state.tight_until);
+  u.kib=3776*mib;
+  assert(!state.reserve_window(u,true));
+  u.pending_kib=1;
+  assert(state.reserve_window(u,true));
+  u.kib=3583*mib;
+  u.pending_kib=320*mib;
+  assert(!state.reserve_window(u,true));
+  u.kib=4100*mib;
+  u.measured=140;
+  assert(!state.reserve_window(u,true));
+  DesktopUsage::reset_runtime_limits();
+}
 int main() {
   tier_boundaries();
+  session_trim();
   overflow_admission();
   parent_accounting();
   sibling_accounting();

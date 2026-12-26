@@ -547,58 +547,19 @@ static int application_extra_slot(const Process* procs, int limit, bool launch, 
 static bool service_capacity(const char* meminfo, bool* expand=nullptr, unsigned* page_mib=nullptr, uint64_t* ram=nullptr) {
   if (expand) *expand=false;
   if (page_mib) *page_mib=0;
-  auto amount = [](const char* p) -> uint64_t {
-    while (*p == ' ' || *p == '\t') ++p;
-    uint64_t value = 0;
-    while (*p >= '0' && *p <= '9') {
-      uint64_t digit = *p++ - '0';
-      if (value > (UINT64_MAX - digit) / 10) return 0;
-      value = value * 10 + digit;
-    }
-    while (*p == ' ' || *p == '\t') ++p;
-    return strncmp(p, "kB\n", 3) == 0 ? value : 0;
-  };
-  constexpr char prefix[] = "MemTotal:";
-  constexpr char key[] = "\nMemAvailable:";
-  const char* line = strstr(meminfo, key);
-  if (!line || strncmp(meminfo, prefix, sizeof(prefix) - 1)) return false;
-  const uint64_t total = amount(meminfo + sizeof(prefix) - 1);
-  if (ram) *ram=total;
-  const uint64_t available = amount(line + sizeof(key) - 1);
-  // Scale the foreground reserve floor across 12/16/24/32 GB+ HarmonyOS
-  // devices: keep 24 GB safely below the ~8.5 GiB PSS AppMS OomKiller wall
-  // (3.5 GiB floor), and expand 32 GB+ devices with extra guest headroom.
-  uint64_t floor_kib = 0, expand_avail_kib = 0, expand_free_kib = 0;
-  if (total >= 28ull * 1024 * 1024) {
-    floor_kib = 4ull << 20;            // 4.0 GiB
-    expand_avail_kib = 7680ull << 10;  // 7.5 GiB
-    expand_free_kib = 1536ull << 10;   // 1.5 GiB
-  } else if (total >= 20ull * 1024 * 1024) {
-    floor_kib = 3584ull << 10;         // 3.5 GiB
-    expand_avail_kib = 7168ull << 10;  // 7.0 GiB
-    expand_free_kib = 1280ull << 10;   // 1.25 GiB
-  } else if (total >= 14ull * 1024 * 1024) {
-    floor_kib = 2560ull << 10;         // 2.5 GiB
-    expand_avail_kib = 5ull << 20;     // 5.0 GiB
-    expand_free_kib = 1ull << 20;      // 1.0 GiB
-  } else if (total >= 10ull * 1024 * 1024) {
-    floor_kib = 2ull << 20;            // 2.0 GiB
-    expand_avail_kib = 4ull << 20;     // 4.0 GiB
-    expand_free_kib = 1ull << 20;      // 1.0 GiB
-  }
-  const bool room = floor_kib != 0 && available >= floor_kib && available <= total;
+  const auto host=pressure::HostSample::parse(meminfo);
+  const auto tier=pressure::host_ram_tier(host.total);
+  if (ram) *ram=host.total;
+  const auto available=host.available, floor_kib=tier.floor_kib;
+  const bool room=floor_kib && available>=floor_kib;
   // Split the measured surplus over the tier floor equally between another
   // worker and growth of the existing pair. Never use system swap as headroom.
   if (room && page_mib) {
     const uint64_t half = (available - floor_kib) >> 11;
     *page_mib = half < 640 ? unsigned(half) : 640;
   }
-  if (room && expand) {
-    constexpr char free_key[] = "\nMemFree:";
-    const char* row = strstr(meminfo, free_key);
-    const uint64_t free_kib = row ? amount(row + sizeof(free_key) - 1) : 0;
-    *expand = free_kib <= available && free_kib >= expand_free_kib && available >= expand_avail_kib;
-  }
+  if (room && expand)
+    *expand=host.valid_free && host.free>=tier.expand_free_kib && available>=tier.expand_avail_kib;
   return room;
 }
 
@@ -4553,26 +4514,43 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 #endif
     const bool content_request = elastic_request && limit == kDesktopContent && argv && argv[0] &&
                          web_content_job(argv[1]);
+    const uint64_t content_owner = content_request ? scope_now() : 0;
 #if defined(MINE_TECH_PREVIEW)
     if ((app_request || content_request) && local_services && background_budget() &&
         reserve_memory() && service_memory_ready.load(std::memory_order_acquire)) {
       const auto u=usage_now();
       const auto spare=room && ipc::host_memory_normal() ? page_mib : 0;
       const pressure::DesktopUsage raw{u.kib,u.measured,u.live,u.pending_kib};
-      if (raw.defer_window(content_request,spare)) {
+      const bool trim=ipc::trimming_caches();
+      const bool tight=trim && ipc::launch_headroom_low(sample_time);
+      bool paced=content_request ?
+          (trim && pressure::SessionTrim::overlap(g->procs,content_owner,sample_time,raw,tight)) :
+          (pressure::SessionTrim::reserve_window(raw,tight) ||
+           (raw.measured_kib()>=(3072ull<<10) && ipc::pace_new_window(sample_time)));
+      if (content_request && paced && tight) {
+        const auto& focus=g->content_restart;
+        const auto action=g->action_ns.load(std::memory_order_relaxed);
+        const auto workers=g->service_memory.web_workers(g->procs,sample_time,content_owner);
+        if (pressure::SessionTrim::navigation(focus,workers,raw,action,sample_time,spare) &&
+            focus.foreground_owner(g->procs,sample_time,content_owner,1,3*ContentRestart::second)) {
+          paced=false;
+          ILOG(kLoad,"macOS WebContent foreground retry live=%u measured=%u KiB=%llu spareMiB=%u",
+               u.live,u.measured,(unsigned long long)u.kib,spare);
+        }
+      }
+      if (raw.defer_window(content_request,spare) || paced) {
         static uint64_t reported[2]{};
         auto& last=reported[content_request];
-        if (!last || sample_time<last || sample_time-last>=15000000000ull) {
+        if (!last || sample_time<last || sample_time-last>=(paced ? 9000000000ull : 15000000000ull)) {
           last=sample_time;
-          ILOG(kLoad,"macOS launch deferred page=%d live=%u measured=%u KiB=%llu pendingKiB=%llu spareMiB=%u",
+          ILOG(kLoad,"macOS launch deferred page=%d live=%u measured=%u KiB=%llu pendingKiB=%llu spareMiB=%u paced=%d tight=%d",
                int(content_request),u.live,u.measured,(unsigned long long)u.kib,
-               (unsigned long long)u.pending_kib,spare);
+               (unsigned long long)u.pending_kib,spare,int(paced),int(tight));
         }
         return trap::Sys::fail(d::EAGAIN_);
       }
     }
 #endif
-    const uint64_t content_owner = content_request ? scope_now() : 0;
 #if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
     bool queue_proxy=false, pace_proxy=false;
     bool prefer_new=false, foreground_demand=false;
@@ -6689,7 +6667,7 @@ void pressure_samples(pressure::ResidentProbe* probes, unsigned count) {
 
 // Only launchd runs the fallback sweep. Workers publish to the shared
 // budget independently. All accesses use the same process table lock.
-pressure::PoolOwner sample_service_memory(pressure::DesktopUsage& footprint) {
+pressure::PoolOwner sample_service_memory(pressure::DesktopUsage& footprint,bool pretrim) {
   if (!service_memory_ready.load(std::memory_order_acquire)) return {};
   struct Request { unsigned slot; DesktopBudget::Key key; task_memory::Sample sample; bool fresh; };
   static unsigned cursor=0;
@@ -6755,7 +6733,7 @@ pressure::PoolOwner sample_service_memory(pressure::DesktopUsage& footprint) {
     g->service_memory.record(q.slot,g->procs[q.slot],q.key,now,q.sample);
   }
   const auto usage=g->service_memory.total(g->procs,now);
-  footprint={usage.kib,usage.measured,usage.live};
+  footprint={usage.kib,usage.measured,usage.live,usage.pending_kib,usage.newest_ns};
 #if defined(MINE_TRIAL_WEB_RECOVERY)
   // Report once, after the 3.5-4.5 s watcher cycle. "checked" includes
   // failed reads. Only a positive, validated difference counts as sharing.
@@ -6791,7 +6769,7 @@ pressure::PoolOwner sample_service_memory(pressure::DesktopUsage& footprint) {
       shm::wake_all(&p->suspend_seq);
     }
   }
-  return pressure::pool_owner(g->procs,usage.kib,usage.measured,usage.live,now);
+  return pressure::pool_owner(g->procs,usage.kib,usage.measured,usage.live,now,pretrim);
 }
 #endif
 

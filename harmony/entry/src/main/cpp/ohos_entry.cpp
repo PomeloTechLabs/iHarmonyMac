@@ -2119,7 +2119,7 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
         // Set defaults without overwriting explicit opt-out ("0") values.
         for (const char* flag : {"MINE_TEST_SERVICE_MEMORY", "MINE_TEST_WINDOW_RESERVE",
              "MINE_TEST_LOCAL_SERVICES", "MINE_TEST_SERVICE_BUDGET", "MINE_TEST_RESERVE_MEMORY",
-             "MINE_TEST_CACHE_SOURCE", "MINE_TEST_CACHE_COMPACT",
+             "MINE_TEST_CACHE_SOURCE", "MINE_TEST_CACHE_COMPACT", "MINE_TEST_CACHE_LONG",
              "MINE_TEST_TRACKED_REUSE"})
           setenv(flag, "1", 0);
         if (access((dir + "/macos-no-tracked-reuse").c_str(), F_OK) == 0)
@@ -2128,6 +2128,10 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
           setenv("MINE_TEST_SERVICE_HEAP", "0", 1);
         if (access((dir + "/macos-no-cache-pretrim").c_str(), F_OK) == 0)
           setenv("MINE_TEST_CACHE_PRETRIM", "0", 1);
+        if (access((dir + "/macos-no-file-snapshot").c_str(), F_OK) == 0)
+          setenv("MINE_TEST_FILE_SNAPSHOT","0",1);
+        else
+          setenv("MINE_TEST_FILE_SNAPSHOT","1",0);
         printf("macOS policy tracked_reuse=%s service_heap=%s pretrim=%s refresh_hz=%u\n",
                getenv("MINE_TEST_TRACKED_REUSE") ? getenv("MINE_TEST_TRACKED_REUSE") : "default",
                getenv("MINE_TEST_SERVICE_HEAP") ? getenv("MINE_TEST_SERVICE_HEAP") : "default",

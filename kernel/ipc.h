@@ -33,6 +33,10 @@ void bind_pressure_input(int fd);
 bool report_login_stall(bool window=false);
 void report_boot_failure();
 bool host_memory_normal();
+bool pace_new_window(uint64_t now);
+bool trimming_caches();
+bool launch_headroom_low(uint64_t now);
+uint32_t memory_pressure_level();
 bool watch_pressure(PressureHook hook);
 #if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
 void watch_service_sleep();

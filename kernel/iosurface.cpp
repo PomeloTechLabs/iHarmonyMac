@@ -525,7 +525,7 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
 
 }  // namespace
 
-#ifndef NDEBUG
+#if !defined(NDEBUG) || (defined(__OHOS__) && defined(MINE_TECH_PREVIEW))
 // Only the desktop pressure worker calls this, with no IPC lock held.
 // Compare the number of pins with live client rows. A detached task
 // can legitimately have unassigned pins while its GPU is draining.
@@ -574,6 +574,19 @@ static RamOwners sample_owners() {
   return u;
 }
 
+OwnerSample pressure_owner() {
+  const auto u=sample_owners();
+  if (u.task<0 || u.unassigned || u.retired || !u.largest) return {};
+  const int pid=ipc::pid_of_task(u.task);
+  if (pid<=1) return {};
+  shm::Hold h(g->lock);
+  const auto& row=g->clients[u.task];
+  if (!row.counts || row.epoch!=u.epoch) return {};
+  return {u.task,pid,u.epoch,u.largest>>10,(u.sole+u.common+u.port_only)>>10};
+}
+#endif
+
+#ifndef NDEBUG
 void report_owners() {
   const auto u=sample_owners();
   if (!u.slots) return;
