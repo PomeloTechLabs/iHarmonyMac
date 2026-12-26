@@ -1081,9 +1081,8 @@ int apply(int kq, const Kev& c) {
       // Snapshot the arguments and validate identity before publishing readiness.
       const auto generation = k.hook_generation;
       const auto name = static_cast<uint32_t>(k.kev.ident);
-      uint32_t sz;
       temp_unlock();
-      bool ready = ipc::peek(name, &sz);
+      bool ready = ipc::peek(name, nullptr);
       g_lock.lock();
       if (!k.used || k.dying || k.kq != kq || k.hook_generation != generation ||
           !k.enabled || g_kqs[kq].closing) return 0;
@@ -1161,7 +1160,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     }
     case EVFILT_MACHPORT: {
       uint32_t name = static_cast<uint32_t>(k.kev.ident);
-      uint32_t size = 0, member = name;
+      bool more;
       // g_lock is dropped to look at the port. A message that arrives meanwhile activates
       // the knote (port_ready), and what is found here must not undo that: the knote
       // stays active unless nothing arrived since.
@@ -1169,50 +1168,49 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       // update can change the receive address, options and size together.
       uint32_t seen = k.activations;
       temp_unlock();
-      bool ready = ipc::peek(name, &size, &member);
-      ILOG(kTrap, "  produce machport knote %d name %#x ready %d size %u fflags %#x ext %#llx/%#llx", i, name, ready,
-           size, out->fflags, (unsigned long long)out->ext[0], (unsigned long long)out->ext[1]);
-      if (!ready) {
-        g_lock.lock();
-        k.active = k.activations != seen;
-        return false;
-      }
       if (out->fflags & MACH_RCV_MSG) {
         uint64_t buf = out->ext[0];
         uint32_t cap = static_cast<uint32_t>(out->ext[1]);
-        uint64_t opts = out->fflags | 0x4 /*LARGE*/;
+        const bool on_stack = stack_data && !out->ext[1] && data_top;
         if (!cap && data_top) {
-          cap = static_cast<uint32_t>(*data_top - data_bottom);
-          buf = data_bottom;  // filled from the bottom, then moved to the top
+          const uint64_t space = *data_top > data_bottom ? *data_top - data_bottom : 0;
+          cap = space > UINT32_MAX ? UINT32_MAX : uint32_t(space);
+          buf = data_bottom;
         }
-        uint32_t got = 0;
-        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got);
-        if (r == 0x10004003) {  // MACH_RCV_TIMED_OUT: another receiver took it; no event
+        ipc::PortEvent event;
+        uint64_t r = ipc::receive_into(name, out->fflags, buf, cap, event, on_stack ? *data_top : 0);
+        const uint32_t got = event.size;
+        more = event.more;
+        ILOG(kTrap, "  produce machport knote %d name %#x result %#x size %u more %d",
+             i, name, unsigned(r), got, int(more));
+        if (r == ipc::MACH_RCV_TIMED_OUT) {
           g_lock.lock();
           k.active = k.activations != seen;
           return false;
         }
-        if (r == 0 && stack_data && !out->ext[1] && data_top) {
-          uint32_t full = got + 68;
-          uint64_t dst = (*data_top - full) & ~7ull;
-          memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(buf), full);
-          buf = dst;
-          *data_top = dst;
+        if (r == 0 && on_stack) {
+          buf = event.address;
+          *data_top = buf;
         }
         if (r) ILOG(kMissing, "machport knote %#x: receive %#llx (cap %u got %u, stack %d, ext %#llx/%#llx)", name,
                     (unsigned long long)r, cap, got, stack_data, (unsigned long long)out->ext[0], (unsigned long long)out->ext[1]);
         out->fflags = static_cast<uint32_t>(r);
         out->ext[0] = r == 0 ? buf : 0;
-        out->ext[1] = r == 0 || r == 0x10004004 ? got : 0;
-        out->data = r == 0x10004004 ? member : 0;  // MACH_RCV_LARGE_IDENTITY
+        out->ext[1] = r == 0 || r == ipc::MACH_RCV_TOO_LARGE ? got : 0;
+        out->data = r == ipc::MACH_RCV_TOO_LARGE ? event.member : 0;  // MACH_RCV_LARGE_IDENTITY
       } else {
         // Readiness only: the name of the port with a message; fflags carries receive
         // results, none here (the registration's fflags stay in the knote).
+        uint32_t member = name;
+        if (!ipc::peek(name, nullptr, &member)) {
+          g_lock.lock();
+          k.active = k.activations != seen;
+          return false;
+        }
         out->data = member;
         out->fflags = 0;
+        more = true;
       }
-      uint32_t s2;
-      bool more = ipc::peek(name, &s2);
       g_lock.lock();
       k.active = more || k.activations != seen;
       break;

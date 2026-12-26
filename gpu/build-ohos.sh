@@ -95,6 +95,14 @@ prepare_crate reims-vgpu abc5591f05303feed659d4236edfdef15c03aec7 \
 prepare_crate metal2vulkan ea3ae5c095719234b213ec521b67e16b5dffc6d5 \
   5fb1d7e0d8fb1f2ecf321e7cf66f4ad92541b2735759680b6fce170ee724530a \
   896b88298cb7c7405cbf539388da1b91725b4bf131fd8f140192d054ca14abc9
+# The final overlays touch command recording as well as page tracking.
+# Peel each independently before checking that earlier layers are intact.
+for crate in metal2vulkan reims-vgpu; do
+  patch="$patches/$crate-ohos-readonly.patch"
+  if (cd "$base/$crate" && git apply --no-index --reverse --check "$patch" 2>/dev/null); then
+    (cd "$base/$crate" && git apply --no-index --reverse "$patch")
+  fi
+done
 apply_stack metal2vulkan metal2vulkan-ohos-int64 metal2vulkan-ohos-int64-narrow \
   metal2vulkan-ohos-int64-carry
 # Imported Windows checkouts can have CRLF on Cargo.toml only.
@@ -282,6 +290,17 @@ cp "$patches/metal2vulkan-ohos-vertex-half.rs" "$runtime/src/ohos_vertex_half.rs
 if [[ ${1:-} == --test-x90 || ${1:-} == --test-x90-noopt ]]; then
   apply_once metal2vulkan metal2vulkan-ohos-x90-trial
   trap x90_unpatch EXIT
+fi
+# Keep the parallel scan experiment on its own baseline. Both halves of
+# the binding optimization are required, including for --prepare-only.
+if [[ ${1:-} != --test-page-scan ]]; then
+  case ${MINE_BUILD_GPU_READONLY:-1} in
+    1)
+      apply_once metal2vulkan metal2vulkan-ohos-readonly
+      apply_once reims-vgpu reims-vgpu-ohos-readonly ;;
+    0) ;;
+    *) echo 'MINE_BUILD_GPU_READONLY must be 0 or 1' >&2; exit 2 ;;
+  esac
 fi
 rv="$base/reims-vgpu"
 mkdir -p "$dest/include"

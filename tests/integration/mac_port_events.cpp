@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <atomic>
+#include <array>
+#include <barrier>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+#include "guest_context.h"
+#include "ipc.cpp"
+#include "kevent.cpp"
+#if defined(__x86_64__)
+#undef mcontext_t
+#undef ucontext_t
+#endif
+
+// Exercise actual Mach IPC, arena, queue locks, kevent collection and copyout.
+// No guest CPUs, device services or out-of-line VM mappings in this fixture.
+namespace idroid {
+char g_exe_path[1024]{};
+int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) { std::abort(); }
+namespace loader { bool macos_profile() { return true; } }
+namespace proc {
+Cred& cred() { static Cred c{}; return c; }
+AuditInfo audit_info() { return {}; }
+uint32_t self_pidversion() { return 1; }
+void sample_directory_service(int32_t) { std::abort(); }
+}
+namespace trap { bool net_monitor_fd(int) { std::abort(); } }
+namespace threads {
+void workloop_request(uint64_t, int32_t) { std::abort(); }
+void kevent_request(bool) { std::abort(); }
+}
+namespace iosurface { void port_gone(uint32_t) { std::abort(); } }
+namespace memobj { void port_gone(uint64_t) { std::abort(); } }
+namespace gpu { void event_port_gone(uint64_t) { std::abort(); } }
+namespace vm {
+int deallocate(uint64_t, uint64_t) { std::abort(); }
+int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { std::abort(); }
+}
+namespace mig {
+void parse(Request&) { std::abort(); }
+uint64_t serve(trap::Ctx&, Kobj, const Request&, uint8_t*, uint32_t, uint32_t*) { std::abort(); }
+}
+}
+
+namespace {
+using namespace idroid;
+#define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%s:%d: %s\n",__FILE__,__LINE__,#expr); std::abort(); } } while (false)
+constexpr uint32_t kRecv = 2, kIdentity = 8, kTimeout = 0x100;
+constexpr uint32_t kSize = 32, kCanary = 0x45a708c3;
+using Buffer = std::array<uint32_t, 96>;
+uint64_t address(Buffer& v) { return reinterpret_cast<uint64_t>(v.data()); }
+uint32_t port(unsigned right = 1) {
+  uint32_t p = ipc::port_allocate(right);
+  CHECK(p != 0);
+  return p;
+}
+void send_message(uint32_t p, uint32_t id) {
+  const uint32_t msg[] = {0,kSize,0,0,0,id,id^kCanary,~id};
+  CHECK(!ipc::kernel_send(p, 20 /* MAKE_SEND */, reinterpret_cast<const uint8_t*>(msg), sizeof msg));
+}
+void verify(const Buffer& buf, uint32_t member, uint32_t id, uint32_t trailer = 8) {
+  CHECK(buf[1] == kSize && buf[3] == member && buf[5] == id);
+  CHECK(buf[6] == (id ^ kCanary) && buf[7] == ~id);
+  CHECK(buf[8] == 0 && buf[9] == trailer);
+}
+struct Read {
+  ipc::PortEvent event{789,123,456,true};
+  Buffer buf;
+  uint64_t result;
+  Read(uint32_t name, uint32_t cap = sizeof(Buffer), uint32_t options = kRecv) {
+    buf.fill(kCanary);
+    result = ipc::receive_into(name, options, cap ? address(buf) : 0, cap, event);
+  }
+  void empty() const {
+    CHECK(result == ipc::MACH_RCV_TIMED_OUT);
+    CHECK(!event.address && !event.size && !event.member && !event.more);
+    for (auto n : buf) CHECK(n == kCanary);
+  }
+  void success(uint32_t member, uint32_t id, bool more, uint32_t trailer = 8) const {
+    CHECK(!result && event.size == kSize && event.more == more);
+    verify(buf,member,id,trailer);
+    CHECK(buf[(kSize+trailer)/4] == kCanary);
+  }
+};
+uint64_t ordinary(uint32_t name, uint32_t cap, uint32_t extra = 0) {
+  trap::Ctx ctx{};
+  Buffer buf{};
+  ipc::MsgArgs a{};
+  a.rcv_name = name;
+  a.rcv_size = cap;
+  a.buf = address(buf);
+  a.options = kRecv | kTimeout | extra;
+  return ipc::mach_msg(ctx,a);
+}
+void direct_and_invalid() {
+  const auto p = port();
+  Read(p).empty();
+  for (auto n : {0u, UINT32_MAX, ipc::kTaskName, port(4), 0x7ffe03u}) {
+    Read(n).empty();
+    CHECK(ordinary(n,sizeof(Buffer)) == ipc::MACH_RCV_INVALID_NAME);
+  }
+  send_message(p,42);
+  send_message(p,43);
+  Read(p,kSize+8).success(p,42,true);
+  Read(p).success(p,43,false);
+  Read(p).empty();
+  CHECK(ordinary(p,sizeof(Buffer)) == ipc::MACH_RCV_TIMED_OUT);
+  send_message(p,44);
+  CHECK(ordinary(p,16) == ipc::MACH_RCV_TOO_LARGE);
+  Read(p).empty(); // Plain mach_msg without LARGE still consumes an oversize message.
+  send_message(p,45);
+  CHECK(ordinary(p,16,4) == ipc::MACH_RCV_TOO_LARGE);
+  Read(p).success(p,45,false);
+  send_message(p,46);
+  CHECK(!ipc::port_destruct(p,0,0));
+  Read(p).empty();
+  CHECK(ordinary(p,sizeof(Buffer)) == ipc::MACH_RCV_INVALID_NAME);
+}
+void sizes_and_sets() {
+  auto a=port(), b=port(), s=port(3), t=port(3);
+  CHECK(!ipc::port_insert_member(a,s));
+  CHECK(!ipc::port_insert_member(b,s));
+  CHECK(!ipc::port_insert_member(b,t));
+  Read(s).empty();
+  send_message(b,50);
+  for (uint32_t cap : {0u, 7u, 8u, 15u, 16u, 39u, 99u}) {
+    Read r(s, cap, kRecv|kIdentity|(5u<<24));
+    CHECK(r.result == ipc::MACH_RCV_TOO_LARGE);
+    CHECK(r.event.member == b && r.event.size == kSize+68 && r.event.more);
+    for (size_t i=0;i<r.buf.size();++i) {
+      const auto expected = i==1 && cap>=8 ? kSize+68 : i==3 && cap>=16 ? b : kCanary;
+      CHECK(r.buf[i] == expected);
+    }
+    uint32_t size=0, member=0;
+    CHECK(ipc::peek(t,&size,&member) && member==b && size==kSize);
+  }
+  Read no_id(s,16);
+  CHECK(no_id.result == ipc::MACH_RCV_TOO_LARGE && no_id.event.size == kSize+8);
+  CHECK(no_id.event.member == b && no_id.event.more && no_id.buf[3]==kCanary);
+  Read(b,kSize+68,kRecv|(5u<<24)).success(b,50,false,68);
+  Read(t).empty();
+  send_message(a,51);
+  send_message(b,52);
+  Read(s).success(a,51,true); // The other ready member keeps the set active.
+  Read(t).success(b,52,false);
+  Read(s).empty();
+  send_message(a,53);
+  CHECK(!ipc::port_move_member(a,t));
+  Read(s).empty();
+  Read(t).success(a,53,false);
+  send_message(a,54);
+  CHECK(!ipc::port_extract_member(a,t));
+  Read(t).empty();
+  Read(a).success(a,54,false);
+}
+
+// Two receivers race on exactly one message, in all combinations of direct
+// and set reception. Keep both threads alive so this tests IPC contention,
+// independently of thread-creation speed.
+constexpr unsigned kRounds = 2000;
+void competing_receivers() {
+  const auto p=port(), s=port(3), t=port(3);
+  CHECK(!ipc::port_insert_member(p,s));
+  CHECK(!ipc::port_insert_member(p,t));
+  std::barrier phase(2);
+  bool taken=false;
+  std::thread peer([&] {
+    for (unsigned i=0;i<kRounds;++i) {
+      phase.arrive_and_wait();
+      Read r((i%3)==0 ? p : s);
+      taken = !r.result;
+      if (taken) r.success(p,i,false); else r.empty();
+      phase.arrive_and_wait();
+    }
+  });
+  for (unsigned i=0;i<kRounds;++i) {
+    send_message(p,i);
+    phase.arrive_and_wait();
+    Read r((i%3)==2 ? t : p);
+    phase.arrive_and_wait();
+    CHECK(taken != !r.result);
+    if (taken) r.empty(); else r.success(p,i,false);
+    CHECK(!ipc::peek(p,nullptr));
+  }
+  peer.join();
+}
+
+// A process-local, non-workqueue knote; drive the same generation-checked
+// callback used by the watcher. All production locks and collect/produce
+// transitions remain in place. No detached daemon or guest thread is needed.
+struct Registration {
+  Buffer storage{};
+  uint64_t cookie;
+  explicit Registration(uint32_t p) {
+    using namespace kevent;
+    KevHold hold;
+    g_kq_end = g_knote_end = 1;
+    auto& q=g_kqs[0];
+    q.used=true;
+    q.fd=-1;
+    q.knote_head=1;
+    auto& k=g_knotes[0];
+    k={};
+    k.used=k.enabled=true;
+    k.kev.ident=p;
+    k.kev.filter=EVFILT_MACHPORT;
+    k.kev.fflags=kRecv;
+    k.kev.ext[0]=address(storage);
+    k.kev.ext[1]=sizeof storage;
+    cookie=arm_port(0);
+  }
+  void configure(uint32_t options, uint32_t cap) {
+    kevent::KevHold hold;
+    auto& k=kevent::g_knotes[0];
+    k.kev.fflags=options;
+    k.kev.ext[0]=cap ? address(storage) : 0;
+    k.kev.ext[1]=cap;
+  }
+  void notify() const { kevent::port_ready(cookie); }
+  bool active() const {
+    kevent::KevHold hold;
+    return kevent::g_knotes[0].active;
+  }
+  kevent::Kev collect(bool expected, uint64_t* top=nullptr, uint64_t bottom=0) {
+    kevent::KevHold hold;
+    kevent::Kev out{};
+    const int n=kevent::collect(0,&out,1,top,bottom ? bottom : address(storage),top!=nullptr);
+    CHECK(n==int(expected));
+    return out;
+  }
+  void success(uint32_t p,uint32_t id) {
+    auto e=collect(true);
+    CHECK(!e.fflags && e.ext[0]==address(storage) && e.ext[1]==kSize && e.data==0);
+    verify(storage,p,id);
+  }
+};
+void dispatch() {
+  auto p=port(), s=port(3);
+  CHECK(!ipc::port_insert_member(p,s));
+  Registration reg(s);
+  reg.notify();
+  reg.collect(false);
+  CHECK(!reg.active());
+  send_message(p,71);
+  kevent::port_ready(reg.cookie + (1ull<<32)); // stale generation cannot arm a replacement.
+  reg.collect(false);
+  reg.notify();
+  reg.configure(0,0);
+  auto peeked=reg.collect(true);
+  CHECK(peeked.data==p && peeked.fflags==0 && reg.active());
+  reg.configure(kRecv,16);
+  auto short_result=reg.collect(true);
+  CHECK(short_result.fflags==ipc::MACH_RCV_TOO_LARGE);
+  CHECK(short_result.data==p && !short_result.ext[0] && short_result.ext[1]==kSize+8);
+  CHECK(reg.active());
+  send_message(p,72);
+  reg.configure(kRecv,sizeof(Buffer));
+  reg.success(p,71);
+  CHECK(reg.active());
+  reg.success(p,72);
+  CHECK(!reg.active());
+  send_message(p,73);
+  reg.notify();
+  Read(p).success(p,73,false); // direct receiver won before the knote consumed.
+  reg.collect(false);
+  CHECK(!reg.active());
+  reg.configure(kRecv|(5u<<24),0);
+  send_message(p,74);
+  reg.notify();
+  uint64_t top=address(reg.storage)+sizeof(Buffer);
+  const auto expected=(top-(kSize+68))&~7ull;
+  auto placed=reg.collect(true,&top);
+  CHECK(top==expected && placed.ext[0]==top && !placed.fflags && placed.ext[1]==kSize);
+  Buffer copied{};
+  std::memcpy(copied.data(),reinterpret_cast<const void*>(top),kSize+68);
+  verify(copied,p,74,68);
+  CHECK(!reg.active());
+}
+void racing_activation() {
+  const auto p=port();
+  Registration reg(p);
+  std::barrier phase(2);
+  std::thread sender([&] {
+    for (unsigned i=0;i<kRounds;++i) {
+      phase.arrive_and_wait();
+      send_message(p,2*i+1);
+      reg.notify();
+      phase.arrive_and_wait();
+    }
+  });
+  for (unsigned i=0;i<kRounds;++i) {
+    send_message(p,2*i);
+    reg.notify();
+    phase.arrive_and_wait();
+    reg.success(p,2*i);
+    phase.arrive_and_wait();
+    CHECK(reg.active());
+    reg.success(p,2*i+1);
+    CHECK(!reg.active());
+  }
+  sender.join();
+}
+
+// The message is written directly at an 8-byte-aligned address below top.
+// Guards cover both ends, the unused leading region and all alignment gaps.
+void stack_boundaries() {
+  constexpr uint8_t guard=0xa7;
+  alignas(16) std::array<uint8_t,384> bytes;
+  const uint64_t base=reinterpret_cast<uint64_t>(bytes.data());
+  const uint32_t p=port(), s=port(3);
+  CHECK(!ipc::port_insert_member(p,s));
+  Registration reg(s);
+  uint32_t id=1000;
+  constexpr uint32_t trailers[]={8,12,20,52,60,68,68,68};
+  for (unsigned kind=0;kind<8;++kind) {
+    const uint32_t trailer=trailers[kind], need=kSize+trailer;
+    reg.configure(kRecv|kIdentity|(kind<<24),0);
+    for (unsigned offset=0;offset<8;++offset) {
+      const uint64_t bottom=base+32+offset;
+      const uint64_t first=(bottom+7)&~uint64_t(7);
+      const uint64_t exact=first+need;
+      send_message(p,++id);
+      reg.notify();
+      // Zero space, top below bottom, tiny capacities and a buffer that
+      // fits the wire bytes but misses the required alignment by one byte.
+      for (uint64_t original : {bottom-1,bottom,first,first+7,first+8,first+15,first+16,exact-1}) {
+        bytes.fill(guard);
+        auto expected=bytes;
+        uint64_t top=original;
+        const auto event=reg.collect(true,&top,bottom);
+        CHECK(event.fflags==ipc::MACH_RCV_TOO_LARGE && event.data==p);
+        CHECK(!event.ext[0] && event.ext[1]==need && top==original && reg.active());
+        if (original>=first+8) std::memcpy(expected.data()+(bottom-base)+4,&need,4);
+        if (original>=first+16) std::memcpy(expected.data()+(bottom-base)+12,&p,4);
+        CHECK(bytes==expected && ipc::peek(s,nullptr));
+      }
+      // First success retries the very same queued message with an exact fit.
+      // Remaining trials exercise every top residue and a spare aligned region.
+      for (unsigned spare=0;spare<16;++spare) {
+        bytes.fill(guard);
+        if (spare) {
+          send_message(p,++id);
+          reg.notify();
+        }
+        const uint64_t original=exact+spare;
+        const uint64_t wanted=first+8*(spare/8);
+        uint64_t top=original;
+        const auto event=reg.collect(true,&top,bottom);
+        CHECK(!event.fflags && event.data==0 && event.ext[1]==kSize);
+        CHECK(top==wanted && event.ext[0]==top && !(top&7));
+        CHECK(top>=bottom && top+need<=original && !reg.active());
+        Buffer copied{};
+        std::memcpy(copied.data(),bytes.data()+(top-base),need);
+        verify(copied,p,id,trailer);
+        for (size_t i=0;i<bytes.size();++i)
+          if (base+i<top || base+i>=top+need) CHECK(bytes[i]==guard);
+        CHECK(!ipc::peek(s,nullptr));
+      }
+    }
+  }
+  // Successive messages share one descending stack. A failed third attempt
+  // must preserve both delivered messages and leave the top unchanged.
+  const uint64_t bottom=base+25, initial=base+120;
+  uint64_t top=initial;
+  bytes.fill(guard);
+  send_message(p,82);
+  send_message(p,83);
+  send_message(p,84);
+  reg.notify();
+  reg.configure(kRecv,0);
+  auto a=reg.collect(true,&top,bottom);
+  CHECK(!a.fflags && a.ext[0]==base+80 && top==a.ext[0] && reg.active());
+  auto before=bytes;
+  reg.configure(kRecv|(1u<<24),0);
+  auto b=reg.collect(true,&top,bottom);
+  CHECK(!b.fflags && b.ext[0]==base+32 && top==b.ext[0] && reg.active());
+  CHECK(!std::memcmp(before.data()+76,bytes.data()+76,bytes.size()-76));
+  for (unsigned i=0;i<32;++i) CHECK(bytes[i]==guard);
+  Buffer msg{};
+  std::memcpy(msg.data(),bytes.data()+80,40);
+  verify(msg,p,82);
+  std::memcpy(msg.data(),bytes.data()+32,44);
+  verify(msg,p,83,12);
+  before=bytes;
+  auto c=reg.collect(true,&top,bottom);
+  CHECK(c.fflags==ipc::MACH_RCV_TOO_LARGE && c.ext[1]==44 && c.data==p);
+  CHECK(bytes==before && top==base+32 && reg.active());
+  Read(p).success(p,84,false);
+  reg.collect(false,&top,bottom);
+  CHECK(top==base+32 && bytes==before && !reg.active());
+}
+
+// Send the same right through the combined allocation and the normal
+// two-allocation path. A short receive must leave the transfer pending.
+void descriptor_bodies() {
+  const auto dst=port(), carried=port();
+  for (unsigned len : {0u, 28u, 64u, 112u, 240u, 512u, 516u}) {
+    std::array<uint32_t,160> in{}, out{};
+    const uint32_t size=40+len;
+    in[0]=0x80000000u;
+    in[1]=size;
+    in[5]=len;
+    in[6]=1;
+    in[7]=carried;
+    in[9]=20u<<16;  // MAKE_SEND
+    for (unsigned i=10;i<size/4;++i) in[i]=i^kCanary;
+    CHECK(!ipc::kernel_send(dst,20,reinterpret_cast<const uint8_t*>(in.data()),size));
+    {
+      ipc::IpcHold hold;
+      auto* m=ipc::g->ports[ipc::entry(dst)->port].head;
+      CHECK(m && m->ndesc==1 && m->body_len==len);
+      if (len==64 || len==512) CHECK(m->packed);
+      if (len==516) CHECK(!m->packed);
+    }
+    ipc::PortEvent ev{};
+    const auto addr=reinterpret_cast<uint64_t>(out.data());
+    CHECK(ipc::receive_into(dst,kRecv,addr,size,ev)==ipc::MACH_RCV_TOO_LARGE);
+    CHECK(ev.size==size+8 && ev.more && ev.member==dst);
+    CHECK(!ipc::receive_into(dst,kRecv,addr,sizeof(out),ev));
+    CHECK(ev.size==size && !ev.more && out[5]==len && out[6]==1 && out[7]==carried);
+    CHECK(out[9]==(17u<<16) && !std::memcmp(&in[10],&out[10],len));
+    uint32_t n=0;
+    CHECK(!ipc::port_get_refs(ipc::g_task,carried,0,&n) && n==1);
+    CHECK(!ipc::port_deallocate(carried));
+    CHECK(!ipc::port_get_refs(ipc::g_task,carried,0,&n) && n==0);
+  }
+}
+
+void payload_boundaries() {
+  const uint32_t p=port();
+  for (unsigned len : {0u,4u,8u,16u,20u,24u,28u,48u,52u,64u,112u,128u,152u,156u,
+                       240u,244u,256u,408u,412u,496u,512u,516u,1024u}) {
+    std::array<uint8_t,1152> input{}, output;
+    const uint32_t size=24+len;
+    std::memcpy(input.data()+4,&size,4);
+    std::memcpy(input.data()+20,&len,4);
+    for (uint32_t j=0;j<len;++j) input[24+j]=uint8_t((j*37+len)^0xa5);
+    CHECK(!ipc::kernel_send(p,20,input.data(),size));
+    output.fill(0xce);
+    const auto base=reinterpret_cast<uint64_t>(output.data());
+    const uint64_t first=(base+23)&~uint64_t(7);
+    ipc::PortEvent event{};
+    const uint64_t end=first+size+8;
+    CHECK(ipc::receive_into(p,kRecv,base+16,output.size()-16,event,end-1)==ipc::MACH_RCV_TOO_LARGE);
+    CHECK(event.size==size+8 && event.member==p && event.more);
+    output.fill(0xce);
+    CHECK(!ipc::receive_into(p,kRecv,base+16,output.size()-16,event,end));
+    CHECK(event.size==size && !event.more && event.address==first);
+    CHECK(!std::memcmp(output.data()+(first-base)+20,input.data()+20,len+4));
+    for (size_t i=0;i<output.size();++i)
+      if (base+i<first || base+i>=end) CHECK(output[i]==0xce);
+  }
+}
+}
+int main() {
+  idroid::shm::init();
+  idroid::ipc::init(25);
+  direct_and_invalid();
+  sizes_and_sets();
+  std::puts("PASS direct, invalid, empty, dead, FIFO, short buffers, ordinary mach_msg, multiple sets and member movement");
+  dispatch();
+  std::puts("PASS real EVFILT_MACHPORT collect, readiness, retry, active, competing take, generation and stack placement");
+  stack_boundaries();
+  payload_boundaries();
+  descriptor_bodies();
+  std::puts("PASS all trailer selectors, stack alignments, short/exact/retry and stacked canaries, 23 payload sizes");
+  competing_receivers();
+  racing_activation();
+  std::printf("PASS %u competing-receiver rounds and %u concurrent arrival/collect rounds\n",kRounds,kRounds);
+}

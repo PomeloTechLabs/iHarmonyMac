@@ -189,8 +189,15 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
-// Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
-uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size);
+// EVFILT_MACHPORT with MACH_RCV_MSG. Select, receive and sample the
+// remaining queue in one IPC transaction. An oversized message stays put.
+struct PortEvent {
+  uint64_t address{};
+  uint32_t size{}, member{};
+  bool more{};
+};
+uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, PortEvent& event,
+                      uint64_t stack_top = 0);
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);
