@@ -200,11 +200,13 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    AppStorage.setOrCreate('macHostForeground', true);
     MacJournal.event('foreground');
     hilog.info(0x1200, 'IHarmony', 'macOS host lifecycle foreground');
   }
 
   onBackground(): void {
+    AppStorage.setOrCreate('macHostForeground', false);
     MacJournal.event('background');
     MacJournal.flush();
     hilog.info(0x1200, 'IHarmony', 'macOS host lifecycle background');

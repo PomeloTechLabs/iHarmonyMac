@@ -14,7 +14,11 @@ namespace idroid::reuse {
 // introduce a new range. A protection change can never create ownership.
 class Ranges {
   struct Span { uint64_t lo, end; bool writable; };
-  static constexpr unsigned capacity = 512;
+  // Busy macOS apps (Safari/WebContent/WindowServer/Finder) routinely hold
+  // >512 anonymous mappings. Keep 4096 slots in lazy BSS (untouched pages
+  // cost no RAM) and evict the smallest span on overflow so multi-MiB heap
+  // arenas remain trackable and reclaimable.
+  static constexpr unsigned capacity = 4096;
   Span spans[capacity]{};
   unsigned count{};
 
@@ -34,7 +38,21 @@ class Ranges {
     count-=n;
   }
   void insert(unsigned i,Span s) {
-    if (count==capacity) return;
+    if (count==capacity) {
+      const uint64_t want=s.end-s.lo;
+      unsigned victim=capacity;
+      uint64_t smallest=want;
+      for (unsigned k=0;k<count;++k) {
+        const uint64_t len=spans[k].end-spans[k].lo;
+        if (len<smallest) {
+          smallest=len;
+          victim=k;
+        }
+      }
+      if (victim==capacity) return;
+      erase(victim,1);
+      if (victim<i) --i;
+    }
     memmove(spans+i+1,spans+i,(count-i)*sizeof(Span));
     spans[i]=s;
     ++count;

@@ -95,11 +95,29 @@ prepare_crate reims-vgpu abc5591f05303feed659d4236edfdef15c03aec7 \
 prepare_crate metal2vulkan ea3ae5c095719234b213ec521b67e16b5dffc6d5 \
   5fb1d7e0d8fb1f2ecf321e7cf66f4ad92541b2735759680b6fce170ee724530a \
   896b88298cb7c7405cbf539388da1b91725b4bf131fd8f140192d054ca14abc9
-apply_stack metal2vulkan metal2vulkan-ohos-int64 metal2vulkan-ohos-int64-narrow
-apply_once metal2vulkan metal2vulkan-ohos-pool
+apply_stack metal2vulkan metal2vulkan-ohos-int64 metal2vulkan-ohos-int64-narrow \
+  metal2vulkan-ohos-int64-carry
 # Imported Windows checkouts can have CRLF on Cargo.toml only.
-writer_probe metal2vulkan metal2vulkan-ohos-duration
-writer_probe metal2vulkan metal2vulkan-ohos-writer
+if [[ ${MINE_BUILD_GPU_TIMING:-0} == 1 ]]; then
+  if ! (cd "$base/metal2vulkan" && git apply --no-index --ignore-space-change --reverse --check "$patches/metal2vulkan-ohos-timing-defaults.patch" 2>/dev/null); then
+    if (cd "$base/metal2vulkan" && git apply --no-index --reverse --check "$patches/metal2vulkan-ohos-perf-defaults.patch" 2>/dev/null); then
+      (cd "$base/metal2vulkan" && git apply --no-index --reverse "$patches/metal2vulkan-ohos-perf-defaults.patch")
+    fi
+    apply_once metal2vulkan metal2vulkan-ohos-pool
+    writer_probe metal2vulkan metal2vulkan-ohos-duration
+    writer_probe metal2vulkan metal2vulkan-ohos-writer
+    writer_probe metal2vulkan metal2vulkan-ohos-timing-defaults
+  fi
+else
+  if (cd "$base/metal2vulkan" && git apply --no-index --ignore-space-change --reverse --check "$patches/metal2vulkan-ohos-timing-defaults.patch" 2>/dev/null); then
+    (cd "$base/metal2vulkan" && git apply --no-index --ignore-space-change --reverse "$patches/metal2vulkan-ohos-timing-defaults.patch")
+  fi
+  if ! (cd "$base/metal2vulkan" && git apply --no-index --reverse --check "$patches/metal2vulkan-ohos-perf-defaults.patch" 2>/dev/null); then
+    writer_probe metal2vulkan metal2vulkan-ohos-duration
+  fi
+  writer_probe metal2vulkan metal2vulkan-ohos-writer
+  apply_stack metal2vulkan metal2vulkan-ohos-pool metal2vulkan-ohos-perf-defaults
+fi
 # Some existing GPU worktrees came from a Windows checkout.
 runtime="$base/metal2vulkan/crates/metal2vulkan-runtime"
 for source in "$runtime/Cargo.toml" "$runtime"/src/{lib,instance,floor,device,error,error/basis,pipeline,cache,reaper,render,render_pass,render_encoder,depth_stencil,own,blit/samples,memory,texture,surface,tests/floor,tests/feature_enables,tests/chroma_makes,tests/validation,tests/layouts,tests/draw,tests/render,tests/subgroup_sizes,arrays,encoder,tests/arrays,kernel_map,tests/kernel_map}.rs \
@@ -117,21 +135,37 @@ apply_stack metal2vulkan metal2vulkan-ohos-workgroup metal2vulkan-ohos-log \
   metal2vulkan-ohos-static-discard metal2vulkan-ohos-sampled-views metal2vulkan-ohos-direct-shapes \
   metal2vulkan-ohos-guarded-write metal2vulkan-ohos-nil-read-test metal2vulkan-ohos-guarded-direct
 apply_stack metal2vulkan metal2vulkan-ohos-checkpoint metal2vulkan-ohos-checkpoint-refresh \
-  metal2vulkan-ohos-static-cache
+  metal2vulkan-ohos-static-cache metal2vulkan-ohos-static-cache-opt metal2vulkan-ohos-cache-persist
 apply_stack metal2vulkan metal2vulkan-ohos-test-ceiling metal2vulkan-ohos-icd-fixture \
   metal2vulkan-ohos-icd-layouts metal2vulkan-ohos-icd-counters metal2vulkan-ohos-icd-minimal \
   metal2vulkan-ohos-icd-profile metal2vulkan-ohos-icd-image-query
+apply_once metal2vulkan metal2vulkan-ohos-icd-full-features
 cp "$patches/metal2vulkan-ohos-vulkan12.rs" "$runtime/src/ohos_vulkan12.rs"
 apply_stack reims-vgpu reims-ohos-startup reims-ohos-gpu-profiles
+x90_perf_applied() (
+  cd "$base/reims-vgpu"
+  git apply --no-index --reverse --check "$patches/reims-ohos-x90-perf.patch" 2>/dev/null
+)
+perf_memory_applied() (
+  cd "$base/reims-vgpu"
+  git apply --no-index --reverse --check "$patches/reims-ohos-perf-memory.patch" 2>/dev/null \
+    || git apply --no-index --reverse --check "$patches/reims-ohos-x90-perf.patch" 2>/dev/null
+)
 apply_once reims-vgpu reims-ohos-cache
 apply_once reims-vgpu reims-ohos-window
 apply_once reims-vgpu reims-ohos-pacing
 apply_once reims-vgpu reims-ohos-pool
 apply_once reims-vgpu reims-ohos-refresh
-apply_once reims-vgpu reims-ohos-queue
-apply_once reims-vgpu reims-ohos-walk
-apply_once reims-vgpu reims-ohos-parts
-apply_once reims-vgpu reims-ohos-whole
+if ! perf_memory_applied; then
+  apply_once reims-vgpu reims-ohos-queue
+fi
+if ! x90_perf_applied; then
+  apply_once reims-vgpu reims-ohos-walk
+  apply_once reims-vgpu reims-ohos-parts
+fi
+if ! perf_memory_applied; then
+  apply_once reims-vgpu reims-ohos-whole
+fi
 writer_probe reims-vgpu reims-ohos-writer
 # Check the stack together, as each overlay extends the earlier hunks.
 page_stack_ready() (
@@ -140,19 +174,24 @@ page_stack_ready() (
   if [[ ${1:-} == sparse ]]; then stack+=("$patches/reims-ohos-sparse.patch"); fi
   cat "${stack[@]}" | git apply --no-index --reverse --check -
 )
-if ! page_stack_ready sparse 2>/dev/null; then
-  if ! page_stack_ready 2>/dev/null; then
-    if ! (cd "$base/reims-vgpu" && git apply --no-index --reverse --check "$patches/reims-ohos-merge.patch" 2>/dev/null); then
-      apply_once reims-vgpu reims-ohos-pages
-      apply_once reims-vgpu reims-ohos-merge
+if ! perf_memory_applied; then
+  if ! page_stack_ready sparse 2>/dev/null; then
+    if ! page_stack_ready 2>/dev/null; then
+      if ! (cd "$base/reims-vgpu" && git apply --no-index --reverse --check "$patches/reims-ohos-merge.patch" 2>/dev/null); then
+        apply_once reims-vgpu reims-ohos-pages
+        apply_once reims-vgpu reims-ohos-merge
+      fi
+      apply_once reims-vgpu reims-ohos-neon
+      page_stack_ready
     fi
-    apply_once reims-vgpu reims-ohos-neon
-    page_stack_ready
+    apply_once reims-vgpu reims-ohos-sparse
+    page_stack_ready sparse
   fi
-  apply_once reims-vgpu reims-ohos-sparse
-  page_stack_ready sparse
+  apply_once reims-vgpu reims-ohos-perf-memory
 fi
-apply_once reims-vgpu reims-ohos-control
+if ! x90_perf_applied; then
+  apply_once reims-vgpu reims-ohos-control
+fi
 # rt_window's successful swap branch builds on the draw diagnostics.
 # The release overlay extends the swap hunks in present.rs only. On a
 # prepared checkout verify the independent window and draw hunks too.
@@ -160,8 +199,15 @@ if (cd "$base/reims-vgpu" && git apply --no-index --reverse --check "$patches/re
   # Frame tracing extends the release and swap callbacks in present.rs.
   (cd "$base/reims-vgpu" && git apply --no-index --reverse --check \
     --exclude=crates/reims-vgpu/src/graphics/present.rs "$patches/reims-ohos-swap.patch")
-  (cd "$base/reims-vgpu" && git apply --no-index --reverse --check \
-    --exclude=crates/reims-vgpu/src/graphics/rt_window.rs "$patches/reims-ohos-draw.patch")
+  if x90_perf_applied; then
+    (cd "$base/reims-vgpu" && git apply --no-index --reverse --check \
+      --exclude=crates/reims-vgpu/src/graphics/rt_window.rs \
+      --exclude=crates/reims-vgpu/src/lib.rs \
+      --exclude=crates/reims-vgpu-c/src/lib.rs "$patches/reims-ohos-draw.patch")
+  else
+    (cd "$base/reims-vgpu" && git apply --no-index --reverse --check \
+      --exclude=crates/reims-vgpu/src/graphics/rt_window.rs "$patches/reims-ohos-draw.patch")
+  fi
 elif (cd "$base/reims-vgpu" && git apply --no-index --reverse --check "$patches/reims-ohos-release.patch" 2>/dev/null); then
   (cd "$base/reims-vgpu" && git apply --no-index --reverse --check \
     --exclude=crates/reims-vgpu/src/graphics/present.rs "$patches/reims-ohos-swap.patch")
@@ -207,8 +253,11 @@ x90_unpatch() (
 if (cd "$base/metal2vulkan" && git apply --no-index --reverse --check "$x90_patch" 2>/dev/null); then
   x90_unpatch
 fi
-apply_once metal2vulkan metal2vulkan-ohos-vertex-half
+apply_stack metal2vulkan metal2vulkan-ohos-vertex-half \
+  metal2vulkan-ohos-legacy-fastpath metal2vulkan-ohos-static-opt \
+  metal2vulkan-ohos-static-stencil-fix metal2vulkan-ohos-dynamic-dedup
 apply_once reims-vgpu reims-ohos-vertex-half
+apply_once reims-vgpu reims-ohos-x90-perf
 cp "$patches/metal2vulkan-ohos-vertex-half.rs" "$runtime/src/ohos_vertex_half.rs"
 if [[ ${1:-} == --test-x90 || ${1:-} == --test-x90-noopt ]]; then
   apply_once metal2vulkan metal2vulkan-ohos-x90-trial
@@ -242,7 +291,8 @@ cargo rustc --manifest-path "$base/reims-vgpu/Cargo.toml" --release --target "$t
   }
 so="$base/target/$target/release/libreims_vgpu_c.so"
 for symbol in rvg_ohos_control_submit_offset rvg_ohos_set_native_window rvg_ohos_presented rvg_ohos_wait_presented \
-              rvg_ohos_draw_progress rvg_ohos_draw_ticket rvg_ohos_wait_draw rvg_ohos_video; do
+              rvg_ohos_draw_progress rvg_ohos_draw_ticket rvg_ohos_wait_draw rvg_ohos_video \
+              rvg_ohos_compiling rvg_ohos_session_idle; do
   llvm-nm -D --defined-only "$so" | grep -E " T $symbol$"
 done
 llvm-strip --strip-unneeded "$so" -o "$dest/$output"

@@ -27,6 +27,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
+#include <malloc.h>
 #include <signal.h>
 #include <string>
 #include <string_view>
@@ -71,6 +72,8 @@ idroid::boot::Display gpu_display;  // guarded by gpu_mutex
 std::string gpu_name;  // guarded by gpu_mutex, published with Ready
 using DeviceName = const char* (*)();
 DeviceName read_device_name;
+using SessionIdle = void (*)();
+std::atomic<SessionIdle> notify_gpu_idle{nullptr};
 void update_gpu_state(GpuState);
 void gpu_ready() {
   if (read_device_name) {
@@ -369,9 +372,20 @@ void run_gpu_host(const std::string& dir, bool trace, bool panel, idroid::boot::
       else OH_LOG_Print(LOG_APP, LOG_WARN, kDomain, kTag, "OHOS panel unavailable, using readback");
     }
     const auto socket_path = dir + "/idroid-gpu.sock";
-    const char* argv[] = {"gpu-host", trace ? "--trace-draws" : "-v", "--surface-ram", "512", socket_path.c_str(), nullptr};
+    const bool verbose = !trace && access((dir + "/macos-gpu-verbose").c_str(), F_OK) == 0;
+    const char* argv[6] = {};
+    int argc = 0;
+    argv[argc++] = "gpu-host";
+    if (trace) argv[argc++] = "--trace-draws";
+    else if (verbose) argv[argc++] = "-v";
+    argv[argc++] = "--surface-ram";
+    argv[argc++] = "512";
+    argv[argc++] = socket_path.c_str();
+    argv[argc] = nullptr;
     read_device_name = reinterpret_cast<DeviceName>(dlsym(host, "idroid_gpu_name"));
-    const int status = run(5, const_cast<char**>(argv), gpu_ready);
+    notify_gpu_idle.store(reinterpret_cast<SessionIdle>(dlsym(host, "idroid_gpu_session_idle")),
+                          std::memory_order_release);
+    const int status = run(argc, const_cast<char**>(argv), gpu_ready);
     diagnostics.record("gpu host stopped status=%d", status);
     OH_LOG_Print(LOG_APP, LOG_ERROR, kDomain, kTag, "GPU host stopped with status %{public}d", status);
   } else {
@@ -960,6 +974,25 @@ void child_exited(int32_t pid, int32_t signal) {
     } else if (g_session.stage_index < 4) {
       g_session.stage_detail = "任务已正常完成";
     }
+    if (!retry) {
+      auto idle_fn = notify_gpu_idle.load(std::memory_order_acquire);
+      try {
+        std::thread([idle_fn] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(300));
+          {
+            std::lock_guard lock(g_session.mutex);
+            if (g_session.running) return;
+          }
+          if (idle_fn) idle_fn();
+          constexpr int kFlushTcache = -1002;
+          constexpr int kPurge = -101;
+          constexpr int kPurgeAll = -104;
+          (void)mallopt(kFlushTcache, 0);
+          (void)mallopt(kPurge, 0);
+          (void)mallopt(kPurgeAll, 0);
+        }).detach();
+      } catch (...) {}
+    }
   }
 }
 
@@ -1043,12 +1076,31 @@ int start_child(const char* dir, const char* mode, const char* resources, const 
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel) != 0) return -errno;
   std::string params = std::string(mode) + "\n" + dir + "\n" + resources;
   if (!strncmp(mode, "macos-", 6)) {
+    auto detect_refresh = [&]() -> uint32_t {
+      uint32_t rate = 60u;
+      if (void* dm = dlopen("libnative_display_manager.so", RTLD_LAZY | RTLD_LOCAL)) {
+        using GetRate = int32_t (*)(uint32_t*);
+        if (auto get_rate = reinterpret_cast<GetRate>(
+                dlsym(dm, "OH_NativeDisplayManager_GetDefaultDisplayRefreshRate"))) {
+          uint32_t hz = 0;
+          if (get_rate(&hz) == 0 && hz >= 60) {
+            rate = hz > 120 ? 120u : hz;
+          }
+        }
+      }
+      return rate;
+    };
     std::lock_guard lock(gpu_mutex);
+    const bool legacy = diagnostics.legacy_gpu();
+    const bool high_refresh = !gpu_display.compatibility && !gpu_display.readback && !legacy;
+    const uint32_t refresh_hz = high_refresh ? detect_refresh() : 60u;
     params += "\n" + chip + "\n" + gpu_name;
     // The worker owns the imported volume. Pass the selected renderer
     // profile with this launch instead of remembering it in the volume.
     params += '\n';
-    params += gpu_display.worker_profile(diagnostics.legacy_gpu());
+    params += gpu_display.worker_profile(legacy);
+    params += '\n';
+    params += std::to_string(refresh_hz);
   }
   int pressure[2] = {-1, -1};
   const bool desktop = strstr(mode, "desktop") || !strcmp(mode, "macos-native-ui-test");
@@ -1305,6 +1357,8 @@ napi_value inspect_environment(napi_env env, napi_callback_info info) {
                                    access((pac_dir + "/images").c_str(), R_OK) == 0;
   const bool no_wireless = access((dir + "/macos-no-wireless-hardware").c_str(), F_OK) == 0;
   const bool setup_ramdisk = access((dir + "/macos-setup-ramdisk").c_str(), F_OK) == 0;
+  const bool apple_push = access((dir + "/macos-apple-push").c_str(), F_OK) == 0;
+  const bool app_services = access((dir + "/macos-app-services").c_str(), F_OK) == 0;
   const bool panel_small = access((dir + "/macos-panel-small").c_str(), F_OK) == 0;
   const bool panel_readback = access((dir + "/macos-panel-readback").c_str(), F_OK) == 0;
 
@@ -1360,6 +1414,8 @@ napi_value inspect_environment(napi_env env, napi_callback_info info) {
   json += ",\"testProfileReady\":" + std::string(test_profile_ready ? "true" : "false");
   json += ",\"noWirelessHardware\":" + std::string(no_wireless ? "true" : "false");
   json += ",\"setupRamdisk\":" + std::string(setup_ramdisk ? "true" : "false");
+  json += ",\"applePush\":" + std::string(apple_push ? "true" : "false");
+  json += ",\"appServices\":" + std::string(app_services ? "true" : "false");
   json += ",\"panelSmall\":" + std::string(panel_small ? "true" : "false");
 #ifndef NDEBUG
   json += ",\"desktopBalanceAvailable\":true";
@@ -1425,6 +1481,8 @@ napi_value set_config_flag(napi_env env, napi_callback_info info) {
     const char* file = nullptr;
     if (name == "no-wireless") file = "/macos-no-wireless-hardware";
     else if (name == "setup-ramdisk") file = "/macos-setup-ramdisk";
+    else if (name == "apple-push") file = "/macos-apple-push";
+    else if (name == "app-services") file = "/macos-app-services";
     else if (name == "panel-small") file = "/macos-panel-small";
 #ifndef NDEBUG
     else if (name == "desktop-balance") file = "/macos-desktop-balance";
@@ -1736,11 +1794,19 @@ napi_value report_memory_level(napi_env env, napi_callback_info info) {
   if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) == napi_ok && argc &&
       napi_get_value_int32(env, arg, &value) == napi_ok) {
     const auto note = idroid::pressure::level(value);
-    std::lock_guard lock(g_session.mutex);
-    if (note && g_session.running && g_session.pressure_fd >= 0 &&
-        (note != idroid::pressure::normal || note != g_session.last_pressure)) {
-      sent = send(g_session.pressure_fd, &note, 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1;
-      if (sent) g_session.last_pressure = note;
+    {
+      std::lock_guard lock(g_session.mutex);
+      if (note && g_session.running && g_session.pressure_fd >= 0 &&
+          (note != idroid::pressure::normal || note != g_session.last_pressure)) {
+        sent = send(g_session.pressure_fd, &note, 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1;
+        if (sent) g_session.last_pressure = note;
+      }
+    }
+    if (note == idroid::pressure::warning || note == idroid::pressure::critical) {
+      // Forward guest pressure first; then flush host caller thread cache.
+      const int flushed = mallopt(M_FLUSH_THREAD_CACHE, 0);
+      OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag,
+                   "macOS host mallopt flush note=%u rc=%d", unsigned(note), flushed);
     }
   }
   napi_get_boolean(env, sent, &result);
@@ -1810,8 +1876,15 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
   const auto chip = chip_at == std::string::npos ? "" : params.substr(chip_at + 1, gpu_at - chip_at - 1);
   const auto profile_at = gpu_at == std::string::npos ? std::string::npos : params.find('\n', gpu_at + 1);
   const auto gpu = gpu_at == std::string::npos ? "" : params.substr(gpu_at + 1, profile_at - gpu_at - 1);
+  const auto refresh_at = profile_at == std::string::npos ? std::string::npos : params.find('\n', profile_at + 1);
   const auto profile = profile_at == std::string::npos ? std::string_view{} :
-      std::string_view(params).substr(profile_at + 1);
+      std::string_view(params).substr(profile_at + 1,
+          refresh_at == std::string::npos ? std::string_view::npos : refresh_at - profile_at - 1);
+  uint32_t host_refresh_hz = 60;
+  if (refresh_at != std::string::npos) {
+    const unsigned long parsed = strtoul(params.c_str() + refresh_at + 1, nullptr, 10);
+    if (parsed >= 60 && parsed <= 120) host_refresh_hz = static_cast<uint32_t>(parsed);
+  }
   const bool defer_web = idroid::boot::Display::defer_web(profile);
   printf("ncp entry mode=%s uid=%d page=%ld\n", mode.c_str(), getuid(), sysconf(_SC_PAGESIZE));
 #ifndef MINE_RUNTIME_CHILD
@@ -1855,6 +1928,17 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
   const bool imported_desktop = mode == "macos-native-full-desktop";
   const bool ui_test = imported_desktop || mode == "macos-native-ui-test";
   if (imported_desktop && !first_run_native_cache(dir)) _exit(125);
+  // Read the host preference once per session, before PID 1 scans its jobs.
+  if (ui_test && access((dir + "/macos-apple-push").c_str(), F_OK) == 0)
+    setenv("MINE_MAC_APPLE_PUSH", "1", 1);
+  else
+    unsetenv("MINE_MAC_APPLE_PUSH");
+  if (ui_test) printf("macOS Apple push job enabled=%d\n", int(getenv("MINE_MAC_APPLE_PUSH") != nullptr));
+  if (ui_test && access((dir + "/macos-app-services").c_str(), F_OK) == 0)
+    setenv("MINE_MAC_APP_SERVICES", "1", 1);
+  else
+    unsetenv("MINE_MAC_APP_SERVICES");
+  if (ui_test) printf("macOS extended app services enabled=%d\n", int(getenv("MINE_MAC_APP_SERVICES") != nullptr));
   const bool native_desktop = (ui_test && !imported_desktop) || mode == "macos-native-test-desktop";
   const bool test_desktop = mode == "macos-test-desktop" || native_desktop;
   const bool native_metal = mode == "macos-native-metal";
@@ -1986,10 +2070,23 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
         if (access((dir + "/macos-ui-waits").c_str(), F_OK) == 0)
           setenv("MINE_TEST_UI_WAITS", "1", 1);
 #endif
+        // Set defaults without overwriting explicit opt-out ("0") values.
         for (const char* flag : {"MINE_TEST_SERVICE_MEMORY", "MINE_TEST_WINDOW_RESERVE",
              "MINE_TEST_LOCAL_SERVICES", "MINE_TEST_SERVICE_BUDGET", "MINE_TEST_RESERVE_MEMORY",
-             "MINE_TEST_CACHE_SOURCE", "MINE_TEST_CACHE_COMPACT", "MINE_TEST_CACHE_LONG"})
-          setenv(flag, "1", 1);
+             "MINE_TEST_CACHE_SOURCE", "MINE_TEST_CACHE_COMPACT",
+             "MINE_TEST_TRACKED_REUSE"})
+          setenv(flag, "1", 0);
+        if (access((dir + "/macos-no-tracked-reuse").c_str(), F_OK) == 0)
+          setenv("MINE_TEST_TRACKED_REUSE", "0", 1);
+        if (access((dir + "/macos-no-service-heap").c_str(), F_OK) == 0)
+          setenv("MINE_TEST_SERVICE_HEAP", "0", 1);
+        if (access((dir + "/macos-no-cache-pretrim").c_str(), F_OK) == 0)
+          setenv("MINE_TEST_CACHE_PRETRIM", "0", 1);
+        printf("macOS policy tracked_reuse=%s service_heap=%s pretrim=%s refresh_hz=%u\n",
+               getenv("MINE_TEST_TRACKED_REUSE") ? getenv("MINE_TEST_TRACKED_REUSE") : "default",
+               getenv("MINE_TEST_SERVICE_HEAP") ? getenv("MINE_TEST_SERVICE_HEAP") : "default",
+               getenv("MINE_TEST_CACHE_PRETRIM") ? getenv("MINE_TEST_CACHE_PRETRIM") : "default",
+               host_refresh_hz);
         const bool pcm = idroid::mac_audio::output >= 0 &&
             idroid::mac_audio::prepare(root + idroid::path::kMacDataMount, resources);
         if (pcm) setenv("MINE_TEST_CLOCK_24MHZ", "1", 1);
@@ -2189,14 +2286,23 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
                              "--share-cache-text", (cli_test || native_abi || native_desktop || imported_desktop) ? "--native-pauth" : "--rewritten-pauth", "--breakpoint-svc",
                              "--host-tls"};
     int argc = 16;
+    char refresh_arg[16]{};
+    uint32_t target_refresh = ui_test ? host_refresh_hz : 60;
 #ifndef NDEBUG
     // Compare Core Animation pacing with the measured 120 Hz native
     // panel. Keep ordinary starts and non-UI checks on their defaults.
     if (ui_test && access((dir + "/macos-panel-beat120").c_str(), F_OK) == 0) {
-      command[argc++] = "--refresh";
-      command[argc++] = "120";
+      target_refresh = 120;
     }
 #endif
+    if (ui_test && access((dir + "/macos-panel-beat60").c_str(), F_OK) == 0) {
+      target_refresh = 60;
+    }
+    if (ui_test && target_refresh > 60 && target_refresh <= 120) {
+      snprintf(refresh_arg, sizeof refresh_arg, "%u", target_refresh);
+      command[argc++] = "--refresh";
+      command[argc++] = refresh_arg;
+    }
     const std::string cache = dir + (first_run_native_cache(dir) ? kImportedCache : "/macos-pac");
     if (imported_desktop || cli_test || native_abi || native_desktop) {
       // Keep the installed cache and prepared system available for comparison.

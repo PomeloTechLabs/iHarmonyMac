@@ -10,6 +10,7 @@
 #pragma once
 #include <cstdint>
 #include <ucontext.h>
+#include <sys/types.h>
 
 namespace idroid {
 struct ThreadHost;
@@ -64,6 +65,12 @@ const char* mounted_guest_path(const char* guest, char* out);
 size_t active_fsids(int32_t (*ids)[2], size_t capacity);
 void configure_macos_audit();
 void init_local_sockets(bool datagrams);
+// Guest descriptor transitions are shared by kevent and the raw spawn actions.
+bool net_monitor_fd(int fd);
+int net_close_fd(int fd);
+int net_duplicate_fd(int from, int arg, int command);
+pid_t fork_with_monitors(pid_t (*run)());
+void net_exec();
 bool readonly_volume(const char* host_path);
 void boot_volume_uuid(uint8_t out[16]);
 struct MountedVolume {

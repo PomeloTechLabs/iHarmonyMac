@@ -2,6 +2,9 @@
 #pragma once
 #include "mac_cxx.h"
 #include "zone_sdk.h"
+#include <algorithm>
+#include <array>
+#include <string_view>
 #include <unistd.h>
 
 namespace idroid::mac_tlv {
@@ -165,7 +168,9 @@ inline bool uses_foundation_callback(const unsigned char* text, int fd, uint64_t
   if (!text || word(text+4) < 72 || (word(text+4)-72)%80 ||
       word(text+64) != (word(text+4)-72)/80 ||
       word(text+40) || word(text+44) || word(text+52) || word(text+48)>length) return false;
-  static constexpr const char* selectors[] = {
+  // Match the callback selectors registered by guest/notification_runtime.m.
+  // Sort once at compile time. Methods without arguments need no table scan.
+  static constexpr std::string_view selectors[] = {
     "addOperationWithBlock:", "addObserverForName:object:queue:usingBlock:",
     "dataTaskWithRequest:completionHandler:", "dataTaskWithURL:completionHandler:",
     "enumerateObjectsUsingBlock:", "enumerateObjectsWithOptions:usingBlock:",
@@ -178,13 +183,32 @@ inline bool uses_foundation_callback(const unsigned char* text, int fd, uint64_t
     "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:",
     "scheduledTimerWithTimeInterval:repeats:block:", "timerWithTimeInterval:repeats:block:",
     "setInterruptionHandler:", "setInvalidationHandler:", "remoteObjectProxyWithErrorHandler:",
-    "remoteObjectProxy", "synchronousRemoteObjectProxyWithErrorHandler:",
+    "synchronousRemoteObjectProxyWithErrorHandler:",
+    "getFileProviderServicesForItemAtURL:completionHandler:", "generateTokenWithCompletionHandler:",
     "requestAuthorizationWithOptions:completionHandler:",
     "addNotificationRequest:withCompletionHandler:",
+    "getDeliveredNotificationsWithCompletionHandler:", "getPendingNotificationRequestsWithCompletionHandler:",
+    "getNotificationSettingsWithCompletionHandler:", "getNotificationCategoriesWithCompletionHandler:",
     "addGlobalMonitorForEventsMatchingMask:handler:",
     "addLocalMonitorForEventsMatchingMask:handler:",
-    "enumerateWindowsWithOptions:usingBlock:", "performAsCurrentDrawingAppearance:"
+    "enumerateWindowsWithOptions:usingBlock:", "performAsCurrentDrawingAppearance:",
+    "openApplicationAtURL:configuration:completionHandler:", "openURL:configuration:completionHandler:",
+    "openURLs:withApplicationAtURL:configuration:completionHandler:",
+    "beginSheet:completionHandler:", "beginCriticalSheet:completionHandler:",
+    "beginSheetModalForWindow:completionHandler:", "beginWithCompletionHandler:",
+    "runAnimationGroup:", "runAnimationGroup:completionHandler:",
+    "requestAccessForMediaType:completionHandler:", "loadValuesAsynchronouslyForKeys:completionHandler:",
+    "finishWritingWithCompletionHandler:", "requestMediaDataWhenReadyOnQueue:usingBlock:",
+    "getDomainsWithCompletionHandler:", "addDomain:completionHandler:", "removeDomain:completionHandler:",
+    "removeAllDomainsWithCompletionHandler:", "requestAuthorizationForAccessLevel:handler:",
+    "performChanges:completionHandler:", "getShareableContentWithCompletionHandler:",
+    "getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"
   };
+  static constexpr auto sorted = [] {
+    auto table = std::to_array(selectors);
+    std::sort(table.begin(), table.end());
+    return table;
+  }();
   for (uint32_t i=0; i<word(text+64); ++i) {
     const auto* s = text + 72 + 80*i;
     if (memcmp(s,"__objc_methname",16) || memcmp(s+16,"__TEXT",7)) continue;
@@ -200,13 +224,12 @@ inline bool uses_foundation_callback(const unsigned char* text, int fd, uint64_t
         if (buffer[j]) {
           if (used < sizeof name) name[used++] = buffer[j];
         } else {
-          if (used && used < sizeof name &&
-              (name[0]=='e' || name[0]=='i' || name[0]=='a' || name[0]=='d' ||
-               name[0]=='r' || name[0]=='s' || name[0]=='t' || name[0]=='c' || name[0]=='p')) {
-            name[used] = 0;
-            if (stack && (!strcmp(name,"retain") || !strcmp(name,"release") ||
-                          !strcmp(name,"copy") || !strcmp(name,"copyWithZone:"))) return true;
-            for (auto selector : selectors) if (!strcmp(name,selector)) return true;
+          if (used && used < sizeof name) {
+            const std::string_view selector{name, used};
+            if (stack && (selector=="retain" || selector=="release" ||
+                          selector=="copy" || selector=="copyWithZone:")) return true;
+            if (selector=="remoteObjectProxy" || (selector.back()==':' &&
+                std::binary_search(sorted.begin(), sorted.end(), selector))) return true;
           }
           used = 0;
         }

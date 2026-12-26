@@ -234,7 +234,7 @@ export struct MacLauncher {
           Column({ space: 1 }) {
             Text('旧柚果易通').fontSize(15).fontWeight(FontWeight.Bold).fontColor($r('app.color.mac_text'))
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(TECH_PREVIEW ? '鸿蒙桌面 · 1.0.4' : '桌面兼容环境').fontSize(10.5).fontColor($r('app.color.mac_muted'))
+            Text(TECH_PREVIEW ? '鸿蒙桌面 · 1.0.5' : '桌面兼容环境').fontSize(10.5).fontColor($r('app.color.mac_muted'))
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 
           Button({ type: ButtonType.Circle }) {
@@ -446,7 +446,7 @@ export struct MacLauncher {
         GridItem() {
           this.statusCard(
             '系统镜像',
-            this.importState.active ? (this.env.fullImportReady ? '微信 Mac 版' : 'macOS 27.2.1') :
+            this.importState.active ? (this.env.fullImportReady ? 'Mac 应用（DMG）' : 'macOS 27.2.1') :
               (this.env.fullImportReady ? 'macOS 27.2.1' : (this.env.minimalRootReady ? '精简卷' : '未就绪')),
             this.importState.active ? '导入中' : (this.env.fullImportReady ? '已就绪' : '待导入'),
             this.env.fullImportReady,

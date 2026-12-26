@@ -129,12 +129,26 @@ export struct RuntimeConfigPanel {
           this.env.panelSmall,
           (val: boolean) => { this.toggleNativeFlag('panel-small', val, '性能分辨率'); }
         )
+        Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
+        this.toggleRow(
+          'Apple 推送服务（实验性）',
+          '允许 macOS 启动 apsd 并连接 Apple 推送服务。若启动变慢或反复退出，请关闭此项。下次启动桌面时生效。',
+          this.env.applePush,
+          (val: boolean) => { this.toggleNativeFlag('apple-push', val, 'Apple 推送服务'); }
+        )
+        Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
+        this.toggleRow(
+          '扩展应用服务（实验性）',
+          '允许 macOS 启动后台任务调度、文稿版本、媒体控制和通知中心。可能增加内存占用或延长启动时间。下次启动桌面时生效。',
+          this.env.appServices,
+          (val: boolean) => { this.toggleNativeFlag('app-services', val, '扩展应用服务'); }
+        )
         if (!TECH_PREVIEW) {
         if (this.env.desktopBalanceAvailable) {
           Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
           this.toggleRow(
             '优先保障前台应用（实验性）',
-            '在 ，内存紧张时会提醒应用释放网页缓存，并推迟部分后台服务启动。完全退出应用再启动生效。',
+            '内存紧张时会提醒应用释放网页缓存，并推迟部分后台服务启动。完全退出应用再启动生效。',
             this.env.desktopBalance,
             (val: boolean) => { this.toggleNativeFlag('desktop-balance', val, '优先保障前台应用'); }
           )
@@ -142,7 +156,7 @@ export struct RuntimeConfigPanel {
             Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
             this.toggleRow(
               '精简后台服务（实验性）',
-              '为多窗口操作预留内存。暂停容器内的 App Store、局域网内容缓存、网络共享发现与自动挂载、查找配件、部分电源提示和统计服务。完全退出应用再启动生效。',
+              '为多窗口操作预留内存。暂停容器内的局域网内容缓存、网络共享发现与自动挂载、查找配件、部分电源提示和统计服务。完全退出应用再启动生效。',
               this.env.desktopLocal,
               (val: boolean) => { this.toggleNativeFlag('desktop-local', val, '精简后台服务'); }
             )

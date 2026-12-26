@@ -1,6 +1,8 @@
 //! Vulkan 1.2 equivalents of the device features and commands used by the runtime.
 use ash::{vk, Device, Instance};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_void, CStr};
+use std::sync::{Mutex, PoisonError};
 
 macro_rules! promoted {
     ($( $field:ident, $ty:ident, $ext:path, [$($bit:ident),+] );+ $(;)?) => {
@@ -177,4 +179,215 @@ pub(crate) unsafe fn format_features(
         let extend = |bits: vk::FormatFeatureFlags| vk::FormatFeatureFlags2::from_raw(bits.as_raw().into());
         (extend(old.linear_tiling_features), extend(old.optimal_tiling_features))
     }
+}
+
+const IMAGE_REQ_CACHE_LIMIT: usize = 256;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ImageReqKey {
+    flags: u32,
+    image_type: i32,
+    format: i32,
+    extent: [u32; 3],
+    mip_levels: u32,
+    array_layers: u32,
+    samples: u32,
+    tiling: i32,
+    usage: u32,
+    sharing_mode: i32,
+    view_formats: Vec<i32>,
+}
+
+impl ImageReqKey {
+    fn from_info(info: &vk::ImageCreateInfo<'_>, view_formats: &[vk::Format]) -> Self {
+        Self {
+            flags: info.flags.as_raw(),
+            image_type: info.image_type.as_raw(),
+            format: info.format.as_raw(),
+            extent: [info.extent.width, info.extent.height, info.extent.depth],
+            mip_levels: info.mip_levels,
+            array_layers: info.array_layers,
+            samples: info.samples.as_raw(),
+            tiling: info.tiling.as_raw(),
+            usage: info.usage.as_raw(),
+            sharing_mode: info.sharing_mode.as_raw(),
+            view_formats: view_formats.iter().map(|f| f.as_raw()).collect(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ImageReqEntries {
+    map: HashMap<ImageReqKey, (vk::MemoryRequirements, bool)>,
+    order: VecDeque<ImageReqKey>,
+}
+
+/// Bounded cache of fallback `vkCreateImage` memory-requirement queries on drivers
+/// without `VK_KHR_maintenance4`.
+#[derive(Default)]
+pub(crate) struct ImageReqCache {
+    inner: Mutex<ImageReqEntries>,
+}
+
+impl ImageReqCache {
+    fn get(&self, key: &ImageReqKey) -> Option<(vk::MemoryRequirements, bool)> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.map.get(key).copied()
+    }
+
+    fn insert(&self, key: ImageReqKey, value: (vk::MemoryRequirements, bool)) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.map.contains_key(&key) {
+            return;
+        }
+        while inner.order.len() >= IMAGE_REQ_CACHE_LIMIT {
+            if let Some(oldest) = inner.order.pop_front() {
+                inner.map.remove(&oldest);
+            }
+        }
+        inner.order.push_back(key.clone());
+        inner.map.insert(key, value);
+    }
+}
+
+/// Cached variant of [`image_requirements`] for callers whose `p_next` carries at most
+/// `VkImageFormatListCreateInfo` matching `view_formats`. Bypassed when `maintenance4` is active.
+pub(crate) unsafe fn image_requirements_cached(
+    device: &Device,
+    info: &vk::ImageCreateInfo<'_>,
+    view_formats: &[vk::Format],
+    maintenance4: bool,
+    cache: &ImageReqCache,
+) -> Result<(vk::MemoryRequirements, bool), crate::Error> {
+    if maintenance4 {
+        return unsafe { image_requirements(device, info, true) };
+    }
+    let key = ImageReqKey::from_info(info, view_formats);
+    if let Some(hit) = cache.get(&key) {
+        return Ok(hit);
+    }
+    let value = unsafe { image_requirements(device, info, false)? };
+    cache.insert(key, value);
+    Ok(value)
+}
+
+#[cfg(test)]
+#[test]
+fn image_req_cache_distinguishes_view_formats_and_bounds_entries() {
+    let cache = ImageReqCache::default();
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .extent(vk::Extent3D { width: 64, height: 64, depth: 1 })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1);
+    let k1 = ImageReqKey::from_info(&info, &[]);
+    let k2 = ImageReqKey::from_info(&info, &[vk::Format::R8G8B8A8_SRGB]);
+    let v1 = (vk::MemoryRequirements { size: 16384, alignment: 4096, memory_type_bits: 1 }, false);
+    let v2 = (vk::MemoryRequirements { size: 32768, alignment: 4096, memory_type_bits: 3 }, true);
+    cache.insert(k1.clone(), v1);
+    cache.insert(k2.clone(), v2);
+    assert_eq!(cache.get(&k1).map(|(r, d)| (r.size, d)), Some((16384, false)));
+    assert_eq!(cache.get(&k2).map(|(r, d)| (r.size, d)), Some((32768, true)));
+    for i in 0..(IMAGE_REQ_CACHE_LIMIT as u32 + 16) {
+        let varied = info.extent(vk::Extent3D { width: 64 + i, height: 64, depth: 1 });
+        cache.insert(ImageReqKey::from_info(&varied, &[]), v1);
+    }
+    let inner = cache.inner.lock().unwrap();
+    assert_eq!(inner.map.len(), IMAGE_REQ_CACHE_LIMIT);
+    assert_eq!(inner.order.len(), IMAGE_REQ_CACHE_LIMIT);
+    assert!(!inner.map.contains_key(&k1));
+}
+
+const BUFFER_REQ_CACHE_LIMIT: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BufferReqKey {
+    flags: u32,
+    size: u64,
+    usage: u32,
+    sharing_mode: i32,
+    external_handles: u32,
+}
+
+#[derive(Default)]
+struct BufferReqEntries {
+    map: HashMap<BufferReqKey, vk::MemoryRequirements>,
+    order: VecDeque<BufferReqKey>,
+}
+
+/// Bounded cache of fallback `vkCreateBuffer` memory-requirement queries on drivers
+/// without `VK_KHR_maintenance4`.
+#[derive(Default)]
+pub(crate) struct BufferReqCache {
+    inner: Mutex<BufferReqEntries>,
+}
+
+impl BufferReqCache {
+    fn get(&self, key: &BufferReqKey) -> Option<vk::MemoryRequirements> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.map.get(key).copied()
+    }
+
+    fn insert(&self, key: BufferReqKey, value: vk::MemoryRequirements) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.map.contains_key(&key) {
+            return;
+        }
+        while inner.order.len() >= BUFFER_REQ_CACHE_LIMIT {
+            if let Some(oldest) = inner.order.pop_front() {
+                inner.map.remove(&oldest);
+            }
+        }
+        inner.order.push_back(key);
+        inner.map.insert(key, value);
+    }
+}
+
+/// Cached variant of [`buffer_requirements`] for callers whose `p_next` carries at most
+/// `VkExternalMemoryBufferCreateInfo` matching `external_handles`. Bypassed under `maintenance4`.
+pub(crate) unsafe fn buffer_requirements_cached(
+    device: &Device,
+    info: &vk::BufferCreateInfo<'_>,
+    external_handles: vk::ExternalMemoryHandleTypeFlags,
+    maintenance4: bool,
+    cache: &BufferReqCache,
+) -> Result<vk::MemoryRequirements, crate::Error> {
+    if maintenance4 {
+        return unsafe { buffer_requirements(device, info, true) };
+    }
+    let key = BufferReqKey {
+        flags: info.flags.as_raw(),
+        size: info.size,
+        usage: info.usage.as_raw(),
+        sharing_mode: info.sharing_mode.as_raw(),
+        external_handles: external_handles.as_raw(),
+    };
+    if let Some(hit) = cache.get(&key) {
+        return Ok(hit);
+    }
+    let value = unsafe { buffer_requirements(device, info, false)? };
+    cache.insert(key, value);
+    Ok(value)
+}
+
+#[cfg(test)]
+#[test]
+fn buffer_req_cache_distinguishes_external_handles_and_bounds_entries() {
+    let cache = BufferReqCache::default();
+    let k1 = BufferReqKey { flags: 0, size: 4096, usage: 1, sharing_mode: 0, external_handles: 0 };
+    let k2 = BufferReqKey { flags: 0, size: 4096, usage: 1, sharing_mode: 0, external_handles: 1 };
+    let v1 = vk::MemoryRequirements { size: 4096, alignment: 256, memory_type_bits: 1 };
+    let v2 = vk::MemoryRequirements { size: 4096, alignment: 4096, memory_type_bits: 3 };
+    cache.insert(k1, v1);
+    cache.insert(k2, v2);
+    assert_eq!(cache.get(&k1).map(|r| r.alignment), Some(256));
+    assert_eq!(cache.get(&k2).map(|r| r.alignment), Some(4096));
+    for i in 0..(BUFFER_REQ_CACHE_LIMIT as u64 + 8) {
+        cache.insert(BufferReqKey { size: 8192 + i * 4096, ..k1 }, v1);
+    }
+    let inner = cache.inner.lock().unwrap();
+    assert_eq!(inner.map.len(), BUFFER_REQ_CACHE_LIMIT);
+    assert!(!inner.map.contains_key(&k1));
 }

@@ -41,7 +41,7 @@
 #include "mac_poll.h"
 #include "mac_stat.h"
 #include "mac_volume_flags.h"
-#include "mac_local_services.h"
+#include "mac_launch_jobs.h"
 #include "loader.h"
 #include "setup_disk.h"
 #include "system_jobs.h"
@@ -1853,9 +1853,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
 #if defined(__OHOS__)
       const bool desktop_test = proc::self_pid() == 1 && getenv("MINE_TEST_VIRTUAL_DISPLAY");
       const bool compact_agents = desktop_test && !strcmp(dir_guest, "/System/Library/LaunchAgents");
-      // This standalone test guest has no Apple push or iMessage endpoint.
-      // Do not advertise a service that will crash and leave XPC clients waiting.
-      // The host owns background scheduling while this foreground app runs.
       const bool virtual_daemons = desktop_test && !strcmp(dir_guest, "/System/Library/LaunchDaemons");
       // The standalone display has no iOS USB multiplexing transport.
       // Only launchd's optional Apple device job is affected. Keep all
@@ -1863,95 +1860,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool apple_daemons = desktop_test &&
           (!strcmp(dir_guest, "/Library/Apple/System/Library/LaunchDaemons") ||
            !strcmp(dir_guest, "/System/Volumes/Data/Library/Apple/System/Library/LaunchDaemons"));
-      const bool local_services = virtual_daemons && getenv("MINE_TEST_LOCAL_SERVICES");
-      const bool static_backdrop = compact_agents && getenv("MINE_TEST_LOCAL_SERVICES") &&
-                                   getenv("MINE_TEST_STATIC_BACKDROP");
-      auto omit_optional_job = [](const char* file, bool daemon, bool local=false,
-                                  bool static_backdrop=false) {
-        if (strncmp(file, "com.apple.", 10)) return false;
-        // Optional jobs only. Keep Campo and Core Spotlight discoverable for Apps.
-        // Exact names only. No persistent changes to either Data or System.
-        static constexpr std::string_view jobs[] = {
-          "controlcenter.PreloginSystemBannerRenderer", "AirPlayUIAgent",
-          "CommCenter-osx", "BTServerAgent.le", "cloudpaird", "RapportUIAgent",
-          "GameController.gamecontrolleragentd", "cmio.ContinuityCaptureAgent",
-          "telephonyutilities.callservicesd", "sidecar-relay", "rapportd-user",
-          "sharingd", "cloudphotod", "photolibraryd", "cmfsyncagent", "imagent", "identityservicesd",
-          "CallHistorySyncHelper", "chronod", "cloudd", "syncdefaultsd",
-          "sociallayerd", "routined", "CoreLocationAgent", "Maps.mapssyncd",
-          "biomesyncd", "BiomeAgent", "ContextStoreAgent", "knowledge-agent",
-          "suggestd", "triald", "replicatord", "Siri.agent",
-          "amp.mediasharingd", "appplaceholdersyncd", "amsengagementd",
-          "contacts.donation-agent", "corespeechd", "appleseed.seedusaged", "icdd", "mobiletimerd",
-          "AMPDeviceDiscoveryAgent", "linkd", "replayd", "intelligentroutingd",
-          "liveactivitiesd", "milod", "wifi.WiFiAgent", "inputanalyticsd", "duetexpertd",
-          "coreservices.useractivityd", "calaccessd", "bird", "notificationcenterui",
-          "usernotificationsd", "donotdisturbd",
-          "assistantd", "assistant_cdmd", "assistant_service", "speechmaintenanced",
-          "siriknowledged", "siriinferenced", "sirittsd", "SiriTTSTrainingAgent",
-          "intelligencecontextd", "intelligenceflowd", "intelligenceplatformd",
-          "intelligencetasksd", "generativeexperiencesd", "visualintelligenced",
-          "parsecd", "parsec-fbf", "analyticsagent", "itunescloudd", "amsondevicestoraged",
-          "appstoreagent", "appstorecomponentsd", "MTLAssetUpgraderD", "remindd",
-          "accessibility.heard", "screensharing.agent", "screensharing.MessagesAgent",
-          "screensharing.menuextra", "siriactionsd", "siriappintentsd", "AMPArtworkAgent",
-          "GamePolicyAgent", "ptpcamerad",
-          // The virtual desktop has no mobile hardware repair endpoint.
-          "mobilerepaird",
-          // No voice asset downloads in the compact desktop. Its asset agent
-          // otherwise loops launching unsupported speech plug-ins at login.
-          "accessibility.axassetsd"
-        };
-        // The foreground-only guest has no radio, cameras, remote accessories
-        // or background media/continuity endpoints. Keep both providers
-        // of com.apple.coremedia.routingcontext.xpc visible for local audio.
-        static constexpr std::string_view daemons[] = {
-          "apsd", "dasd-OSX", "nearbyd", "mediaremoted",
-          "GameController.gamecontrollerd", "corespeechd.system", "cmio.registerassistantservice",
-          "cmio.videodriverkithostextension", "cmio.uvcassistantextension", "cameracaptured",
-          "appleh13camerad", "modelmanagerd", "nfcd", "uarpd", "uarpassetmanagerd",
-          "accessoryupdaterd", "cloudd", "wallpaper.export", "modelcatalogd",
-          "triald.system", "contextstored", "biomed", "ospredictiond", "coreduetd",
-          "postfix.master", "postfix.newaliases", "nfsconf", "nfsd", "screensharing",
-          "backupd", "backupd-helper", "corecaptured", "gamepolicyd",
-          "PerfPowerServices", "PerfPowerServicesExtended", "powerexperienced",
-          "wifiFirmwareLoader", "accessoryaccessd", "appleh16camerad",
-          // The host owns panel brightness. No Apple Neural Engine, SCSI
-          // bus or hardware repair interface is exposed by this profile.
-          "aned", "aneuserd", "scsid", "corebrightnessd", "corerepaird"
-        };
-        // Keep the lists grouped by purpose. Build their sorted views at
-        // compile time so directory reads neither allocate nor rescan names.
-        constexpr auto sorted = [](const auto& entries) {
-          auto names = std::to_array(entries);
-          std::sort(names.begin(), names.end());
-          return names;
-        };
-        static constexpr auto agents = sorted(jobs);
-        static constexpr auto services = sorted(daemons);
-        // Standalone desktop trial. No store, LAN content distribution,
-        // Apple remote devices, network shares or physical boot installer.
-        // Keep system updates, trust, media routing and local DNS intact.
-        static constexpr std::string_view optional[] = {
-          "appstored", "AssetCache.builtin", "AssetCacheLocatorService",
-          "AssetCacheManagerService", "AssetCacheTetheratorService",
-          "netbiosd", "smb.preferences", "remoted", "InstallerProgress",
-          "bootinstalld", "analyticsd", "systemstats.analysis", "warmd",
-          // No guest automount maps, BLE accessories or physical Apple
-          // sensors. Power and thermal management stay with HarmonyOS.
-          "autofsd", "automountd", "PowerUIAgent", "thermalmonitord",
-          "icloud.searchpartyd"
-        };
-        static constexpr auto background = sorted(optional);
-        std::string_view name(file + 10);
-        if (name.size() <= 6 || !name.ends_with(".plist")) return false;
-        name.remove_suffix(6);
-        if (!daemon && static_backdrop && name == "wallpaper") return true;
-        if (daemon && local && std::binary_search(background.begin(), background.end(), name))
-          return true;
-        return daemon ? std::binary_search(services.begin(), services.end(), name)
-                      : std::binary_search(agents.begin(), agents.end(), name);
-      };
+      const bool apple_push = virtual_daemons && getenv("MINE_MAC_APPLE_PUSH");
+      const bool extended = (compact_agents || virtual_daemons) && getenv("MINE_MAC_APP_SERVICES");
+      const bool local_services = (compact_agents || virtual_daemons) && getenv("MINE_TEST_LOCAL_SERVICES");
+      const bool static_backdrop = compact_agents && local_services && getenv("MINE_TEST_STATIC_BACKDROP");
 #endif
       char dir_host[path::kMax];
       // The directory is already open. Check that its physical path still
@@ -2015,16 +1927,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
 #if defined(__OHOS__)
-          // The imported desktop uses the original launchd jobs and boot
-          // helpers. Restore local agents only for PID 1's agent listing.
-          const bool agent_needed = compact_agents && getenv("MINE_TEST_LOCAL_SERVICES") &&
-              idroid::pane_dependency::discover(de->d_name);
           if ((apple_daemons && !strcmp(de->d_name, "com.apple.usbmuxd.plist")) ||
-              (local_services && idroid::pane_dependency::firmware_updater(de->d_name)) ||
-              ((compact_agents || virtual_daemons) && getenv("MINE_TEST_LOCAL_SERVICES") &&
-               idroid::pane_dependency::omit_container_idle_job(de->d_name, virtual_daemons)) ||
-              (!agent_needed && (compact_agents || virtual_daemons) &&
-               omit_optional_job(de->d_name, virtual_daemons, local_services, static_backdrop))) {
+              ((compact_agents || virtual_daemons) &&
+               pane_dependency::omit_desktop_job(de->d_name, virtual_daemons, local_services,
+                                                 static_backdrop, apple_push, extended))) {
             pos = de->d_off;
             continue;
           }

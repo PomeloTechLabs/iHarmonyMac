@@ -27,9 +27,26 @@ inline int field(std::string_view line, std::string_view key) {
   return result.ec == std::errc{} ? value : -1;
 }
 
+// Account and Store events contain only fixed executable names and numeric
+// process outcomes. Never retain an account identifier, URL or argument.
+inline constexpr const char* account_components[] = {
+    "AppleIDSettings", "akd", "appleaccountd", "appleidsetupd", "accountsd",
+    "AuthKitUIMacService", "AuthKitUIService", "AuthenticationServicesAgent",
+    "authd", "coreauthd", "cdpd", "cloudd", "bird", "swcd", "apsd",
+    "identityservicesd", "imagent", "amsaccountsd", "amsengagementd",
+    "amsondevicestoraged", "App Store", "appstored", "appstoreagent",
+    "appstorecomponentsd", "storeaccountd", "storekitd", "storekitagent",
+    "syncdefaultsd", "cloudphotod", "photolibraryd", "followupd", "adid", "ctkd"
+};
+inline const char* account_component(std::string_view leaf) {
+  for (auto name : account_components) if (leaf == name) return name;
+  return nullptr;
+}
+
 inline const char* component(std::string_view path) {
   // Fixed labels for embedded processes. Never emit a path or a caller-supplied role.
   const auto leaf=path.substr(path.rfind('/')+1);
+  if (const auto* name = account_component(leaf)) return name;
   if (leaf=="WeChatAppEx Helper") return "WeChatAppExHelper";
   if (leaf=="WeChatAppEx Helper (GPU)") return "WeChatAppExGPU";
   if (leaf=="WeChatAppEx Helper (Renderer)") return "WeChatAppExRenderer";
@@ -41,7 +58,7 @@ inline const char* component(std::string_view path) {
                     "donotdisturbd", "lsregister", "bundlefiles", "mine-web-start", "SetupAssistantSpringboard",
                     "diskimagescontroller", "diskimagesiod", "Language Chooser", "mine-desktop-network", "launchctl",
                     "System Settings", "WeChat", "WeChatAppEx", "VTDecoderXPCService",
-                    "Stocks", "UIKitSystem", "amsaccountsd", "Calculator", "Clock", "mobiletimerd",
+                    "Stocks", "UIKitSystem", "Calculator", "Clock", "mobiletimerd",
                     "Calendar", "calaccessd", "Reminders", "remindd", "communicationtrustd",
                     "adprivacyd", "contentlinkingd", "com.apple.geod", "csnameddatad", "systemkeychain",
                     "audiomxd", "coreaudiod", "com.apple.audio.SandboxHelper",
@@ -175,7 +192,11 @@ class Events {
   }
 
   void guest(std::string_view line) {
-    if (line.starts_with("ikernel: guest ")) {
+    if (line == "macOS Apple push job enabled=0" || line == "macOS Apple push job enabled=1") {
+      record("guest apple push enabled=%d", int(line.back() == '1'));
+    } else if (line == "macOS extended app services enabled=0" || line == "macOS extended app services enabled=1") {
+      record("guest extended app services enabled=%d", int(line.back() == '1'));
+    } else if (line.starts_with("ikernel: guest ")) {
       auto pos = line.rfind(" pid ");
       if (pos != line.npos && line.find("): signal ", pos) != line.npos) {
         record("guest fault component=%s pid=%d signal=%d code=%d", component(line.substr(0, pos)),
@@ -189,7 +210,7 @@ class Events {
       const auto parsed = std::from_chars(code.data(), code.data() + code.size(), status, 16);
       auto name = std::string_view(component(line.substr(0, pos)));
       if (parsed.ec == std::errc{} && parsed.ptr == code.data() + code.size() &&
-          (name == "WindowServer" || name == "iconservicesagent" || name == "GeneralSettings" ||
+          (account_component(name) || name == "WindowServer" || name == "iconservicesagent" || name == "GeneralSettings" ||
            name == "AboutExtension" || name == "DisplaysExt" || name == "WeChat" || name == "WeChatAppEx" ||
            name == "WeChatAppExHelper" || name == "WeChatAppExGPU" ||
            name == "WeChatAppExRenderer" || name == "WeChatAppExPlugin" ||

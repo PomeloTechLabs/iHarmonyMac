@@ -1,0 +1,24 @@
+--- a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
++++ b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
+@@ -203,7 +203,20 @@
+     descriptors.max_per_stage_update_after_bind_resources =
+         images + (device.limits.max_color_attachments).max(KERNEL_BUFFER_BINDINGS);
+     descriptors.max_update_after_bind_descriptors_in_all_pools = images + SAMPLER_DESCRIPTORS;
+-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    // This synthetic device models the complete feature set. A forced legacy
++    // ICD profile still exercises the render-pass path on the same inputs.
++    #[cfg(m2v_cpu_icd)]
++    if crate::floor::test_legacy() && option_env!("MINE_TEST_GPU_RENDER_PASS") == Some("1") {
++        let capped = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++        assert!(!capped.dynamic_rendering);
++        assert!(!capped.feedback_loop);
++        assert!(capped.attachment_reads);
++        if option_env!("MINE_TEST_GPU_STATIC_STATE") == Some("1") {
++            assert!(!capped.dynamic_state);
++        }
++    }
++    let capabilities =
++        crate::floor::decide_profile(&device, false).unwrap_or_else(|below| panic!("{below}"));
+     assert!(capabilities.feedback_loop, "the attachment reads' room");
+     assert_eq!(shader_enables(&capabilities), enable_set());
+ }

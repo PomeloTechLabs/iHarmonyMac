@@ -17,6 +17,35 @@ int main() {
     assert(gpu.take().find("missing=VK_EXT_robustness2") != original.npos);
   }
   mine::diagnostics::Events log;
+  log.guest("macOS Apple push job enabled=1");
+  assert(log.take().ends_with("guest apple push enabled=1\n"));
+  log.guest("macOS Apple push job enabled=1 private");
+  assert(log.take().empty());
+  log.guest("macOS extended app services enabled=0");
+  assert(log.take().ends_with("guest extended app services enabled=0\n"));
+  log.guest("macOS extended app services enabled=1");
+  assert(log.take().ends_with("guest extended app services enabled=1\n"));
+  log.guest("macOS extended app services enabled=1 private");
+  assert(log.take().empty());
+  for (std::string name : mine::diagnostics::account_components) {
+    const auto path = "/Users/private/" + name;
+    log.guest("exec " + path + ": dyld 0x100 user@example.invalid");
+    log.guest("ikernel: guest fault (" + path + " pid 31): signal 11 code 1 pc 0xabc");
+    log.guest("ikernel: pid 31 (" + path + ", host 123) ended without notice: host signal 9");
+    log.guest("ikernel: pid 31 (" + path + ") exits, status 0x100");
+    const auto events = log.take();
+    assert(events.find("guest exec component=" + name + "\n") != events.npos);
+    assert(events.find("guest fault component=" + name + " pid=31 signal=11 code=1\n") != events.npos);
+    assert(events.find("guest lost pid=31 signal=9 component=" + name + "\n") != events.npos);
+    assert(events.ends_with("guest exit component=" + name + " pid=31 status=256\n"));
+    assert(events.find("private") == events.npos && events.find("example") == events.npos &&
+           events.find("0x") == events.npos);
+  }
+  log.guest("exec /private/akd.extra: dyld 0x100");
+  log.guest("exec /private/AppleIDSettings user@example.invalid: dyld 0x100");
+  log.guest("ikernel: pid 31 (/private/App Store Helper) exits, status 0x100");
+  log.guest("ikernel: pid 31 (/private/appleaccountd) exits, status 0x100 private");
+  assert(log.take().empty());
   log.guest("macOS host RAM tier totalMiB=31250 ceilingMiB=8704 extraSlots=64 /private");
   log.guest("macOS host RAM tier totalMiB=16384 ceilingMiB=5120 extraSlots=0");
   log.guest("macOS host RAM tier totalMiB=31250 ceilingMiB=8704");

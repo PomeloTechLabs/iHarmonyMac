@@ -9,7 +9,86 @@ static void check_child(pid_t child) {
   assert(child>0 && waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+// A plain arm64 plugin receives its object from another image. It imports
+// objc_msgSend and a Block class, but no specific Objective-C receiver class.
+static void check_callback_imports() {
+  namespace tlv = idroid::mac_tlv;
+  constexpr unsigned base=4096, names=1024, start=names+2040;
+  unsigned char image[4096]{};
+  auto put=[&](unsigned pos, uint32_t value) { memcpy(image+pos,&value,4); };
+  put(0,0xfeedfacf); put(4,0x0100000c); put(12,6); put(16,6); put(24,0x80);
+  unsigned end=32;
+  auto command=[&](unsigned type, unsigned bytes) {
+    unsigned pos=end;
+    put(pos,type); put(pos+4,bytes);
+    end+=bytes;
+    return pos;
+  };
+  auto load=[&](const char* path) {
+    auto pos=command(0xc,128);
+    put(pos+8,24);
+    strcpy(reinterpret_cast<char*>(image+pos+24),path);
+    return image+pos+24;
+  };
+  load(tlv::standard);
+  auto objc=load(tlv::objc);
+  auto framework=load(tlv::foundation);
+  auto text=command(0x19,152), section=text+72;
+  memcpy(image+text+8,"__TEXT",7);
+  put(text+48,sizeof image); put(text+64,1);
+  memcpy(image+section,"__objc_methname",16);
+  memcpy(image+section+16,"__TEXT",7);
+  put(section+48,names); put(section+64,2);
+  auto sym=command(2,24), dyn=command(11,80);
+  put(20,end-32);
+  put(sym+8,end); put(sym+12,2); put(sym+16,end+32); put(sym+20,96);
+  put(dyn+28,2);
+  image[end+4]=image[end+20]=1; // N_UNDF | N_EXT
+  image[end+7]=1; image[end+23]=2;
+  put(end,1); put(end+16,49);
+  memcpy(image+end+33,tlv::global_block,sizeof tlv::global_block);
+  memcpy(image+end+81,tlv::message,sizeof tlv::message);
+  int fd=memfd_create("callback",MFD_CLOEXEC);
+  assert(fd>=0);
+  auto selected=[&](const char* selector, bool terminated=true) {
+    // Cross the 2048-byte read boundary. No earlier selector may qualify.
+    size_t len=strlen(selector);
+    assert(start+len<sizeof image);
+    memcpy(image+start,selector,len+1);
+    put(section+40,start-names+len+terminated);
+    assert(pwrite(fd,image,sizeof image,base)==ssize_t(sizeof image));
+    auto deps=tlv::dependencies(image,end,fd,base,sizeof image,false,true,true,true,true);
+    assert(deps.methods==(deps.notifications ? objc : nullptr));
+    return deps.notifications;
+  };
+  for (auto selector : {"getNotificationSettingsWithCompletionHandler:",
+                        "getFileProviderServicesForItemAtURL:completionHandler:",
+                        "requestAccessForMediaType:completionHandler:",
+                        "loadValuesAsynchronouslyForKeys:completionHandler:",
+                        "finishWritingWithCompletionHandler:", "getShareableContentWithCompletionHandler:",
+                        "requestAuthorizationForAccessLevel:handler:", "remoteObjectProxy"})
+    assert(selected(selector));
+  memcpy(framework,tlv::appkit,sizeof tlv::appkit);
+  assert(selected("beginSheet:completionHandler:") && selected("openURL:configuration:completionHandler:"));
+  assert(!selected("beginSheet:completionHandler:",false));
+  assert(!selected("beginSheet:completionHandler:extra") && !selected("_beginSheet:completionHandler:"));
+  assert(!selected("retain") && !selected("unknown:completionHandler:"));
+  memcpy(image+end+33,tlv::stack_block,sizeof tlv::stack_block);
+  assert(selected("retain"));
+  constexpr auto open="openURL:configuration:completionHandler:";
+  image[end+7]=2; // wrong Block import ordinal
+  assert(!selected(open));
+  image[end+7]=1; image[end+23]=1;
+  assert(!selected(open));
+  image[end+23]=2; put(8,2); // arm64e never selects this bridge
+  assert(!selected(open));
+  put(8,0); framework[0]='?';
+  assert(!selected(open));
+  assert(!close(fd));
+}
+
 int main() {
+  check_callback_imports();
   constexpr auto app="/Applications/Demo.app/Contents/MacOS/Demo";
   constexpr auto helper="/System/Volumes/Data/Applications/Demo.app/Contents/Frameworks/H.app/Contents/MacOS/H";
   assert(related(app,helper) && related(helper,app));

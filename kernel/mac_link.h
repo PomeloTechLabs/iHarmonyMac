@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Map a socket's selected source to the same link exported by NET_RT_IFLIST.
 #pragma once
+#include <atomic>
 #include <errno.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netpacket/packet.h>
@@ -9,6 +11,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
 #include <time.h>
 
 namespace idroid::maclink {
@@ -297,4 +302,305 @@ inline size_t path_result(void* destination, size_t available, const Link& link,
   }
   return length;
 }
+
+// A desktop NECP descriptor owns a set of path clients and their flow IDs.
+// Model XNU's COPY_RESULT / COPY_UPDATED_RESULT / COPY_UPDATED_RESULT_FINAL
+// (iDroid kernel/bsd_net.cpp). Keep the original route and resolver sources:
+// only the verified desktop heartbeat can advertise DNS or global Internet.
+struct PathClients {
+  struct Id {
+    uint8_t bytes[16];
+    bool operator==(const Id& other) const { return !memcmp(bytes, other.bytes, sizeof bytes); }
+    bool empty() const { return *this == Id{}; }
+  };
+  struct Client { Id id; bool read; uint16_t size; };
+  struct Flow { Id id, owner; };
+  static constexpr size_t max_clients = 512, max_flows = 1024, max_params = 2048;
+  size_t count = 0, flows = 0, unread = 0;
+  Link link{};
+  uint32_t source = 0;
+  PathInfo path{};
+  bool observing = false;
+  // The mapping starts zeroed. Only dirty slots used by actual clients, and
+  // keep parameter storage separate so a small request touches a single page.
+  Client clients[max_clients];
+  Flow flow[max_flows];
+  uint8_t parameters[max_clients][max_params];
+
+  void refresh(const Link& next, uint32_t ip, PathInfo resolver) {
+    if (source == ip && link.index == next.index && link.mtu == next.mtu &&
+        link.type == next.type && path.generation == resolver.generation &&
+        path.internet == resolver.internet) return;
+    link = next;
+    source = ip;
+    path = resolver;
+    for (size_t i = 0; i < count; ++i) clients[i].read = false;
+    unread = count;
+  }
+
+  Client* find(Id id) {
+    if (id.bytes[9] & 1) {
+      for (size_t i = 0; i < flows; ++i)
+        if (flow[i].id == id) { id = flow[i].owner; break; }
+    }
+    for (size_t i = 0; i < count; ++i)
+      if (clients[i].id == id) return &clients[i];
+    return nullptr;
+  }
+
+  Client* next(Id id) {
+    if (!id.empty()) return find(id);
+    for (size_t i = 0; i < count; ++i)
+      if (!clients[i].read) return &clients[i];
+    return nullptr;
+  }
+
+  void consume(Client& c) {
+    if (!c.read) { c.read = true; --unread; }
+  }
+
+  bool remove(Id id) {
+    Client* c = find(id);
+    if (!c || !(c->id == id)) return false;
+    consume(*c);
+    for (size_t i = 0; i < flows;) {
+      if (flow[i].owner == id) flow[i] = flow[--flows];
+      else ++i;
+    }
+    if (c != &clients[--count]) {
+      *c = clients[count];
+      memcpy(parameters[c - clients], parameters[count], c->size);
+    }
+    if (!count) observing = false;
+    return true;
+  }
+
+  void remove_flow(Id id) {
+    for (size_t i = 0; i < flows; ++i)
+      if (flow[i].id == id) { flow[i] = flow[--flows]; break; }
+  }
+
+  // Preserve path_result for legacy descriptors. A tracked result includes
+  // CLIENT_ID, so a wildcard reader knows whose update it just consumed.
+  static constexpr size_t result_capacity = 95;
+  size_t result(const Client& c, uint8_t (&out)[result_capacity]) const {
+    size_t n = 0;
+    auto put = [&](uint8_t type, const void* data, uint32_t size) {
+      out[n] = type;
+      memcpy(out + n + 1, &size, 4);
+      memcpy(out + n + 5, data, size);
+      n += 5 + size;
+    };
+    auto scalar = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
+    scalar(7, link.index ? 0x24u | (path.internet ? 0x100000u : 0u) : 0u);
+    put(1, &c.id, sizeof c.id);
+    scalar(2, 1);  // POLICY_RESULT: pass
+    if (link.index) {
+      scalar(5, link.index);
+      scalar(10, link.mtu ? link.mtu : 1500u);
+      if (path.generation) {
+        auto agent = dns_agent;
+        agent.generation = path.generation;
+        put(6, &agent, sizeof agent);
+      }
+      const uint32_t iface[] = {1, link.index};  // COPY_INTERFACE generation and index
+      put(8, iface, sizeof iface);
+    }
+    return n;
+  }
+
+  // Guest memory may fault even after its address range has been checked.
+  // Commit a read or registration only after its copy succeeds.
+  template<typename Copy, typename Random>
+  int action(uint64_t op, uint8_t* id, size_t id_size, uint8_t* buf, size_t size,
+             size_t& length, Copy copy, Random random) {
+    length = 0;
+    const bool read = op == 4 || op == 16 || op == 26;
+    if (read && id && id_size != sizeof(Id)) return ERANGE;
+    if (!read && (!id || id_size != sizeof(Id))) return EINVAL;
+    Id key{};
+    if (op != 1 && id && !copy(&key, id, sizeof key)) return EFAULT;
+    switch (op) {
+      case 1: {  // ADD
+        if (!size || !buf || size > max_params) return EINVAL;
+        if (count == max_clients) return ENOMEM;
+        if (!random(key.bytes, sizeof key)) return EIO;
+        key.bytes[9] &= ~1;
+        if (size && !copy(parameters[count], buf, size)) return EFAULT;
+        if (!copy(id, &key, sizeof key)) return EFAULT;
+        clients[count++] = {key, false, static_cast<uint16_t>(size)};
+        ++unread;
+        return 0;
+      }
+      case 2: return remove(key) ? 0 : ENOENT;
+      case 3: {  // COPY_PARAMETERS
+        const auto* c = find(key);
+        if (!c) return ENOENT;
+        if (!buf || !size || size < c->size) return EINVAL;
+        if (c->size && !copy(buf, parameters[c - clients], c->size)) return EFAULT;
+        length = c->size;
+        return 0;
+      }
+      case 4: case 16: case 26: {
+        if (!buf || !size) return EINVAL;
+        if (count && (op != 4 || key.empty())) observing = true;
+        auto* c = next(key);
+        if (!c) return ENOENT;
+        if (op != 4 && c->read) return 0;
+        uint8_t out[result_capacity];
+        const size_t n = result(*c, out);
+        if (size < n) {
+          if (op == 26) consume(*c);
+          return EINVAL;
+        }
+        if (!copy(buf, out, n)) return EFAULT;
+        consume(*c);
+        length = n;
+        return 0;
+      }
+      case 17: {  // ADD_FLOW
+        if (size < 36) return EINVAL;
+        auto* c = find(key);
+        if (!c) return ENOENT;
+        if (flows == max_flows) return ENOMEM;
+        Id fid;
+        if (!random(fid.bytes, sizeof fid)) return EIO;
+        fid.bytes[9] |= 1;
+        if (!copy(buf + 16, &fid, sizeof fid)) return EFAULT;
+        flow[flows++] = {fid, c->id};
+        return 0;
+      }
+      case 18:  // REMOVE_FLOW
+        remove_flow(key);
+        return 0;
+      default: return ENOTSUP;
+    }
+  }
+
+  // Keep the descriptor readable until the last result is consumed. Only
+  // update monitors need a later recheck. No polling thread per process.
+  itimerspec wakeup() const {
+    itimerspec timer{};
+    if (unread) timer.it_value.tv_nsec = 1;
+    else if (observing && count) timer.it_value.tv_sec = path.generation ? 15 : 5;
+    return timer;
+  }
+};
+static_assert(sizeof(PathClients::Id) == 16);
+
+// COPY_INTERFACE returns a fixed ABI prefix and zeroes the requested tail.
+// The caller validates the guest range; mapped pages can still fault.
+template<typename Copy>
+inline bool write_interface(uint8_t* out, size_t size, const void* prefix, size_t length, Copy copy) {
+  if (size < length || !copy(out, prefix, length)) return false;
+  static constexpr uint8_t zeros[256]{};
+  while (length < size) {
+    size_t n = size - length;
+    if (n > sizeof zeros) n = sizeof zeros;
+    if (!copy(out + length, zeros, n)) return false;
+    length += n;
+  }
+  return true;
+}
+
+// Local open-file aliases. Replacements are serialized with the host fork.
+// A reader that doesn't hold that lock can check membership but must never
+// dereference the object. Only the last alias in this process releases a view.
+struct PathMonitors {
+  static constexpr unsigned limit = 1024;
+  bool close_on_fork[limit]{};
+  std::atomic<PathClients*> files[limit]{};
+  PathClients* get(int fd) const {
+    return static_cast<unsigned>(fd) < limit ? files[fd].load() : nullptr;
+  }
+  void install(int fd, PathClients* next, bool original = false) {
+    if (static_cast<unsigned>(fd) >= limit) return;
+    close_on_fork[fd] = original;
+    if (auto* last = replace(fd, next)) munmap(last, sizeof *last);
+  }
+
+  // Called only for a tracked slot. A host or spawn close may have already
+  // freed and reused the number. Never close the replacement file on reset.
+  bool live(int fd) {
+    if (!get(fd)) return false;
+    itimerspec timer{};
+    if (!timerfd_gettime(fd, &timer)) return true;
+    install(fd, nullptr);
+    return false;
+  }
+
+  int close_fd(int fd) {
+    int rc = close(fd);
+    const int saved = errno;
+    if (get(fd)) install(fd, nullptr);
+    errno = saved;
+    return rc;
+  }
+
+  int duplicate(int fd, int arg, int command) {
+    const int to = command < 0 ? dup2(fd, arg) : fcntl(fd, command, arg);
+    if (to >= 0 && to != fd && (get(fd) || get(to)))
+      install(to, live(fd) ? get(fd) : nullptr);  // dup clears CLOFORK
+    return to;
+  }
+
+  // XNU necp_open defaults to both CLOFORK and CLOEXEC. Apply CLOFORK in
+  // the child before spawn file actions. After them use the fd's current
+  // FD_CLOEXEC bit so an explicit inheritance or ordinary dup survives.
+  void reset(bool exec) {
+    for (unsigned fd = 0; fd < limit; ++fd) {
+      if (!live(fd)) continue;
+      if (exec ? (fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0 : close_on_fork[fd])
+        close_fd(fd);
+    }
+  }
+  PathClients* replace(int fd, PathClients* next) {
+    if (static_cast<unsigned>(fd) >= limit) return nullptr;
+    auto* old = files[fd].exchange(next);
+    if (!old || old == next) return nullptr;
+    for (auto& f : files) if (f.load() == old) return nullptr;
+    return old;
+  }
+};
+
+// A fault copying results to the guest must not take a queue lock while the
+// shared descriptor lock is held. Stage the reply and undo that operation on
+// a failed copy. The ID, not the client's array position, survives removals.
+struct PathRequest {
+  PathClients::Id key{};
+  uint8_t data[PathClients::max_params];
+  size_t length = 0;
+  PathClients::Id consumed{};
+
+  template<typename Random>
+  int run(PathClients& state, uint64_t op, bool has_id, size_t id_size, size_t size,
+          Random random) {
+    if (op == 4 || op == 16 || op == 26) {
+      auto* c = state.next(key);
+      if (c && !c->read) consumed = c->id;
+    }
+    auto copy = [](void* dst, const void* src, size_t n) {
+      memcpy(dst, src, n);
+      return true;
+    };
+    return state.action(op, has_id ? key.bytes : nullptr, id_size, data, size,
+                        length, copy, random);
+  }
+
+  void undo(PathClients& state, uint64_t op) const {
+    if (op == 1) {
+      state.remove(key);
+    } else if (op == 17) {
+      PathClients::Id flow;
+      memcpy(&flow, data + 16, sizeof flow);
+      state.remove_flow(flow);
+    } else if (!consumed.empty()) {
+      auto* c = state.find(consumed);
+      if (c && c->read) {
+        c->read = false;
+        ++state.unread;
+      }
+    }
+  }
+};
 } // namespace idroid::maclink

@@ -2,7 +2,7 @@
 
 在 HarmonyOS ARM64 电脑上运行 macOS 用户空间。来宾代码由 ARM64 CPU 原生执行，iKernel 处理 Darwin 系统调用、Mach IPC、进程与内存管理和 IOKit，图形由 reims-vgpu 和 metal2vulkan 提交给 Vulkan。
 
-本仓库直接维护已合并的源码。构建无需检出 Mine 或 iHarmony，也无需从其他工程运行 stage.py。应用沿用 **旧柚果易通 1.0.4** 的身份 `com.pomelotech.hsm`，versionCode 为 115，发布目标为 HarmonyOS SDK 26 的 `2in1` 设备。
+本仓库直接维护已合并的源码。构建无需检出 Mine 或 iHarmony，也无需从其他工程运行 stage.py。应用沿用 **旧柚果易通 1.0.5** 的身份 `com.pomelotech.hsm`，versionCode 为 100000005，发布目标为 HarmonyOS SDK 26 的 `2in1` 设备。
 
 ## 从哪里开始
 
@@ -16,6 +16,9 @@
 | [tools/macos](tools/macos) | 资源装配、验包、诊断解析和界面回归 |
 | [src](src)、[sdk](sdk) | 文件事件、网络接口、签名读取和 Darwin ABI 声明等依赖 |
 | [tests](tests) | 使用 Linux 主机验证进程、内存、服务、诊断和图形能力判断 |
+| [性能与内存优化指导方针](docs/ohos-perf-memory-guidelines.md) | 修复优先级、Release 回退、性能采样、实机验收和每轮记录模板 |
+
+[账户与 iCloud](docs/apple-account-compatibility.zh-CN.md)与[应用服务](docs/app-service-compatibility.zh-CN.md)记录了兼容范围和待验证的行为。实验性 Apple 推送与扩展应用服务分别控制，默认均关闭。Pro S 的测试方法和数据见[图形架构优化](docs/ohos-pros-graphics-architecture.md)。
 
 ## 构建运行组件
 
@@ -46,6 +49,18 @@ pwsh -NoProfile -File tools/build-release.ps1
 ```
 
 脚本使用仓库中的空签名配置，生成并检查 `harmony/build/outputs/default/harmony-default-unsigned.app`。用 `-Studio` 可指定其他 DevEco Studio 安装目录。调试时可在 DevEco Studio 打开 `harmony/`，使用本机针对 HSM 和目标设备的调试授权。提交前检查构建配置，勿提交本地签名、设备标识、固件或用户卷。已有卷升级应使用同包名和同签名，避免卸载清除数据。
+
+## 核对 Release 权限
+
+HSM 需要在 entry 模块声明 `ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY`，并在内测和上架两份 Release Profile 的 `allowed-acls` 中获得授权。共享目录还需要 `FILE_ACCESS_PERSIST`。当前宿主没有直接读取系统剪贴板，保留签名授权中的 `READ_PASTEBOARD` 即可，无需在应用中申请。
+
+将未签名 APP 以 `app_gallery` 签名，从同一份 APP 提取 `entry-default.hap` 以 `internaltesting` 签名。可在 Windows 上用 DevEco SDK 验证两份签名、权限和包内文件，并核对已连接的测试设备。
+
+```powershell
+python -B tools/macos/verify_release_pair.py .\store.app .\test.hap --target 'HDC目标'
+```
+
+省略 `--target` 时跳过指定设备核对。安装前检查现有应用签名，遇到 `9568332` 应保留原安装和卷。安装后在上述命令末尾加 `--installed`，通过 `bm dump` 核实安装版本、签名身份、`release / internaltesting`、`debug=false` 及各权限的授权状态，再实际启动桌面。内测结果只覆盖指定设备，仍需验证商店下发。
 
 ## 回归与实机验证
 

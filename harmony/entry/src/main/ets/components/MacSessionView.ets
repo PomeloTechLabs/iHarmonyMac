@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { common } from '@kit.AbilityKit';
+import { displaySync } from '@kit.ArkGraphics2D';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -99,7 +100,8 @@ export struct MacSessionView {
   @StorageLink('macHudTransparency') private hudTransparency: number = 20;
 
   @State private pixels: image.PixelMap | undefined = undefined;
-  @StorageLink('macNativePanel') private nativePanel: boolean = false;
+  @StorageLink('macNativePanel') @Watch('syncDisplayRate') private nativePanel: boolean = false;
+  @StorageLink('macHostForeground') @Watch('syncDisplayRate') private hostForeground: boolean = true;
   @StorageLink('macSurfacePixels') private surfacePixels: number = 1920;
   private panelGeneration: number = 0;
   private panelSurface: XComponentController = new XComponentController();
@@ -145,7 +147,51 @@ export struct MacSessionView {
   private lastPointerButtons: number = 0;
   private lastDragTime: number = -1;
   private dragTimer: number = -1;
+  private panelRefreshHz: number = 60;
+  private refreshSync: displaySync.DisplaySync | undefined = undefined;
+  private refreshSyncHz: number = 0;
+  private readonly onDisplaySyncFrame: (info: displaySync.IntervalInfo) => void = () => {};
   private lastMemoryHint: number = 0;
+
+  private stopDisplayRate(): void {
+    const ds = this.refreshSync;
+    this.refreshSync = undefined;
+    this.refreshSyncHz = 0;
+    if (!ds) { return; }
+    try {
+      ds.off('frame', this.onDisplaySyncFrame);
+    } catch {
+    }
+    try {
+      ds.stop();
+    } catch {
+    }
+  }
+
+  private syncDisplayRate(): void {
+    const want = this.macos && this.visible && this.active && this.hostForeground &&
+      this.sessionRunning && this.nativePanel && this.on && this.panelRefreshHz > 60;
+    if (!want) {
+      this.stopDisplayRate();
+      return;
+    }
+    const targetHz = Math.min(120, Math.max(60, Math.round(this.panelRefreshHz)));
+    if (this.refreshSync && this.refreshSyncHz === targetHz) { return; }
+    this.stopDisplayRate();
+    try {
+      const ds = displaySync.create();
+      const range: ExpectedFrameRateRange = { expected: targetHz, min: 60, max: targetHz };
+      ds.setExpectedFrameRateRange(range);
+      ds.on('frame', this.onDisplaySyncFrame);
+      ds.start();
+      this.refreshSync = ds;
+      this.refreshSyncHz = targetHz;
+      hilog.info(0x1200, 'IHarmony', 'OHOS panel displaySync expected=%{public}d Hz', targetHz);
+    } catch {
+      this.refreshSync = undefined;
+      this.refreshSyncHz = 0;
+    }
+  }
 
   private onLaunchDeferred(): void {
     if (!this.visible || !this.active || !this.sessionRunning || !this.hasFirstFrame) { return; }
@@ -168,9 +214,16 @@ export struct MacSessionView {
     if (this.visible && this.active) {
       void this.present();
     }
-  }, (on: boolean) => { this.on = on; }, () => {
+  }, (on: boolean, refreshHz?: number) => {
+    this.on = on;
+    if (refreshHz && refreshHz >= 60 && refreshHz <= 240) {
+      this.panelRefreshHz = refreshHz;
+    }
+    this.syncDisplayRate();
+  }, () => {
     this.clearReadback();
     this.nativePanel = true;
+    this.syncDisplayRate();
     this.focusDesktop();
     this.hasFirstFrame = true;
     hilog.info(0x1200, 'IHarmony', 'OHOS panel switched to Vulkan');
@@ -185,10 +238,12 @@ export struct MacSessionView {
     this.loadPreferences();
     if (this.sessionRunning) { this.panel.start(); }
     if (this.active && this.macos) { this.requestFullscreen(true); }
+    this.syncDisplayRate();
   }
 
   aboutToDisappear(): void {
     this.visible = false;
+    this.stopDisplayRate();
     this.videoOpen = false;
     if (this.active && this.macos) { this.requestFullscreen(false); }
     this.releaseAllInputs();
@@ -215,8 +270,10 @@ export struct MacSessionView {
   private onRuntimeChanged(): void {
     if (this.sessionRunning) {
       if (this.visible) { this.panel.start(); }
+      this.syncDisplayRate();
       return;
     }
+    this.stopDisplayRate();
     this.releaseAllInputs();
     this.settingsOpen = false;
     this.videoOpen = false;
@@ -240,6 +297,7 @@ export struct MacSessionView {
     } else if (this.pending) {
       void this.present();
     }
+    this.syncDisplayRate();
   }
 
   private loadPreferences(): void {
@@ -284,11 +342,12 @@ export struct MacSessionView {
     this.lastPointerX = nx;
     this.lastPointerY = ny;
     if (drag) {
+      const slot = this.panelRefreshHz > 60 ? Math.max(4, Math.floor(1000 / this.panelRefreshHz)) : 16;
       const now = Date.now();
       const elapsed = now - this.lastDragTime;
-      if (this.lastDragTime >= 0 && elapsed >= 0 && elapsed < 16) {
+      if (this.lastDragTime >= 0 && elapsed >= 0 && elapsed < slot) {
         if (this.dragTimer < 0) {
-          this.dragTimer = setTimeout(() => { this.flushDrag(); }, 16 - elapsed);
+          this.dragTimer = setTimeout(() => { this.flushDrag(); }, slot - elapsed);
         }
         return;
       }

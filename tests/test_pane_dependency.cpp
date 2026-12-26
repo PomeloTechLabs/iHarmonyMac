@@ -17,7 +17,7 @@ static void check_migration() {
   using idroid::pane_dependency::omit_container_idle_job;
   static_assert(omit_container_idle_job("com.apple.revisiond.plist",true));
   static_assert(!omit_container_idle_job("com.apple.revisiond.plist",false));
-  static_assert(omit_container_idle_job("com.apple.swcd.plist",false));
+  static_assert(!omit_container_idle_job("com.apple.swcd.plist",false));
   static_assert(!omit_container_idle_job("com.apple.swcd.plist",true));
   static_assert(!omit_container_idle_job("com.apple.swcd.plist.disabled",false));
   for (auto file:{"com.apple.ManagedClient.plist","com.apple.backgroundtaskmanagementd.plist",

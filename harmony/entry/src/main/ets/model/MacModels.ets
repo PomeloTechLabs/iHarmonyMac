@@ -13,6 +13,8 @@ export interface EnvironmentStatus {
   testProfileReady: boolean;
   noWirelessHardware: boolean;
   setupRamdisk: boolean;
+  applePush: boolean;
+  appServices: boolean;
   panelSmall: boolean;
   desktopBalanceAvailable: boolean;
   desktopBalance: boolean;
@@ -38,6 +40,8 @@ export function emptyEnvironmentStatus(): EnvironmentStatus {
     testProfileReady: false,
     noWirelessHardware: false,
     setupRamdisk: false,
+    applePush: false,
+    appServices: false,
     panelSmall: false,
     desktopBalanceAvailable: false,
     desktopBalance: false,

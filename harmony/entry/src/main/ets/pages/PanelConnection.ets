@@ -121,11 +121,12 @@ export class PanelConnection {
   private sends: Promise<void> = Promise.resolve();
 
   private readonly onFrame: (frame: PanelFrame) => void;
-  private readonly onPower: (on: boolean) => void;
+  private readonly onPower: (on: boolean, refreshHz?: number) => void;
 
   private readonly onNative?: () => void;
 
-  constructor(onFrame: (frame: PanelFrame) => void, onPower: (on: boolean) => void, onNative?: () => void) {
+  constructor(onFrame: (frame: PanelFrame) => void, onPower: (on: boolean, refreshHz?: number) => void,
+    onNative?: () => void) {
     this.onNative = onNative;
     this.onFrame = onFrame;
     this.onPower = onPower;
@@ -226,7 +227,7 @@ export class PanelConnection {
         continue;
       }
       if (magic === POWER) {
-        this.onPower(header.getUint32(4, true) !== 0);
+        this.onPower(header.getUint32(4, true) !== 0, header.getUint32(8, true));
         continue;
       }
       if (magic === ROWS) {

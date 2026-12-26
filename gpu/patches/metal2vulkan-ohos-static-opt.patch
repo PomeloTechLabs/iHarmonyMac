@@ -1,0 +1,551 @@
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 2b4a769..08a0f0a 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -408,6 +408,9 @@ pub(crate) struct Draws {
+     /// (`RuntimeFact::StencilBitDraws`): each draw takes the draws of
+     /// [`BitDraws`](crate::depth_stencil::BitDraws), each pushing its bit there.
+     pub(crate) stencil_bit: Option<u32>,
++    /// Whether the fragment shader reads `BuiltIn::FrontFacing`: when false, `FrontFace` is
++    /// inert whenever `cull == NONE` and stencil faces are identical or disabled.
++    pub(crate) reads_front_facing: bool,
+ }
+ 
+ impl Draws {
+@@ -712,17 +715,106 @@ impl std::fmt::Debug for BakedState {
+ 
+ impl Default for BakedState {
+     fn default() -> Self {
++        let mut tests = crate::depth_stencil::Tests::of(&crate::DepthStencilDescriptor::default());
++        for face in &mut tests.faces {
++            face.compare_mask = 0;
++            face.write_mask = 0;
++        }
+         Self {
+             viewport_count: 1,
+             cull: vk::CullModeFlags::NONE,
+-            front: vk::FrontFace::COUNTER_CLOCKWISE,
++            front: vk::FrontFace::CLOCKWISE,
+             depth_bias: false,
+             restart: false,
+-            tests: crate::depth_stencil::Tests::of(&crate::DepthStencilDescriptor::default()),
++            tests,
+         }
+     }
+ }
+ 
++/// Fast SPIR-V annotation scan: whether any fragment stage decorates a variable or member
++/// with `BuiltIn FrontFacing` (Decoration::BuiltIn = 11, BuiltIn::FrontFacing = 17).
++fn fragment_reads_front_facing(stages: &[metal2vulkan::pipeline::StageModule]) -> bool {
++    const OP_DECORATE: u16 = 71;
++    const OP_MEMBER_DECORATE: u16 = 72;
++    const OP_FUNCTION: u16 = 54;
++    const DECORATION_BUILTIN: u32 = 11;
++    const BUILTIN_FRONT_FACING: u32 = 17;
++    for stage in stages {
++        if vk::ShaderStageFlags::from_raw(stage.stage.as_raw()) != vk::ShaderStageFlags::FRAGMENT {
++            continue;
++        }
++        let words = &stage.spirv;
++        let mut at = 5;
++        while let Some(&instruction) = words.get(at) {
++            let width = (instruction >> 16) as usize;
++            if width == 0 || width > words.len() - at {
++                break;
++            }
++            let opcode = instruction as u16;
++            if opcode == OP_FUNCTION {
++                break;
++            }
++            if opcode == OP_DECORATE
++                && width == 4
++                && words[at + 2] == DECORATION_BUILTIN
++                && words[at + 3] == BUILTIN_FRONT_FACING
++            {
++                return true;
++            }
++            if opcode == OP_MEMBER_DECORATE
++                && width == 5
++                && words[at + 3] == DECORATION_BUILTIN
++                && words[at + 4] == BUILTIN_FRONT_FACING
++            {
++                return true;
++            }
++            at += width;
++        }
++    }
++    false
++}
++
++impl BakedState {
++    /// Canonicalize inert static fields so equivalent Metal states share one `VkPipeline`.
++    pub(crate) fn normalized(mut self, reads_front_facing: bool) -> Self {
++        for face in &mut self.tests.faces {
++            // Masks and references stay dynamic, so they do not multiply variants.
++            face.compare_mask = 0;
++            face.write_mask = 0;
++        }
++        if !self.tests.stencil {
++            self.tests.faces = Self::default().tests.faces;
++        }
++        if !self.tests.depth_test {
++            // Vulkan ignores depth writes and compare op when depthTestEnable is false.
++            self.tests.depth_write = false;
++            self.tests.depth_compare = vk::CompareOp::ALWAYS;
++        }
++        if self.cull == vk::CullModeFlags::NONE
++            && !reads_front_facing
++            && (!self.tests.stencil || self.tests.faces[0] == self.tests.faces[1])
++        {
++            // Without culling, asymmetric stencil faces, or gl_FrontFacing, winding is inert.
++            self.front = vk::FrontFace::CLOCKWISE;
++        }
++        self
++    }
++
++    fn strip_default() -> Self {
++        Self {
++            restart: true,
++            ..Self::default()
++        }
++    }
++}
++
++fn is_strip_default(raster: Raster) -> bool {
++    !raster.clamp
++        && !raster.lines
++        && !raster.positions
++        && raster.baked == Some(BakedState::strip_default())
++}
++
+ /// A render content's `VkPipeline`s of one set of stage modules: its plain modules' or its words
+ /// twin's ([`RenderWords`]).
+ #[derive(Default)]
+@@ -733,6 +825,11 @@ struct Cells {
+     /// The named class's `VkPipeline` at the default raster state, a main one too, where the
+     /// descriptor names the line or the point class ([`RenderCompiled::named`]).
+     named: Main,
++    /// Lock-free cell for default-state `TRIANGLE_STRIP` draws on static-state devices.
++    strip: Main,
++    /// First committed static pipeline in this cell group, used as `basePipelineHandle` for
++    /// derivative static variants that share identical stages, render pass and layout.
++    base: std::sync::OnceLock<vk::Pipeline>,
+     /// The cells of the other `VkPipeline`s, each by its class's list topology and its raster
+     /// state, each made by the first draw that takes it: the line and the point class's at the
+     /// default raster state where the descriptor names neither, and those under other raster
+@@ -748,6 +845,7 @@ impl Cells {
+         let later = self.later.get_mut().unwrap_or_else(|e| e.into_inner());
+         (self.primary.get().into_iter())
+             .chain(self.named.get())
++            .chain(self.strip.get())
+             .chain(later.iter().filter_map(|(.., cell)| cell.get()))
+             .collect()
+     }
+@@ -756,14 +854,19 @@ impl Cells {
+     /// none. The map's lock is held only to find or enter it: a draw that makes one cell's
+     /// `VkPipeline` holds no draw that takes another's, and a draw that takes the same meets the
+     /// make in flight and waits for it ([`Main::pipeline`]).
+-    fn later_cell(&self, class: vk::PrimitiveTopology, raster: Raster) -> Result<Arc<Main>, Error> {
++    fn later_cell(
++        &self,
++        class: vk::PrimitiveTopology,
++        raster: Raster,
++        dynamic_state: bool,
++    ) -> Result<Arc<Main>, Error> {
+         let mut later = lock(&self.later);
+         if let Some((.., cell)) = (later.iter()).find(|&&(c, r, _)| (c, r) == (class, raster)) {
+             return Ok(Arc::clone(cell));
+         }
+         // All live commands can still refer to old pipeline handles. Bound the
+         // number kept with this content rather than recycling an in-flight handle.
+-        if raster.baked.is_some() && later.len() >= 64 {
++        if !dynamic_state && later.len() >= 128 {
+             return Err(Error::Unsupported(Gap::Draw { kind: crate::DrawKind::StaticPipelineVariants }));
+         }
+         let cell = Arc::new(Main::default());
+@@ -1759,6 +1862,7 @@ fn draws(
+             }),
+         selects_viewport: pipeline.graphics.writes_viewport_index,
+         stencil_bit,
++        reads_front_facing: fragment_reads_front_facing(&pipeline.stages),
+     };
+     Ok((draws, (numbered, constexprs)))
+ }
+@@ -2525,7 +2629,7 @@ impl RenderCompiled {
+             lines: raster.lines && polygons,
+             ..raster
+         };
+-        let class = if raster.baked.is_some() && !self.draws.patches { topology } else { class };
++        let class = if !self.core.dynamic_state && !self.draws.patches { topology } else { class };
+ 
+         let inputs = inputs || self.bare.is_none();
+         let (cells, word_cells) = self.cells_of(inputs);
+@@ -2594,20 +2698,28 @@ impl RenderCompiled {
+         use vk::PrimitiveTopology as T;
+         let polygons = matches!(class, T::TRIANGLE_LIST | T::PATCH_LIST);
+         let counters = &self.core.counters;
+-        if polygons && raster == Raster::default() {
+-            return (cells.primary).pipeline(counters, FirstUse::Unfinished, make);
+-        }
+-        if self.named == Some(class) && raster == Raster::default() {
+-            return (cells.named).pipeline(counters, FirstUse::Unfinished, make);
+-        }
+-        let site = match (class, raster == Raster::default()) {
+-            (T::LINE_LIST, true) => FirstUse::Lines,
+-            (T::POINT_LIST, true) => FirstUse::Points,
+-            _ => FirstUse::Raster,
++        let dynamic_state = self.core.dynamic_state;
++        let pipeline = if polygons && raster == Raster::default() {
++            (cells.primary).pipeline(counters, FirstUse::Unfinished, make)?
++        } else if !dynamic_state && class == T::TRIANGLE_STRIP && is_strip_default(raster) {
++            (cells.strip).pipeline(counters, FirstUse::Unfinished, make)?
++        } else if self.named == Some(class) && raster == Raster::default() {
++            (cells.named).pipeline(counters, FirstUse::Unfinished, make)?
++        } else {
++            let site = match (class, raster == Raster::default()) {
++                (T::LINE_LIST, true) => FirstUse::Lines,
++                (T::POINT_LIST, true) => FirstUse::Points,
++                _ => FirstUse::Raster,
++            };
++            cells
++                .later_cell(class, raster, dynamic_state)?
++                .pipeline(counters, site, make)?
+         };
+-        cells
+-            .later_cell(class, raster)?
+-            .pipeline(counters, site, make)
++        if !dynamic_state {
++            // `pipeline` is now permanently owned by `cells` until `RenderCompiled::drop`.
++            let _ = cells.base.set(pipeline);
++        }
++        Ok(pipeline)
+     }
+ 
+     /// For the device tests: [`pipeline`](Self::pipeline) for a draw of `topology` at the default
+@@ -2633,6 +2745,7 @@ impl RenderCompiled {
+         let cells = &self.cells;
+         let made = usize::from(cells.primary.get().is_some())
+             + usize::from(cells.named.get().is_some())
++            + usize::from(cells.strip.get().is_some())
+             + (lock(&cells.later).iter())
+                 .filter(|(.., cell)| cell.get().is_some())
+                 .count();
+@@ -2651,7 +2764,9 @@ impl RenderCompiled {
+         raster: Raster,
+         inputs: bool,
+     ) -> Result<vk::Pipeline, Error> {
+-        let plain = self.make(self.stages_of(inputs, false), class, raster, inputs)?;
++        let (cells, _) = self.cells_of(inputs);
++        let base = (!self.core.dynamic_state).then_some(&cells.base);
++        let plain = self.make(self.stages_of(inputs, false), class, raster, inputs, base)?;
+         let (_, Some(cells)) = self.cells_of(inputs) else {
+             return Ok(plain);
+         };
+@@ -2710,13 +2825,40 @@ impl RenderCompiled {
+         (class, raster): (vk::PrimitiveTopology, Raster),
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<(), Error> {
+-        match (class, raster == Raster::default()) {
++        let dynamic_state = self.core.dynamic_state;
++        let made = match (class, raster == Raster::default()) {
+             (vk::PrimitiveTopology::TRIANGLE_LIST | vk::PrimitiveTopology::PATCH_LIST, true) => {
+-                cells.primary.make_ahead(make).map(drop)
++                cells.primary.make_ahead(make)?
++            }
++            (vk::PrimitiveTopology::TRIANGLE_STRIP, false)
++                if !dynamic_state && is_strip_default(raster) =>
++            {
++                cells.strip.make_ahead(make)?
++            }
++            (class, true) if self.named == Some(class) => cells.named.make_ahead(make)?,
++            _ => cells.later_cell(class, raster, dynamic_state)?.make_ahead(make)?,
++        };
++        if !dynamic_state {
++            if let Some(pipeline) = match (class, raster == Raster::default()) {
++                (vk::PrimitiveTopology::TRIANGLE_LIST | vk::PrimitiveTopology::PATCH_LIST, true) => {
++                    cells.primary.get()
++                }
++                (vk::PrimitiveTopology::TRIANGLE_STRIP, false)
++                    if is_strip_default(raster) =>
++                {
++                    cells.strip.get()
++                }
++                (class, true) if self.named == Some(class) => cells.named.get(),
++                _ => cells
++                    .later_cell(class, raster, dynamic_state)
++                    .ok()
++                    .and_then(|cell| cell.get()),
++            } {
++                let _ = cells.base.set(pipeline);
+             }
+-            (class, true) if self.named == Some(class) => cells.named.make_ahead(make).map(drop),
+-            _ => cells.later_cell(class, raster)?.make_ahead(make).map(drop),
+         }
++        let _ = made;
++        Ok(())
+     }
+ 
+     /// Whether the content's `VkPipeline`s render into `pass`'s attachments: its colour formats are
+@@ -2796,7 +2938,11 @@ impl RenderCompiled {
+         inputs: bool,
+     ) -> Result<vk::Pipeline, Error> {
+         let began = host_time();
+-        let made = self.make(self.stages_of(inputs, true), class, raster, inputs)?;
++        let (_, word_cells) = self.cells_of(inputs);
++        let base = (!self.core.dynamic_state)
++            .then(|| word_cells.map(|cells| &cells.base))
++            .flatten();
++        let made = self.make(self.stages_of(inputs, true), class, raster, inputs, base)?;
+         self.core
+             .counters
+             .word_pipeline(host_time().saturating_sub(began));
+@@ -2816,6 +2962,7 @@ impl RenderCompiled {
+         topology: vk::PrimitiveTopology,
+         raster: Raster,
+         inputs: bool,
++        base: Option<&std::sync::OnceLock<vk::Pipeline>>,
+     ) -> Result<vk::Pipeline, Error> {
+         let core = &self.core;
+         let fixed = &self.fixed;
+@@ -2968,7 +3115,21 @@ impl RenderCompiled {
+             .color_attachment_formats(&fixed.colors)
+             .depth_attachment_format(fixed.depth)
+             .stencil_attachment_format(fixed.stencil);
+-        let mut info = vk::GraphicsPipelineCreateInfo::default().flags(self.flags);
++        let mut flags = self.flags;
++        let mut base_pipeline = vk::Pipeline::null();
++        if !core.dynamic_state {
++            flags |= vk::PipelineCreateFlags::ALLOW_DERIVATIVES;
++            if let Some(&handle) = base.and_then(|cell| cell.get()) {
++                flags |= vk::PipelineCreateFlags::DERIVATIVE;
++                base_pipeline = handle;
++            }
++        }
++        let mut info = vk::GraphicsPipelineCreateInfo::default().flags(flags);
++        if base_pipeline != vk::Pipeline::null() {
++            info = info
++                .base_pipeline_handle(base_pipeline)
++                .base_pipeline_index(-1);
++        }
+         // Against the render pass object of its formats where the device renders through them, else
+         // for dynamic rendering of its formats.
+         let (pass, reads_inputs) = match (&self.bare, inputs) {
+@@ -3627,3 +3788,62 @@ impl crate::kept::Handle for RenderPipelineState {
+         Arc::as_ptr(&object.inner) as *const () as usize
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn baked_state_normalizes_inert_depth_and_stencil_and_matches_encoder_default() {
++    let default = BakedState::default();
++    assert_eq!(default.front.as_raw(), vk::FrontFace::CLOCKWISE.as_raw());
++    assert_eq!(default.cull.as_raw(), vk::CullModeFlags::NONE.as_raw());
++    assert!(!default.restart);
++    assert_eq!(default.tests.faces[0].compare_mask, 0);
++    assert_eq!(default.tests.faces[0].write_mask, 0);
++
++    // Varying depth_compare while depth_test is false must normalize to default.
++    let mut off_depth = default;
++    off_depth.tests.depth_test = false;
++    off_depth.tests.depth_write = true;
++    off_depth.tests.depth_compare = vk::CompareOp::LESS_OR_EQUAL;
++    off_depth.tests.faces[0].compare_mask = 0xff;
++    off_depth.tests.faces[1].write_mask = 0x0f;
++    assert_eq!(off_depth.normalized(false), default);
++
++    // Unculled CCW without FrontFacing or asymmetric stencil collapses to default CW.
++    let ccw_unculled = BakedState {
++        front: vk::FrontFace::COUNTER_CLOCKWISE,
++        ..default
++    };
++    assert_eq!(ccw_unculled.normalized(false), default);
++    assert_eq!(
++        ccw_unculled.normalized(true).front.as_raw(),
++        vk::FrontFace::COUNTER_CLOCKWISE.as_raw()
++    );
++    let ccw_culled = BakedState {
++        cull: vk::CullModeFlags::BACK,
++        front: vk::FrontFace::COUNTER_CLOCKWISE,
++        ..default
++    };
++    assert_eq!(
++        ccw_culled.normalized(false).front.as_raw(),
++        vk::FrontFace::COUNTER_CLOCKWISE.as_raw()
++    );
++
++    // Active depth_test keeps its compare op and write flag.
++    let mut on_depth = default;
++    on_depth.tests.depth_test = true;
++    on_depth.tests.depth_write = true;
++    on_depth.tests.depth_compare = vk::CompareOp::LESS;
++    let normalized = on_depth.normalized(false);
++    assert_ne!(normalized, default);
++    assert!(normalized.tests.depth_test);
++    assert!(normalized.tests.depth_write);
++    assert_eq!(normalized.tests.depth_compare.as_raw(), vk::CompareOp::LESS.as_raw());
++
++    // Default triangle-strip raster matches the lock-free strip cell.
++    let strip = Raster {
++        baked: Some(BakedState { restart: true, ..default }.normalized(false)),
++        ..Raster::default()
++    };
++    assert!(is_strip_default(strip));
++    assert!(!is_strip_default(Raster::default()));
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e3cede7..3c9492e 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -945,6 +945,8 @@ pub struct RenderCommandEncoder {
+     hidden: bool,
+     /// The dynamic state to record before the next draw.
+     dirty: u32,
++    /// Static-pipeline dynamic setters deferred while stencil/depth-bias are disabled.
++    deferred_static: u32,
+     /// The topology and primitive restart the last draw set.
+     topology: Option<(vk::PrimitiveTopology, bool)>,
+     /// The pass's visibility result buffer, borrowed from what the command buffer keeps
+@@ -1066,6 +1068,7 @@ impl CommandBuffer {
+                     hidden: false,
+                     recorded: None,
+                     dirty: ALL,
++                    deferred_static: 0,
+                     topology: None,
+                     visibility,
+                     results: Results::default(),
+@@ -3737,23 +3740,16 @@ impl RenderCommandEncoder {
+         let mut raster = self.raster;
+         if !self.core.dynamic_state {
+             if bits.is_some() { return gap(DrawKind::StencilOutput); }
+-            let mut tests = self.tests;
+-            for face in &mut tests.faces {
+-                // Masks and references stay dynamic, so they do not multiply variants.
+-                face.compare_mask = 0;
+-                face.write_mask = 0;
+-            }
+-            if !tests.stencil {
+-                tests.faces = crate::render::BakedState::default().tests.faces;
+-            }
+-            raster.baked = Some(crate::render::BakedState {
++            let baked = crate::render::BakedState {
+                 viewport_count: self.viewport_count as u32,
+                 cull: self.vulkan_cull(),
+                 front: self.vulkan_front(),
+                 depth_bias: self.biased_for((!mesh).then_some((topology, restart))),
+                 restart: !mesh && restart,
+-                tests,
+-            });
++                tests: self.tests,
++            }
++            .normalized(draws.reads_front_facing);
++            raster.baked = (baked != crate::render::BakedState::default()).then_some(baked);
+         }
+         let pipeline = compiled.pipeline(topology, raster, words, own_inputs)?;
+         let discards = compiled.discards();
+@@ -4040,6 +4036,7 @@ impl RenderCommandEncoder {
+                 // Re-emit everything when a later draw rasterizes again.
+                 self.recorded = None;
+                 self.dirty = ALL;
++                self.deferred_static = 0;
+             } else {
+                 self.record_state((!mesh).then_some((topology, restart)), hidden);
+             }
+@@ -5007,6 +5004,7 @@ impl RenderCommandEncoder {
+         let dirty = self.dirty;
+         self.dirty = 0;
+         let dynamic_state = self.core.dynamic_state;
++        let effective = dirty | self.deferred_static;
+         // SAFETY: the command buffer records. Only record states enabled on this pipeline family.
+         unsafe {
+             // As many scissors as viewports, as Vulkan's with-count states require.
+@@ -5046,13 +5044,24 @@ impl RenderCommandEncoder {
+             if dynamic_state && dirty & FRONT != 0 {
+                 device.cmd_set_front_face(command, self.vulkan_front());
+             }
+-            if dirty & (DEPTH | STENCIL) != 0 {
+-                let parts = (dirty & DEPTH != 0, dirty & STENCIL != 0);
+-                record_tests(device, command, self.tests, self.recorded, parts, dynamic_state);
+-                self.recorded = Some(self.tests);
++            if effective & (DEPTH | STENCIL) != 0 {
++                if dynamic_state || self.tests.stencil {
++                    let parts = (effective & DEPTH != 0, effective & STENCIL != 0);
++                    record_tests(device, command, self.tests, self.recorded, parts, dynamic_state);
++                    self.recorded = Some(self.tests);
++                    self.deferred_static &= !STENCIL;
++                } else {
++                    // Static pipeline has stencilTestEnable=false; defer mask writes until enabled.
++                    self.deferred_static |= effective & STENCIL;
++                }
+             }
+-            if dirty & REFERENCE != 0 {
+-                record_reference(device, command, self.stencil_reference);
++            if effective & REFERENCE != 0 {
++                if dynamic_state || self.tests.stencil {
++                    record_reference(device, command, self.stencil_reference);
++                    self.deferred_static &= !REFERENCE;
++                } else {
++                    self.deferred_static |= REFERENCE;
++                }
+             }
+             if dirty & BLEND != 0 {
+                 device.cmd_set_blend_constants(command, &self.blend_color);
+@@ -5060,8 +5069,14 @@ impl RenderCommandEncoder {
+             // Metal biases triangles alone, where the bias or the slope scale is not zero.
+             let [constant, slope, clamp] = self.depth_bias;
+             let biased = self.biased_for(primitives);
+-            if dirty & BIAS != 0 {
+-                device.cmd_set_depth_bias(command, constant, clamp, slope);
++            if effective & BIAS != 0 {
++                if dynamic_state || biased {
++                    device.cmd_set_depth_bias(command, constant, clamp, slope);
++                    self.deferred_static &= !BIAS;
++                } else {
++                    // Static pipeline has depthBiasEnable=false; defer setter until biased.
++                    self.deferred_static |= BIAS;
++                }
+             }
+             if dynamic_state && (dirty & BIAS != 0 || biased != self.biased) {
+                 device.cmd_set_depth_bias_enable(command, biased);
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index f25b24c..bad4721 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -1379,11 +1379,7 @@ pub(crate) mod on_device {
+                     after.pipelines_created - before.pipelines_created,
+                     after.finished_pipelines - before.finished_pipelines,
+                     after.failed_finishes - before.failed_finishes,
+-                    if device.core().dynamic_state {
+-                        after.first_use_unfinished_waits - before.first_use_unfinished_waits
+-                    } else {
+-                        after.first_use_raster_waits - before.first_use_raster_waits
+-                    },
++                    after.first_use_unfinished_waits - before.first_use_unfinished_waits,
+                 )
+             };
+             // Every answer of the state.
+@@ -1647,11 +1643,7 @@ pub(crate) mod on_device {
+                 assert_eq!(
+                     (
+                         after.pipelines_created - before.pipelines_created,
+-                        if device.core().dynamic_state {
+-                            after.first_use_point_waits - before.first_use_point_waits
+-                        } else {
+-                            after.first_use_raster_waits - before.first_use_raster_waits
+-                        },
++                        after.first_use_point_waits - before.first_use_point_waits,
+                     ),
+                     (made * first_forms(&device), made),
+                     "{name}: round {round}: pipelines made, first-use point waits"
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index fddcf55..5ca6fa3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -125,6 +125,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         control_point_index_type: metal2vulkan::metal::TessellationControlPointIndexType::None,
+         selects_viewport: false,
+         stencil_bit: None,
++        reads_front_facing: false,
+     }
+ }
+ 

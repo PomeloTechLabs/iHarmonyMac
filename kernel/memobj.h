@@ -17,6 +17,7 @@ uint32_t shared_entry_id(uint64_t addr, uint64_t offset);
 void log_host_mapping(uint64_t address);
 // Query host permissions only for explicit maximum changes and private snapshots.
 int protection_info(uint64_t addr, uint64_t len, int* host, bool* backed);
+bool has_local_overlap(uint64_t addr, uint64_t len);
 bool entirely_non_executable(uint64_t addr, uint64_t len);
 // Creates the shared table (first process, before any fork).
 void init();

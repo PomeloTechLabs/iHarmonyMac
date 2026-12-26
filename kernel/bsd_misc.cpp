@@ -25,6 +25,7 @@
 #include "gen/trap_names.inc"
 
 #include "mac_hardware.h"
+#include "mac_persona.h"
 #include "mac_host_memory.h"
 #include "commpage.h"
 #include "loader.h"
@@ -43,7 +44,7 @@ std::atomic<uint64_t> g_next_coalition{100};
 bool g_macos_audit = false;
 
 // Personas (usermanagerd registers them; others look them up). Kept in the shared arena so
-// every process sees the same set; no process is ever in a persona (PIDINFO/GET: ESRCH).
+// every process sees the same set. A failed lookup must not return another persona.
 struct PersonaTable {
   shm::Lock lock;
   uint32_t next_id;
@@ -68,7 +69,7 @@ PersonaTable* personas() {
   if (!g_personas) {
     g_personas = static_cast<PersonaTable*>(proc::shared_slot("personas", sizeof(PersonaTable)));
     // What a set-up device has before anything asks: the mobile user's personal persona
-    // (every process runs in it here) and the system proxy persona launchd looks up.
+    // and the system proxy persona launchd looks up.
     shm::Hold h(g_personas->lock);
     if (g_personas->n == 0) {
       persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501, "mobile");
@@ -163,6 +164,29 @@ Sys persona_call(const uint64_t* a) {
   uint32_t op = static_cast<uint32_t>(a[0]);
   PersonaTable* t = personas();
   if (!t) return Sys::fail(d::ENOMEM_);
+  if (op == 7 || op == 9) {  // FIND / FIND_BY_TYPE
+    // Stage both sides of the call. A guest page fault must never occur
+    // while holding the shared table lock.
+    persona::Query query;
+    uint64_t capacity, found;
+    uint32_t matches[64];
+    if (!vm::range_in_guest(a[4], sizeof capacity) || !vm::range_in_guest(a[2], sizeof query) ||
+        copy_local(&capacity, gp<void>(a[4]), sizeof capacity) != sizeof capacity ||
+        copy_local(&query, gp<void>(a[2]), sizeof query) != sizeof query)
+      return Sys::fail(d::EFAULT_);
+    query.name[sizeof query.name - 1] = 0;
+    int error;
+    {
+      shm::Hold hold(t->lock);
+      error = query.find(t->info, t->n, matches, found);
+    }
+    if (copy_local(gp<void>(a[4]), &found, sizeof found) != sizeof found) return Sys::fail(d::EFAULT_);
+    if (error) return Sys::fail(error);
+    const size_t bytes = (found < capacity ? found : capacity) * sizeof(uint32_t);
+    if (bytes && (!vm::range_in_guest(a[3], bytes) ||
+                  copy_local(gp<void>(a[3]), matches, bytes) != ssize_t(bytes))) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
   // The process an operation is about: the caller, a pid (PIDINFO) or an audit token's.
   int32_t about = proc::self_pid();
   if (op == 6 && a[3]) memcpy(&about, gp<uint8_t>(a[3]), 4);
@@ -208,20 +232,6 @@ Sys persona_call(const uint64_t* a) {
       for (int i = 0; i < t->n; ++i)
         if (id_of(i) == id) { if (a[2]) memcpy(gp<uint8_t>(a[2]), t->info[i], 348); return Sys::ok(0); }
       return Sys::fail(d::ESRCH_);
-    }
-    case 7: case 9: {  // FIND (by name/uid in info), FIND_BY_TYPE (info->persona_type)
-      int32_t want_type = -1;
-      if (op == 9 && a[2]) memcpy(&want_type, gp<uint8_t>(a[2]) + 8, 4);
-      uint64_t cap = 0;
-      if (a[4]) memcpy(&cap, gp<uint8_t>(a[4]), 8);
-      uint64_t found = 0;
-      for (int i = 0; i < t->n; ++i) {
-        if (op == 9 && type_of(i) != want_type) continue;
-        if (a[3] && found < cap) { uint32_t id = id_of(i); memcpy(gp<uint8_t>(a[3]) + 4 * found, &id, 4); }
-        ++found;
-      }
-      if (a[4]) memcpy(gp<uint8_t>(a[4]), &found, 8);
-      return Sys::ok(0);
     }
     default:
       ILOG(kMissing, "persona op %u", op);

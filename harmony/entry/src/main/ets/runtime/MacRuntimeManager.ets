@@ -245,6 +245,8 @@ export class MacRuntimeManager {
         testProfileReady: parsed.testProfileReady ?? fallback.testProfileReady,
         noWirelessHardware: parsed.noWirelessHardware ?? fallback.noWirelessHardware,
         setupRamdisk: parsed.setupRamdisk ?? fallback.setupRamdisk,
+        applePush: parsed.applePush ?? fallback.applePush,
+        appServices: parsed.appServices ?? fallback.appServices,
         panelSmall: parsed.panelSmall ?? fallback.panelSmall,
         desktopBalanceAvailable: parsed.desktopBalanceAvailable ?? fallback.desktopBalanceAvailable,
         desktopBalance: parsed.desktopBalance ?? fallback.desktopBalance,

@@ -2,6 +2,7 @@
 
 #include "vm.h"
 #include "mac_reuse.h"
+#include "mac_zero.h"
 #include <cstdlib>
 
 #include <algorithm>
@@ -297,8 +298,11 @@ void reset_macos_heap() {
 }  // namespace
 
 void enable_macos_heap() {
-#ifndef NDEBUG
-  reuse::enabled = getenv("MINE_TEST_TRACKED_REUSE") != nullptr;
+  const char* tracked_reuse = getenv("MINE_TEST_TRACKED_REUSE");
+#ifdef __OHOS__
+  reuse::enabled = !tracked_reuse || strcmp(tracked_reuse, "0") != 0;
+#else
+  reuse::enabled = tracked_reuse != nullptr && strcmp(tracked_reuse, "0") != 0;
 #endif
   if (g_macos_heap_enabled) return;
   reserve_wide();
@@ -450,7 +454,7 @@ int purgable_control(uint64_t addr, int control, int32_t& state) {
     const uint64_t base = i->first, bytes = obj.end-base;
     const int32_t next = state & 3;
     if (old == 3 && next != 3) return 4;
-    if (next == 2 || (next == 1 && old != 2 && (bytes >= 256*1024 || (state & 0x1000)))) {
+    if (next == 2 || (next == 1 && old != 2 && (bytes >= 64*1024 || (state & 0x1000)))) {
       // Never discard RAM that has since become shared, file-backed,
       // executable or a CoW snapshot. Do not raise page protections.
       int prot = 0;
@@ -472,6 +476,83 @@ int purgable_control(uint64_t addr, int control, int32_t& state) {
   }
   state = old;
   return 0;
+}
+
+size_t purge_volatile(size_t max_bytes, unsigned max_objects) {
+  if (!g_has_purgable.load(std::memory_order_acquire) || !max_bytes || !max_objects) return 0;
+  struct Candidate { uint64_t base, end; };
+  Candidate batch[16];
+  const unsigned cap = max_objects < 16 ? max_objects : 16;
+  unsigned count = 0;
+  size_t planned = 0;
+  {
+    std::lock_guard lock(g_share_lock);
+    for (const auto& [base, obj] : g_purgable) {
+      if (obj.state != 1 || obj.end <= base) continue;
+      const uint64_t bytes = obj.end - base;
+      if (count && planned + bytes > max_bytes) break;
+      batch[count++] = {base, obj.end};
+      planned += static_cast<size_t>(bytes);
+      if (count >= cap || planned >= max_bytes) break;
+    }
+  }
+  size_t discarded = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    // Re-validate each candidate under g_share_lock before advising so concurrent
+    // retire_purgable / unmap / state change can never be raced.
+    std::lock_guard lock(g_share_lock);
+    auto it = g_purgable.find(batch[i].base);
+    if (it == g_purgable.end() || it->second.end != batch[i].end || it->second.state != 1)
+      continue;
+    const uint64_t bytes = it->second.end - it->first;
+    int prot = 0;
+    bool backed = true;
+    if (memobj::protection_info(it->first, bytes, &prot, &backed) || backed || (prot & PROT_EXEC))
+      continue;
+    if (madvise(reinterpret_cast<void*>(it->first), bytes, MADV_DONTNEED) == 0) {
+      it->second.state = 2;
+      discarded += static_cast<size_t>(bytes);
+    }
+  }
+  return discarded;
+}
+
+void discard_reusable(uint64_t addr, uint64_t len) {
+  if (!len || !range_in_guest(addr, len)) return;
+  const long granule = sysconf(_SC_PAGESIZE);
+  if (granule < 4096 || (granule & (granule - 1))) return;
+  const uint64_t mask = static_cast<uint64_t>(granule) - 1;
+  const uint64_t plo = (addr + mask) & ~mask;
+  const uint64_t phi = (addr + len) & ~mask;
+  if (plo >= phi) return;
+  auto* start = reinterpret_cast<void*>(plo);
+  const uint64_t bytes = phi - plo;
+  if (reuse::enabled && bytes >= kPage && loader::macos_profile()) {
+    // Immediately return tracked private writable anonymous pages via MADV_DONTNEED.
+    // All immediate MADV_DONTNEED discards are strictly gated behind reuse::enabled
+    // and reuse::ranges ownership so MINE_TEST_TRACKED_REUSE=0 cleanly disables them.
+    if (reuse::discard(plo, bytes, [&]() {
+          return madvise(start, bytes, MADV_DONTNEED) == 0;
+        })) {
+      return;
+    }
+  }
+  // Best-effort advisory fallback only (never untracked MADV_DONTNEED).
+  (void)madvise(start, bytes, MADV_FREE);
+}
+
+int zero_range(uint64_t addr, uint64_t len) {
+  if (!len) return static_cast<int>(zero::Result::Ok);
+  if (len > UINT64_MAX - addr || !range_in_guest(addr, len))
+    return static_cast<int>(zero::Result::InvalidAddress);
+  const auto r = zero::zero_range(
+      addr, len,
+      [](uint64_t lo, uint64_t bytes) { return memobj::has_local_overlap(lo, bytes); },
+      [](uint64_t page_addr) { return is_free(round_down(page_addr), kPage); },
+      [](void* dst, const void* src, size_t n) {
+        return copy_local(dst, src, n) == static_cast<ssize_t>(n);
+      });
+  return static_cast<int>(r);
 }
 
 void mark(uint64_t addr, uint64_t len, bool v, int prot) {

@@ -2056,8 +2056,11 @@ void* pressure_main(void*) {
   constexpr bool budget = false;
 #endif
   pressure::DesktopPressure<kMaxTasks> local{};
-#if defined(__OHOS__) && !defined(NDEBUG)
-  local.early=budget && getenv("MINE_TEST_CACHE_PRETRIM");
+#if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
+  {
+    const char* pretrim = getenv("MINE_TEST_CACHE_PRETRIM");
+    local.early = budget && (!pretrim || strcmp(pretrim, "0") != 0);
+  }
   if (local.early) ILOG(kLoad,"macOS desktop pressure early enabled");
 #endif
   unsigned cursor=0;
@@ -2067,7 +2070,7 @@ void* pressure_main(void*) {
 #else
   constexpr bool ledger=false;
 #endif
-  unsigned fresh=0,reused=0,missing=0,notices=0;
+  unsigned fresh=0,reused=0,missing=0,notices=0,sustained_ticks=0;
   bool host_normal=true;
   for (;;) {
     bool tick=false;
@@ -2081,7 +2084,11 @@ void* pressure_main(void*) {
       if (rc<0 && errno==EINTR) continue;
       if (rc<0) break;
       tick=rc==0;
-      if (tick && !host_normal) continue;
+      if (tick && !host_normal) {
+        // Keep periodic idle IPC trimming alive even under sustained host pressure.
+        if (++sustained_ticks % 20 == 0) (void)shm::trim_idle();
+        continue;
+      }
     }
     if (!tick) {
       ssize_t n = recv(pressure_input, &note, 1, 0);
@@ -2225,9 +2232,9 @@ void* pressure_main(void*) {
           fresh=reused=missing=notices=0;
         }
       }
-      if (local.busy && local.ticks%10==0) {
+      if (local.ticks && ((local.busy && local.ticks%10==0) || local.ticks%20==0)) {
         const auto bytes=shm::trim_idle();
-        if (bytes || local.ticks%120==0)
+        if (bytes || (local.busy && local.ticks%120==0))
           ILOG(kLoad,"macOS idle IPC advisedKiB=%llu tasks=%u",(unsigned long long)(bytes>>10),occupied);
       }
       if (listeners) ILOG(kLoad,"macOS desktop pressure tasks=%u high=%d listeners=%u restored=%u growth=%u largestKiB=%u guestPid=%d",
@@ -2366,7 +2373,11 @@ void* watch_main(void*) {
       t.remote_map.state = MapState::kDone;
       shm::wake_all(&t.map_changed);
     }
+    // Deliver guest pressure notifications first so latency stays minimal, then run
+    // a bounded, re-validated volatile-object purge batch.
     if (pressure_hook) pressure_hook(pending);
+    if (pending.latest(pressure::warning | pressure::critical))
+      (void)vm::purge_volatile();
     if (ready_hook)
       for (uint32_t i = 0; i < batch.count; ++i) ready_hook(batch.cookies[i]);
     // A client close can call the GPU and VM. Deliver queued kevents

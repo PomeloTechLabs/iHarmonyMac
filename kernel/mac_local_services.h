@@ -18,7 +18,7 @@ constexpr bool firmware_updater(std::string_view file) {
 // the imported system/data volumes stay untouched and ~800-950 MiB of idle
 // PSS is reclaimed for user apps (WeChat, Safari, Office, etc.).
 constexpr bool omit_container_idle_job(std::string_view file, bool daemon) {
-  if (!file.starts_with("com.apple.") || !file.ends_with(".plist")) return false;
+  if (file.size() <= 16 || !file.starts_with("com.apple.") || !file.ends_with(".plist")) return false;
   file.remove_prefix(10);
   file.remove_suffix(6);
   if (daemon) {
@@ -35,8 +35,8 @@ constexpr bool omit_container_idle_job(std::string_view file, bool daemon) {
       "symptomsd", "symptomsd-diag", "clocksyncd", "sysextd",
       "security.xprotectd", "XProtect.daemon.scan.startup",
       "XprotectFramework.PluginService", "alf.agent", "aslmanager",
-      "GSSCred", "diagnosticextensions.osx.spotlight.helper",
-      "revisiond", "akd"
+      "diagnosticextensions.osx.spotlight.helper",
+      "revisiond"
     };
     for (auto name : skip_daemons) if (file == name) return true;
     return false;
@@ -45,8 +45,8 @@ constexpr bool omit_container_idle_job(std::string_view file, bool daemon) {
     "findmy.findmylocateagent", "dmd", "ManagedSettingsAgent",
     "assessmentagent", "apfsuseragent", "XProtect.agent.scan.startup",
     "metadata.mdbulkimport",
-    "webprivacyd", "universalaccessd", "universalaccesscontrol",
-    "sbd", "mdmclient.agent", "MENotificationAgent", "swcd", "akd"
+    "universalaccessd", "universalaccesscontrol",
+    "sbd", "mdmclient.agent", "MENotificationAgent"
   };
   for (auto name : skip_agents) if (file == name) return true;
   return false;

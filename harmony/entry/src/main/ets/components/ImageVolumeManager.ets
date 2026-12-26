@@ -11,8 +11,6 @@ import { MacRuntimeManager } from '../runtime/MacRuntimeManager';
 
 const RESTORE_URL: string = 'https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw';
 
-const WECHAT_URL: string = 'https://dldir1.qq.com/weixin/Universal/Mac/xWeChatMac_universal_4.2.1.98_270690.dmg';
-
 @Component
 export struct ImageVolumeManager {
   @Prop env: EnvironmentStatus;
@@ -75,7 +73,7 @@ export struct ImageVolumeManager {
     try {
       const options = new picker.DocumentSelectOptions();
       options.maxSelectNumber = 1;
-      options.fileSuffixFilters = app ? ['微信安装包|.dmg'] : ['macOS 恢复镜像|.ipsw'];
+      options.fileSuffixFilters = app ? ['Mac 应用安装包|.dmg'] : ['macOS 恢复镜像|.ipsw'];
       const selected = await new picker.DocumentViewPicker(this.context()).select(options);
       if (!selected || selected.length === 0) { return; }
       const uri = selected[0];
@@ -229,20 +227,6 @@ export struct ImageVolumeManager {
             Text('兼容启动使用 Vulkan 回读和 1536 × 1024 分辨率，画面可能较慢。切换模式前请完全退出应用。')
               .fontSize(12).fontColor($r('app.color.mac_muted')).lineHeight(18)
           }
-          if (TECH_PREVIEW && this.env.localRestoreReady) {
-            Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
-            Text('微信 Mac 版').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.mac_text'))
-            Text(this.env.sessionRunning ? '保存文件后到工作空间停止会话，再选择安装包。' :
-              '仅支持腾讯官方 4.2.1.98，安装需预留 3 GiB。随附组件一并安装，已有微信会保留。扫码后登录仍在适配。')
-              .fontSize(12).fontColor($r('app.color.mac_text_secondary')).lineHeight(18)
-            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
-              Button(this.choosing ? '正在选择…' : '选择微信 DMG 安装').id('mac-install-wechat')
-                .height(38).backgroundColor($r('app.color.mac_selected')).fontColor($r('app.color.mac_accent'))
-                .enabled(!this.choosing && !this.env.sessionRunning)
-                .onClick(() => { void this.pickAndImportArchive(true); })
-              Hyperlink(WECHAT_URL, '从腾讯下载 DMG ↗').color($r('app.color.mac_accent')).margin({ left: 12 })
-            }
-          }
         } else if (!this.importState.active) {
           Button(this.choosing ? '正在选择…' : '选择 IPSW 文件')
             .height(42).backgroundColor($r('app.color.mac_accent_fill')).fontColor($r('app.color.mac_on_accent'))
@@ -325,6 +309,47 @@ export struct ImageVolumeManager {
         .backgroundColor($r('app.color.mac_surface'))
         .border({ width: 0.6, color: $r('app.color.mac_border') })
       }.width('100%').alignItems(HorizontalAlign.Start)
+
+      if (this.env.fullImportReady && this.env.localRestoreReady) {
+      Column({ space: 12 }) {
+        Text('应用安装')
+          .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.mac_text'))
+
+        Row({ space: 14 }) {
+          Stack({ alignContent: Alignment.Center }) {
+            Text('DMG').fontSize(13).fontWeight(FontWeight.Bold).fontFamily('monospace')
+              .fontColor($r('app.color.mac_accent'))
+          }
+          .width(48).height(48).borderRadius(14)
+          .backgroundColor($r('app.color.mac_selected'))
+
+          Column({ space: 4 }) {
+            Row({ space: 8 }) {
+              Text('安装 Mac 应用（DMG）')
+                .fontSize(15).fontWeight(FontWeight.Bold).fontColor($r('app.color.mac_text'))
+              Text('APFS / HFS+')
+                .fontSize(11).fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.mac_muted'))
+                .padding({ left: 8, right: 8, top: 2, bottom: 2 }).borderRadius(10)
+                .backgroundColor($r('app.color.mac_surface_alt'))
+            }
+            Text(this.env.sessionRunning ?
+              '请先停止运行中的 macOS 会话，再导入 DMG 安装包。' :
+              '支持导入任意标准 macOS 应用 DMG（含微信等第三方应用），自动安装至访达「应用程序」，已有同名应用将保留。')
+              .fontSize(12).fontColor($r('app.color.mac_muted')).lineHeight(18)
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+
+          Button(this.choosing ? '正在选择…' : '导入 DMG', { type: ButtonType.Capsule }).id('mac-install-dmg')
+            .height(34).fontSize(12).fontWeight(FontWeight.Medium).padding({ left: 14, right: 14 })
+            .backgroundColor($r('app.color.mac_selected')).fontColor($r('app.color.mac_accent'))
+            .enabled(!this.choosing && !this.importState.active && !this.env.sessionRunning)
+            .onClick(() => { void this.pickAndImportArchive(true); })
+        }
+        .width('100%').padding(18).borderRadius(16)
+        .backgroundColor($r('app.color.mac_surface'))
+        .border({ width: 0.6, color: $r('app.color.mac_border') })
+      }.width('100%').alignItems(HorizontalAlign.Start)
+      }
 
       if (this.env.testProfileReady) {
       Column({ space: 10 }) {
