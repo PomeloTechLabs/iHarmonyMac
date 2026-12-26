@@ -70,7 +70,25 @@ const audio = {
     getVolumeManager: () => ({ getVolumeGroupManagerSync: () => volume })
   })
 }
+// Capture the callbacks once, as the UI builder does on the first render.
+// Descriptor events must update those same rows without reopening settings.
+function rowReaders(code, row, state, count) {
+  const readers = new Map()
+  const calls = code.split('\n').filter(line => line.trim().startsWith('this.' + row + '('))
+  assert.equal(calls.length, count)
+  assert.match(code, /Text\(readValue\(\)\)/)
+  state[row] = (title, read) => readers.set(title, read)
+  Function(calls.join('\n')).call(state)
+  for (const read of readers.values()) assert.equal(typeof read, 'function')
+  return readers
+}
+const device = { power: '检测中' }
+const hostRows = rowReaders(readFileSync(new URL('RuntimeConfigPanel.ets', ui), 'utf8'), 'deviceRow', device, 5)
+device.power = '85%'
+assert.equal(hostRows.get('电池')(), '85%')
 const uiStatus = make(camera, audio, () => !unsupported)
+const inputRows = rowReaders(source, 'inputRow', uiStatus, 2)
+assert.equal(inputRows.get('摄像头')(), '检测中')
 uiStatus.getUIContext = () => ({ getHostContext: () => ({}) })
 assert.deepEqual([cameraCalls, inputCalls], [0, 0])
 uiStatus.observe(true)
@@ -97,6 +115,8 @@ assert.equal(uiStatus.microphones, '内置和外接')
 muted = true
 handlers.get('micStateChange')()
 assert.equal(uiStatus.microphones, '内置和外接 · 已静音')
+assert.equal(inputRows.get('摄像头')(), '内置和 USB · 已屏蔽')
+assert.equal(inputRows.get('麦克风')(), '内置和外接 · 已静音')
 broken = true
 cameraChanged()
 assert.equal(uiStatus.cameras, '未获取')

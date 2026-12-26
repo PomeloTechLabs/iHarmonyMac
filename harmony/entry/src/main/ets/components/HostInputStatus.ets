@@ -108,18 +108,20 @@ export struct HostInputStatus {
     this.observe(false);
   }
 
+  // Read state during Text rendering. A string passed by value to an
+  // ArkUI builder can leave the initial label on screen after hotplug.
   @Builder
-  private inputRow(title: string, value: string) {
+  private inputRow(title: string, readValue: () => string) {
     Row({ space: 12 }) {
       Text(title).fontSize(14).fontColor($r('app.color.mac_text')).layoutWeight(1)
-      Text(value).fontSize(13).fontColor($r('app.color.mac_muted'))
+      Text(readValue()).fontSize(13).fontColor($r('app.color.mac_muted'))
     }.width('100%')
   }
 
   build() {
     Column({ space: 12 }) {
-      this.inputRow('摄像头', this.cameras)
-      this.inputRow('麦克风', this.microphones)
+      this.inputRow('摄像头', () => this.cameras)
+      this.inputRow('麦克风', () => this.microphones)
       Text('仅显示鸿蒙检测到的输入设备。未采集音视频，也未向 macOS 转发。')
         .fontSize(12).fontColor($r('app.color.mac_muted')).lineHeight(18)
     }.width('100%').alignItems(HorizontalAlign.Start)

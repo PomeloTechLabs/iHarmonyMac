@@ -64,6 +64,9 @@ export class MacWindowSwipe {
         if (!this.remaining.delete(p.id)) { this.contacts = []; }
         else { valid = true; }
       }
+      // ArkUI can deliver a final Up with no changed contacts. There
+      // must be no active IDs left once the canvas has no fingers.
+      if (event.touches.length === 0) { this.remaining.clear(); }
       const result = valid ? this.direction() : 0;
       this.contacts = [];
       return result;

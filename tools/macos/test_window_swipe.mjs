@@ -24,6 +24,9 @@ const code = stripTypeScriptTypes([
   slice(layer, '  private toGuestNormX(', '  // ---- Virtual Key'),
   '}',
   'class View {',
+  slice(view, '  private releaseAllInputs(', '  // Keep the exact alternating'),
+  'controlsChanged = ' + slice(view, 'onControlsVisibleChange: (visible:', 'onTouchpadModeChange: (enabled:')
+    .replace('onControlsVisibleChange: ', '').trim().replace(/,$/, ';'),
   slice(view, '  private canSwitchWindow(', '  private seenKeyboard:'),
   slice(view, '  private shouldShowBootOverlay(', '  build()'),
   '}',
@@ -98,6 +101,31 @@ await expectKeys([224, 79])
 send('Down', [sample()[0]])
 send('Cancel', [])
 assert.deepEqual(pointer.splice(0), [0, 1, 0])
+// End-of-stream reports can omit changed touches or the last Up.
+for (const emptyUp of [true, false]) {
+  start()
+  send('Move', sample(85))
+  if (emptyUp) {
+    send('Up', [], [])
+    assert(!input.windowSwipe.active())
+  }
+  send('Down', [sample()[0]])
+  assert(!input.windowSwipe.active())
+  send('Up', [], [sample()[0]])
+  assert.deepEqual(pointer.splice(0), [0, 1, 0, 0, 1, 0])
+  await expectKeys([])
+}
+const releases = []
+const visibility = Object.assign(new View(), {
+  lastPointerX: .3, lastPointerY: .4, lastPointerButtons: 1, lockedAccessoryUsages: [225],
+  controlState: {}, persistControls() {}, flushDrag() { releases.push('drag') },
+  panel: { releaseAll(x, y) { releases.push([x, y]) } }
+})
+visibility.controlsChanged(false)
+visibility.controlsChanged(true)
+assert.deepEqual(releases, ['drag', [.3, .4]])
+assert.deepEqual(visibility.lockedAccessoryUsages, [])
+assert.equal(visibility.lastPointerButtons, 0)
 input.physicalButtons = 1
 input.handleCanvasMouse({ action: 13 })
 assert.deepEqual(pointer.splice(0), [0])

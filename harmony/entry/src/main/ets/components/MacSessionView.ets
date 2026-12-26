@@ -1097,6 +1097,8 @@ export struct MacSessionView {
           if (!this.editMode) { this.settingsOpen = !this.settingsOpen; }
         },
         onControlsVisibleChange: (visible: boolean) => {
+          // The hidden overlay can no longer deliver key or pointer Up.
+          if (!visible) { this.releaseAllInputs(); }
           this.persistControls({
             barOpacity: this.controlState.barOpacity,
             x: this.controlState.x, y: this.controlState.y,

@@ -162,6 +162,9 @@ export struct VirtualInputOverlay {
     });
     this.lockedIds = [];
     this.pressedIds = [];
+    this.activeDpadDirs = {};
+    this.toggleDownAt.clear();
+    this.windowSwipe.reset();
     this.virtualButtons = 0;
     this.physicalButtons = 0;
     this.directTouchId = -1;
@@ -202,7 +205,6 @@ export struct VirtualInputOverlay {
   aboutToDisappear(): void {
     if (this.hideTimer >= 0) { clearTimeout(this.hideTimer); this.hideTimer = -1; }
     this.releaseLockedKeys();
-    this.windowSwipe.reset();
   }
 
   private resetWindowSwipe(): void {
@@ -319,6 +321,11 @@ export struct VirtualInputOverlay {
       event.sourceTool !== SourceTool.TOUCHPAD)) {
       this.handleCanvasTouch(event);
       return;
+    }
+    // A fresh single contact starts a new sequence even if a previous
+    // three-finger gesture lost its final Up during a window transition.
+    if (event.type === TouchType.Down && event.touches.length === 1 && this.windowSwipe.active()) {
+      this.windowSwipe.reset();
     }
     if (!this.windowSwipe.active()) {
       if (event.type !== TouchType.Down || event.touches.length < 3) {
@@ -544,6 +551,8 @@ export struct VirtualInputOverlay {
         this.onCombo(el.usages);
       }
     } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      // A late Up after hiding the overlay must not re-lock a modifier.
+      if (!this.isPressed(el.id)) { return; }
       this.markPressed(el.id, false);
       if (el.kind === ControlElementKind.KEY && el.usages.length > 0) {
         if (el.lockable) {

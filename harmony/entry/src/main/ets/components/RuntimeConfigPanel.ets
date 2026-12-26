@@ -88,11 +88,13 @@ export struct RuntimeConfigPanel {
     }.width('100%').padding({ top: 4, bottom: 4 })
   }
 
+  // Read state during Text rendering. A string passed by value to an
+  // ArkUI builder can leave the initial label on screen after hotplug.
   @Builder
-  private deviceRow(title: string, value: string) {
+  private deviceRow(title: string, readValue: () => string) {
     Row({ space: 12 }) {
       Text(title).fontSize(14).fontColor($r('app.color.mac_text')).layoutWeight(1)
-      Text(value).fontSize(13).fontColor($r('app.color.mac_muted'))
+      Text(readValue()).fontSize(13).fontColor($r('app.color.mac_muted'))
     }.width('100%')
   }
 
@@ -199,11 +201,11 @@ export struct RuntimeConfigPanel {
 
       Column({ space: 12 }) {
         Text('鸿蒙宿主硬件').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.mac_text'))
-        this.deviceRow('默认网络', this.network)
-        this.deviceRow('Wi-Fi', this.wifi)
-        this.deviceRow('蓝牙', this.bluetooth)
-        this.deviceRow('首选媒体输出', this.audioOutput)
-        this.deviceRow('电池', this.power)
+        this.deviceRow('默认网络', () => this.network)
+        this.deviceRow('Wi-Fi', () => this.wifi)
+        this.deviceRow('蓝牙', () => this.bluetooth)
+        this.deviceRow('首选媒体输出', () => this.audioOutput)
+        this.deviceRow('电池', () => this.power)
         HostInputStatus()
         Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
         Text('macOS 共享鸿蒙的网络和音频输出。请在鸿蒙控制中心切换网络、配对蓝牙设备或选择耳机。')

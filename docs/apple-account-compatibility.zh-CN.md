@@ -50,3 +50,7 @@ python3 -B -m unittest discover -s tools/macos -p 'test_*.py'
 实机验收时，先保持推送关闭，记录桌面稳定性、系统设置能否打开 Apple 账户页、是否进入验证环节。若需对照，再单独打开推送并重启桌面，比较同一步骤。只有用户本人在原版界面完成验证、重启后账户仍可用，才能确认登录。云盘、照片和商店分别验证，不由登录结果推断。
 
 可从「运行与日志 → 导出诊断日志」获取 ZIP，在本地运行 `python3 -B tools/macos/inspect_preview_log.py hsm-diagnostics-current.zip`。查看每次启动的 `apple_push_job_enabled`、`account_execs`、`account_fault_reports` 与 `process_outcomes`。新增账户事件只保留固定组件名、开关和数值状态。日志可能轮转或丢失，缺少启动记录不能单独判定服务不存在。请勿在排障材料中附上账号、密码、验证码或令牌。
+
+## Pro S 合并版验证（2026-12-26）
+
+使用 1.0.5 指定设备内测版覆盖安装并保留原有卷。启动日志确认 Apple 推送和扩展应用服务均关闭。系统设置中可以打开 Apple 账户登录页，显示电子邮件或电话号码输入框。未输入 Apple 账户凭据，双重认证、重启后凭据保持、iCloud 同步和商店功能均未验收。启动和图形对照见[实机记录](ohos-pros-graphics-architecture.md#内测版复核)。

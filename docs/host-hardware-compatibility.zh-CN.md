@@ -1,6 +1,6 @@
 # 鸿蒙宿主硬件与 macOS 全屏窗口切换
 
-适用于 HSM 1.0.5、HarmonyOS 26 的 2in1 目标和 macOS 26B131 Finder 桌面。当前结果来自交叉编译、隔离回归和包内容检查。未操作正在运行的 Pro S 会话，未用 Apple 账户登录，未验证 iCloud 同步。
+适用于 HSM 1.0.5、HarmonyOS 26 的 2in1 目标和 macOS 26B131 Finder 桌面。硬件先在独立工程回归，再与账户、应用服务、IPSW 导入及常规 Vulkan 路径合并。下文区分宿主查询、来宾桥接和已验证的操作。
 
 ## 怎么切换全屏窗口
 
@@ -46,7 +46,16 @@
 
 参考了 iDroid 的电池注册与通知、Apple80211 请求及音频实现。iDroid 的移动设备背光属性、Android 示例网络和面向 iOS 的蓝牙控制器没有直接套用到 macOS。
 
-## 验证记录
+## 统一版验证（2026-12-26）
+
+- 合并后仍是 `com.pomelotech.hsm` 1.0.5（100000005）。Pro S 的测试包使用同一份 Release APP 内的 `entry-default.hap` 签名，核对包内文件时仅排除签名工具新增的 `.pages.info`。不使用模块构建目录的同名产物代替，后者的 `pack.info` 可能不同。
+- 从合并源码重编的来宾运行文件和 Metal 插件共 45 个，逐一与装包源核对。沿用实测的常规宿主 GPU 库，重新编译 IPSW 恢复库。并行扫描仅通过单独的[实验构建](ohos-pros-graphics-architecture.md)开启。账户、服务、硬件、上轮服务内测及原始 1.0.5 内测共五个旧包通过离线迁移输入检查。离线检查不代替实际覆盖安装。
+- 通过 24 个 C++ 单测、3 个集成测试、2 个启动与线程检查、108 个 Python 测试、fwprep Go 测试和 8 组 Node 回放。新增回放覆盖空抬起事件、三指触点断流后单指恢复、隐藏按键时释放输入、异步硬件状态更新。
+- Pro S 同签名覆盖安装后保留原卷，设备显示 `release / internaltesting`，调试关闭。四项声明均已获授权。硬件页显示 Wi-Fi 已联网、蓝牙已开、首选输出为扬声器、电池已充满并识别内置摄像头及麦克风。状态行在绘制时读取最新值，修复了首次显示后一直停在“检测中”的问题。没有采集麦克风或摄像头数据。
+- 实机启动进入两个 Finder 窗口，验证了拖动和悬浮栏左右箭头切换应用内窗口，随后恢复“全屏与桌面”。驱动日志 `PCM ready=1 controls=1`。推送与扩展应用服务维持关闭。实机没有验证实体触控板三指事件、外接设备热插拔、实际出声、Apple 认证或云同步。
+- 复测中仍见来宾 `IOMFB_bics_daemon` 信号 11，从 APP 提取的交付包在启动期间有一次直显超时，随后恢复直显。此前独立模块构建的一轮启动出现三次直显超时。以上结果只覆盖指定设备的短时测试。X90、商店下发和长时间运行仍待验证。
+
+## 合并前的独立硬件版本记录
 
 - [交付目录](../artifacts/host-hardware) 包含未签名 Release APP、其中原样提取的 HAP、独立检查工具、[包差异](../artifacts/host-hardware/comparison.json) 和 [SHA-256 清单](../artifacts/host-hardware/SHA256SUMS.txt)。包名 `com.pomelotech.hsm`，版本 1.0.5，版本号 100000005。
 - 以[应用服务版本](app-service-compatibility.zh-CN.md)的 GPU 和恢复库做隔离构建。模块清单和四项权限相同，GPU 的代码和只读数据逐字节相同，ELF 的构建路径、动态表与构建标识有变化。45 个运行文件中仅替换声音驱动。APP 与 HAP 均通过[账户版本](apple-account-compatibility.zh-CN.md)和应用服务版本的离线升级校验。
