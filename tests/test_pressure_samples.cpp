@@ -455,6 +455,9 @@ static void settings_discovery() {
   static_assert(account_job("com.apple.akd")==1 && account_job("com.apple.appleaccountd")==2);
   static_assert(account_job("com.apple.ak.auth.authKitUIMacService")==3);
   static_assert(account_job("com.apple.appleidsetupd")==4 && account_job("com.apple.cdpd")==5);
+  static_assert(account_job("com.apple.amsaccountsd")==6 && account_job("com.apple.adid")==7);
+  static_assert(account_job("com.apple.ctkd")==8 && account_job("com.apple.followupd")==9);
+  static_assert(!account_job("com.apple.xpc.amsaccountsd") && !account_job("com.apple.adid.other"));
   static_assert(!account_job("com.apple.akd.helper") && !account_job("com.apple.accountsd"));
   assert(settings_front(&tasks[0],second,2*second));
   assert(!settings_front(&tasks[0],second,2*second+1));
@@ -464,16 +467,36 @@ static void settings_discovery() {
   assert(settings_group(tasks[0],tasks,ids));
   tasks[1].coalition[0]=ids[0]=66;
   assert(!settings_group(tasks[0],tasks,ids));
+  const auto eligible=[&](unsigned kind, unsigned available=224) {
+    return account_room(kind,&tasks[0],tasks,[&](unsigned cost){return cost<=available;});
+  };
+  assert(!eligible(0) && !eligible(10) && eligible(1,96) && !eligible(1,95));
+  assert(!eligible(6)); // general Settings window alone
   tasks[1].path=account_app.data();
   assert(settings_group(tasks[0],tasks,ids));
+  for (unsigned kind=6;kind<=9;++kind) assert(eligible(kind) && !eligible(kind,223));
+  assert(!account_room(6,static_cast<const Client*>(nullptr),tasks,[](unsigned){return true;}));
+  ++tasks[1].coalition[1];
+  assert(!eligible(6));
+  --tasks[1].coalition[1];
+  tasks[1].coalition[0]=2;
+  assert(!eligible(7));
+  tasks[1].coalition[0]=66;
+  tasks[1].gui_client=true;
+  assert(!eligible(8));
+  tasks[1].gui_client=false;
+  const auto start=tasks[1].start_ticks;
+  tasks[1].start_ticks=0;
+  assert(!eligible(9));
+  tasks[1].start_ticks=start;
   ++ids[1];
   assert(!settings_group(tasks[0],tasks,ids));
   --ids[1];
   tasks[1].exited=true;
-  assert(!settings_group(tasks[0],tasks,ids));
+  assert(!settings_group(tasks[0],tasks,ids) && !eligible(6));
   tasks[1].exited=false;
   tasks[1].cred.euid=0;
-  assert(!settings_group(tasks[0],tasks,ids));
+  assert(!settings_group(tasks[0],tasks,ids) && !eligible(7));
   tasks[1].cred.euid=501;
   struct Entry { int pid,slot; uint64_t time; };
   struct { Entry recent[1]; } demand{{{11,0,second}}};

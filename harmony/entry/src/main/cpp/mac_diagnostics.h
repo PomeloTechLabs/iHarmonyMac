@@ -197,7 +197,7 @@ class Events {
     } else if (line.starts_with("macOS account gate ")) {
       const int kind=field(line," kind="), ok=field(line," slotOk=");
       const int focused=field(line," focused="), live=field(line," live=");
-      if (kind<1 || kind>5 || unsigned(ok)>1 || unsigned(focused)>1 || live<1 || live>desktop_slots) return;
+      if (kind<1 || kind>9 || unsigned(ok)>1 || unsigned(focused)>1 || live<1 || live>desktop_slots) return;
       // Reject partial numbers, duplicate fields and any appended account data.
       char event[80];
       const int n=std::snprintf(event,sizeof event,"account gate kind=%d slotOk=%d focused=%d live=%d",

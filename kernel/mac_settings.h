@@ -17,8 +17,13 @@ constexpr unsigned account_job(std::string_view label) {
          label=="com.apple.appleaccountd" ? 2 :
          label=="com.apple.ak.auth.authKitUIMacService" ? 3 :
          label=="com.apple.appleidsetupd" ? 4 :
-         label=="com.apple.cdpd" ? 5 : 0;
+         label=="com.apple.cdpd" ? 5 :
+         label=="com.apple.amsaccountsd" ? 6 :
+         label=="com.apple.adid" ? 7 :
+         label=="com.apple.ctkd" ? 8 :
+         label=="com.apple.followupd" ? 9 : 0;
 }
+inline constexpr unsigned last_account_job=9;
 
 template<class Process>
 bool settings_front(const Process* app,uint64_t seen,uint64_t now) {
@@ -27,18 +32,36 @@ bool settings_front(const Process* app,uint64_t seen,uint64_t now) {
          seen && seen<=now && now-seen<=1000000000ull && settings_app==app->path;
 }
 
-// SetStoreUpdateService runs in its client's own resource coalition.
-// The pane shares the host's jetsam group but has its own resource ID.
+// An Aqua extension can wait on a shared service without a queued
+// handshake from the Settings GUI itself. Its resource ID is distinct
+// but it must belong to this window's jetsam group and the same user.
 template<class Process,size_t N>
-bool settings_group(const Process& app,const Process (&table)[N],const uint64_t* ids) {
-  if (!ids || ids[0]<=2 || ids[1]<=2 || ids[1]!=app.coalition[1]) return false;
-  if (ids[0]==app.coalition[0]) return true;
+bool has_account_pane(const Process& app,const Process (&table)[N],uint64_t resource=0) {
+  if (app.coalition[1]<=2) return false;
   for (const auto& p:table) {
-    if (p.used && !p.exited && !p.gui_client && p.ppid==1 && p.host_pid>0 && p.start_ticks &&
-        p.cred.euid==app.cred.euid && p.coalition[0]==ids[0] && p.coalition[1]==ids[1] &&
+    if (p.used && !p.exited && !p.gui_client && p.pid>1 && p.ppid==1 && p.host_pid>0 && p.start_ticks &&
+        p.cred.euid==app.cred.euid && p.coalition[0]>2 && (!resource || p.coalition[0]==resource) &&
+        p.coalition[1]==app.coalition[1] &&
         account_app==p.path) return true;
   }
   return false;
+}
+
+// SetStoreUpdateService runs in its client's own resource coalition.
+template<class Process,size_t N>
+bool settings_group(const Process& app,const Process (&table)[N],const uint64_t* ids) {
+  if (!ids || ids[0]<=2 || ids[1]<=2 || ids[1]!=app.coalition[1]) return false;
+  return ids[0]==app.coalition[0] || has_account_pane(app,table,ids[0]);
+}
+
+// These additional agents can already be retrying in the background.
+// Require a live Apple ID extension, an ordinary slot, and enough room
+// for another 128 MiB of GUI work in addition to the actual charge.
+template<class Process,size_t N,class Fits>
+bool account_room(unsigned kind,const Process* app,const Process (&table)[N],Fits fits) {
+  if (!kind || kind>last_account_job || !app) return false;
+  if (kind<=5) return fits(96);
+  return has_account_pane(*app,table) && fits(96+128);
 }
 
 // Only the XML plist subset used by system ExtensionKit manifests. No entity

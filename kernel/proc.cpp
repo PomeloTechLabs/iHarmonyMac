@@ -4987,7 +4987,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     unsigned loaded_window_mib=0;
     static pane_dependency::FilePreview files{};
     uint16_t local_agent_mib=0;
-    if (settings_store || (account_kind && pslot<0 && settings_room(96))) {
+    if (settings_store || (pslot<0 && system_jobs::account_room(account_kind,settings,g->procs,settings_room))) {
       if (pslot<0) pslot=ClientRetries::ordinary_slot(g->procs);
       if (pslot>=0) local_agent_mib=settings_store ? pane_dependency::AppWindow::store_mib : 96;
     }
@@ -5423,7 +5423,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     // A slot is only a scheduling decision. Correlate it with the
     // separate exec events. Never export arbitrary labels or arguments.
     if (account_kind) {
-      static unsigned misses[6]{};
+      static unsigned misses[system_jobs::last_account_job+1]{};
       const auto n=pslot<0 ? ++misses[account_kind] : 0;
       if (!(n & (n-1)))
         ILOG(kLoad,"macOS account gate kind=%u slotOk=%d focused=%d live=%u",

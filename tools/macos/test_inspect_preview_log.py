@@ -377,10 +377,11 @@ class PreviewLogTests(unittest.TestCase):
         self.assertNotIn("extended_app_services_enabled", last)
 
     def test_account_gate_reports_slots_separately_from_execs(self):
-        services = ["akd", "appleaccountd", "AuthKitUIMacService", "appleidsetupd", "cdpd"]
+        services = ["akd", "appleaccountd", "AuthKitUIMacService", "appleidsetupd", "cdpd",
+                    "amsaccountsd", "adid", "ctkd", "followupd"]
         events = ["1 mono=11 guest account gate kind=1 slotOk=0 focused=1 live=1"]
         events.extend(f"{i+1} mono={i+11} guest account gate kind={i} slotOk=1 focused=0 live=278"
-                      for i in range(1, 6))
+                      for i in range(1, 10))
         first, second = summarize(["0 launch requested", *events, "20 launch requested"])
         tail = rotated_session(["0 session running=1 pid=4183 exit=0 stage=4 gpu=ready direct=1 frame=1 "
                                 "elapsedSec=37 rssKiB=100 presents=2", *events, "20 mono=20 child exit pid=4183",
@@ -391,7 +392,7 @@ class PreviewLogTests(unittest.TestCase):
             samples = run["account_gate_samples"]
             self.assertEqual(samples[0], dict(mono_ms=11, service="akd", slot_granted=False, focused=True, live=1))
             self.assertEqual([s["service"] for s in samples[1:]], services)
-            self.assertEqual(samples[-1], dict(mono_ms=16, service="cdpd", slot_granted=True, focused=False, live=278))
+            self.assertEqual(samples[-1], dict(mono_ms=20, service="followupd", slot_granted=True, focused=False, live=278))
             self.assertNotIn("account_execs", run)
         self.assertNotIn("account_gate_counts", second)
         self.assertNotIn("account_gate_samples", second)
@@ -407,7 +408,8 @@ class PreviewLogTests(unittest.TestCase):
         self.assertNotIn("account_gate_samples", reset)
 
     def test_account_gate_rejects_unknown_and_private_fields(self):
-        invalid = ["kind=0 slotOk=1 focused=1 live=1", "kind=6 slotOk=1 focused=1 live=1",
+        invalid = ["kind=0 slotOk=1 focused=1 live=1", "kind=10 slotOk=1 focused=1 live=1",
+                   "kind=06 slotOk=1 focused=1 live=1", "kind=9 slotOk=1 focused=1 live=1 private",
                    "kind=01 slotOk=1 focused=1 live=1", "kind=1 slotOk=2 focused=1 live=1",
                    "kind=1 slotOk=1 focused=-1 live=1", "kind=1 slotOk=1 live=1",
                    "kind=1 slotOk=1 focused=1 live=0", "kind=1 slotOk=1 focused=1 live=279",

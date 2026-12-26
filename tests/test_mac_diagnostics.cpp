@@ -27,7 +27,7 @@ int main() {
   assert(log.take().ends_with("guest extended app services enabled=1\n"));
   log.guest("macOS extended app services enabled=1 private");
   assert(log.take().empty());
-  for (int kind = 1; kind <= 5; ++kind) {
+  for (int kind = 1; kind <= 9; ++kind) {
     const auto event = "account gate kind=" + std::to_string(kind) + " slotOk=1 focused=0 live=278";
     log.guest("macOS " + event);
     assert(log.take().ends_with("guest " + event + "\n"));
@@ -35,7 +35,8 @@ int main() {
   log.guest("macOS account gate kind=1 slotOk=0 focused=1 live=1");
   assert(log.take().ends_with("guest account gate kind=1 slotOk=0 focused=1 live=1\n"));
   for (std::string fields : {
-      "kind=0 slotOk=1 focused=0 live=171", "kind=6 slotOk=1 focused=0 live=171",
+      "kind=0 slotOk=1 focused=0 live=171", "kind=10 slotOk=1 focused=0 live=171",
+      "kind=06 slotOk=1 focused=0 live=171", "kind=9 slotOk=1 focused=0 live=171 private",
       "kind=1x slotOk=1 focused=0 live=171", "kind=01 slotOk=1 focused=0 live=171",
       "kind=1 slotOk=-1 focused=0 live=171", "kind=1 slotOk=1 focused=2 live=171",
       "kind=1 slotOk=1 live=171", "kind=1 slotOk=1 focused=0 live=0",
