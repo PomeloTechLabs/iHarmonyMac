@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { common } from '@kit.AbilityKit';
+import { HostWifiInfo } from './HostWifiInfo';
 import { displaySync } from '@kit.ArkGraphics2D';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -725,6 +726,8 @@ export struct MacSessionView {
             .backgroundColor($r('app.color.mac_selected')).fontColor($r('app.color.mac_accent'))
             .onClick(() => { this.settingsOpen = false; })
         }.width('100%')
+
+        HostWifiInfo()
 
         Row({ space: 12 }) {
           Column({ space: 3 }) {

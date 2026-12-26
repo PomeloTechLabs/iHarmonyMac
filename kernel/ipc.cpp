@@ -2577,6 +2577,27 @@ bool host_memory_normal() { return g && g->host_memory_ok.load(std::memory_order
 // requestors fall back to ordinary launchd scheduling.
 pane_dependency::Caller queued_pane_client(pane_dependency::Service kind, uint64_t now) {
   if (!kind || kind>=pane_dependency::Count) return {};
+  if (pane_dependency::check_first_message(kind)) {
+    auto& links=g->pane_bindings[kind];
+    pane_dependency::FirstMessage pending{};
+    {
+      shm::Hold hold(g->lock);
+      const auto client=pane_dependency::service_client(*g,g_task,links,now,kind);
+      if (client.pid) return client;
+      pending=pane_dependency::FirstMessage::snapshot(*g,g_task,links,now,true);
+    }
+    if (!pending.pid) return {};
+    // Neither the IPC nor the process lock is held. No polling or
+    // renewed deadline. An interruption leaves scheduling to launchd.
+    const timespec delay{0,1000000L};
+    if (nanosleep(&delay,nullptr)) return {};
+    shm::Hold hold(g->lock);
+    timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC,&ts)) return {};
+    const auto after=uint64_t(ts.tv_sec)*1000000000ull+ts.tv_nsec;
+    if (after<now) return {};
+    return pending.finish(*g,g_task,links,after);
+  }
   shm::Hold hold(g->lock);
   const auto& bindings=g->pane_bindings[kind];
   const auto caller=kind==pane_dependency::CommunicationTrust

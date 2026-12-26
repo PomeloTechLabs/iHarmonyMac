@@ -11,6 +11,8 @@
 #include "host_memory.h"
 #include "loader.h"
 #include "mac_abi.h"
+#include "mac_task_metrics.h"
+#include "mac_proc_identity.h"
 #include "path.h"
 #include "log.h"
 #include "trap.h"
@@ -67,6 +69,11 @@ Sys proc_info(Ctx&, const uint64_t* a) {
   int32_t target_ppid = 0;
   char target_path[sizeof(g_exe_path)] = {};
   uint8_t target_uuid[16] = {};
+  // Bind both UUID and statistics to the same executable. As with PIDINFO,
+  // unavailable or unauthorized counters stay zero.
+  const bool taskinfo_query = call == 2 && (flavor == 2 || flavor == 4 || flavor == 12);
+  const uint64_t ticket = (taskinfo_query || call == 9) && loader::macos_profile()
+      ? proc::stats_ticket(taskinfo_query && !pid ? self : pid) : 0;
   if (call == 2) {
     // Any process in the table: answers are about it (`self` below means the target).
     int32_t t = pid ? pid : self;
@@ -107,12 +114,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       };
       auto taskinfo = [&](uint8_t* b) {
         if (desktop) {
-          // MACH_TASK_BASIC_INFO already validates host PID reuse, exec
-          // and exit. Unavailable counters stay zero, never a fixed RSS.
-          alignas(uint64_t) int32_t words[12]{};
-          const uint64_t ticket = proc::stats_ticket(self);
-          if (ticket && proc::task_memory_info(self, 20, words, 12) == 12 &&
-              proc::stats_ticket(self) == ticket) memcpy(b, words, 16);
+          proc::TaskMetrics m{};
+          if (proc::read_task_metrics(ticket, m)) m.taskinfo(b);
           return;
         }
         uint64_t vsz = 1ull << 32, rsz = 64ull << 20;
@@ -154,29 +157,25 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         case 18: {  // PROC_PIDT_BSDINFOWITHUNIQID: proc_bsdinfo + proc_uniqidentifierinfo
           uint8_t b[192] = {};
           bsdinfo(b);
-          uint64_t uniq = static_cast<uint64_t>(self);
-          memcpy(b + 136, target_uuid, sizeof target_uuid);
-          memcpy(b + 136 + 16, &uniq, 8);
-          if (loader::macos_profile()) {
-            const uint32_t version = proc::pidversion_of(self);
-            memcpy(b + 136 + 32, &version, 4);
-          }
+          mac_process::identity(b, target_uuid, self, target_ppid,
+                                desktop ? proc::pidversion_of(self) : 0, desktop);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 17: {  // PROC_PIDUNIQIDENTIFIERINFO: uuid, uniqueid, puniqueid, idversion
           uint8_t b[56] = {};
-          uint64_t uniq = static_cast<uint64_t>(self), puniq = 1;
-          memcpy(b, target_uuid, sizeof target_uuid);
-          memcpy(b + 16, &uniq, 8);
-          memcpy(b + 24, &puniq, 8);
-          uint32_t idv = proc::pidversion_of(self);
-          memcpy(b + 32, &idv, 4);
+          mac_process::identity(b, target_uuid, self, target_ppid, proc::pidversion_of(self), desktop);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 4: {  // PROC_PIDTASKINFO
           uint8_t b[96] = {};
           taskinfo(b);
           return copy_out(buf, cap, b, sizeof b);
+        }
+        case 12: {  // PROC_PIDWORKQUEUEINFO
+          if (!desktop) return Sys::fail(d::ENOTSUP_);
+          proc::WorkqueueInfo info{};
+          if (!proc::read_workqueue_info(ticket, info)) return Sys::fail(d::EPERM_);
+          return copy_out(buf, cap, &info, sizeof info);
         }
         case 30: {  // PROC_PIDPLATFORMINFO: the platform the binary was built for
           uint32_t platform = loader::macos_profile() ? 1 : 2;  // PLATFORM_MACOS or PLATFORM_IOS
@@ -194,14 +193,16 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           return Sys::fail(d::ENOTSUP_);
       }
     }
-    case 9: {  // PIDRUSAGE (proc_pid_rusage): rusage_info_v0..v6, all zero
-      static constexpr uint32_t kSizes[7] = {96, 144, 160, 248, 296, 304, 464};
+    case 9: {  // PIDRUSAGE (proc_pid_rusage): rusage_info_v0..v6
+      using proc::rusage_sizes;
       if (flavor < 0 || flavor > 6) return Sys::fail(d::EINVAL_);
       uint8_t uuid[16] = {};
       if (!proc::path_of(pid, nullptr, 0, uuid)) return Sys::fail(d::ESRCH_);
-      uint8_t info[kSizes[6]] = {};
+      uint8_t info[rusage_sizes[6]] = {};
+      proc::TaskMetrics m{};
+      if (proc::read_task_metrics(ticket, m)) m.rusage(info);
       memcpy(info, uuid, sizeof uuid);
-      if (!buf || copy_local(reinterpret_cast<void*>(buf), info, kSizes[flavor]) != kSizes[flavor])
+      if (!buf || copy_local(reinterpret_cast<void*>(buf), info, rusage_sizes[flavor]) != rusage_sizes[flavor])
         return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }

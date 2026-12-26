@@ -168,6 +168,8 @@ export class MacRuntimeManager {
   // one handover. Invalidate the previous request immediately, then read
   // the current default once for this burst, ignoring the event payload.
   private static networkChanged(): void {
+    // Roaming can retain both the bearer and the interface name.
+    AppStorage.setOrCreate('macHostLinkEpoch', (AppStorage.get<number>('macHostLinkEpoch') ?? 0) + 1);
     MacRuntimeManager.invalidateNetworkRequest();
     if (MacRuntimeManager.networkTimer >= 0) { return; }
     MacRuntimeManager.networkTimer = setTimeout(() => {

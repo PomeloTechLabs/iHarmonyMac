@@ -116,6 +116,57 @@ int main() {
   assert(interface_name("com.apple.synapse.backlink-service")==ContentLinks);
   assert(interface_name("com.apple.geod")==GeoUser);
   assert(interface_name("com.apple.geod.cachedelete")==Unknown);
+  {
+    auto lookup=[](std::string_view name,std::string_view path,bool app=true) {
+      return endpoint(reinterpret_cast<const uint8_t*>(name.data()),name.size()+1,app,path);
+    };
+    assert(job("com.apple.GamePolicyAgent")==ChessPolicy);
+    assert(job("com.apple.gamed")==ChessGame);
+    assert(job("com.apple.CallHistoryPluginHelper")==CallHistory);
+    for (auto kind:{ChessPolicy,ChessGame,CallHistory}) {
+      const auto port=catalog[kind].endpoints[0];
+      assert(!desktop_service(kind) && !process_service(kind) && !catalog[kind].restore);
+      assert(queued_provider(kind) && !matches_client(kind,false));
+      assert(lookup(port,maps_app)==Unknown && lookup(port,finder)==Unknown);
+      assert(lookup(port,"/Applications/Chess.app/Contents/MacOS/Chess")==Unknown);
+      assert(lookup(port,"/System/Applications/Chess.app/Contents/MacOS/Helper")==Unknown);
+      assert(lookup(port,chess_app,false)==Unknown && lookup(port,phone_app,false)==Unknown);
+      assert(lookup(port,chess_app)==(kind==CallHistory ? Unknown : kind));
+      for (auto app:{facetime_app,phone_app})
+        assert(lookup(port,app)==(kind==CallHistory ? kind : Unknown));
+    }
+    for (auto name:{"com.apple.GamePolicyAgent", "com.apple.gamepolicyd.app",
+                   "com.apple.gamed.aps", "com.apple.aps.gamed.CK", "com.apple.gamed.apsdev",
+                   "com.apple.usernotifications.delegate.com.apple.gamecenter",
+                   "com.apple.CallHistorySyncHelper", "com.apple.callhistoryd.service",
+                   "com.apple.videoconference.camera", "com.apple.callkit.service"})
+      assert(!interface_name(name));
+    const char mixed[]="com.apple.gamed\0com.apple.geod";
+    assert(endpoint(reinterpret_cast<const uint8_t*>(mixed),sizeof mixed,true,maps_app)==GeoUser);
+    assert(endpoint(reinterpret_cast<const uint8_t*>(mixed),sizeof mixed,true,chess_app)==Unknown);
+  }
+  assert(job("com.apple.geoanalyticsd")==GeoAnalytics);
+  assert(!discover("com.apple.geoanalyticsd.plist") && !desktop_service(GeoAnalytics));
+  assert(user_provider(GeoAnalytics) && queued_provider(GeoAnalytics));
+  assert(interface_name("com.apple.geoanalyticsd.extra")==Unknown);
+  const char geo[]="com.apple.geoanalyticsd";
+  assert(gui(maps_app,geo,sizeof geo)==GeoAnalytics && !gui(phone_app,geo,sizeof geo));
+  for (auto kind:{MapsSync,GeoAnalytics,Sysmond,ChessPolicy,ChessGame,CallHistory})
+    assert(check_first_message(kind) && queued_provider(kind));
+  for (auto kind:{Unknown,GeoUser,ContentLinks,SpotlightIndex,AdPrivacy,Notifications,Calendar})
+    assert(!check_first_message(kind));
+  assert(job("com.apple.Maps.mapssyncd")==MapsSync);
+  assert(user_provider(MapsSync) && !desktop_service(MapsSync));
+  assert(!interface_name("com.apple.aps.mapssyncd"));
+  assert(!interface_name("com.apple.Maps.mapspushd"));
+  for (auto ep:{"com.apple.Maps.MapsSync.cache", "com.apple.Maps.MapsSync.service",
+                "com.apple.Maps.MapsSync.store", "com.apple.Maps.MapsSync.xpc"}) {
+    const auto* ptr=reinterpret_cast<const uint8_t*>(ep);
+    const auto count=std::string_view(ep).size()+1;
+    assert(endpoint(ptr,count,true,maps_app)==MapsSync);
+    assert(endpoint(ptr,count,true,calendar_app)==Unknown);
+    assert(!matches_client(MapsSync,false));
+  }
   assert(interface_name("com.apple.donotdisturb.service.non-launching")==Unknown);
   assert(interface_name("com.apple.CalendarAgent")==Calendar);
   assert(interface_name("com.apple.MobileTimer.timerserver")==Timers);
@@ -124,6 +175,12 @@ int main() {
   assert(interface_name("com.apple.quicklook.ThumbnailsAgent.CacheDelete")==Unknown);
   assert(interface_name("com.apple.SafariPlatformSupport.Helper")==SafariPlatform);
   assert(!desktop_service(SafariPlatform) && !discover("com.apple.SafariPlatformSupport.Helper.plist"));
+  assert(job("com.apple.sysmond")==Sysmond && interface_name("com.apple.sysmond")==Sysmond);
+  assert(!desktop_service(Sysmond) && !process_service(Sysmond) && !discover("com.apple.sysmond.plist"));
+  const auto monitor=reinterpret_cast<const uint8_t*>("com.apple.sysmond");
+  assert(endpoint(monitor,sizeof("com.apple.sysmond"),true,activity_monitor)==Sysmond);
+  assert(!endpoint(monitor,sizeof("com.apple.sysmond"),true,finder));
+  assert(!matches_client(Sysmond,false));
   assert(interface_name("com.apple.SetStoreUpdateService")==SetStoreUpdate);
   assert(process_service(SetStoreUpdate) && !desktop_service(SetStoreUpdate));
   assert(!discover("com.apple.SetStoreUpdateService.plist") && SetStoreUpdate==23);
@@ -203,6 +260,56 @@ int main() {
   const auto sender=edge.queued(ipc,0);
   assert(sender.pid==33 && sender.task==1 && sender.session==81 && sender.bound_ns==222);
   {
+    // Pro S: launchd sees MapsSync's empty channel less than a
+    // millisecond before the message. One observation per binding.
+    Binding links[2]{edge};
+    Message work{33,501,81,0,nullptr};
+    auto begin=[&](uint64_t now=223) { return FirstMessage::snapshot(ipc,0,links,now,true); };
+    assert(!begin(221).pid && !begin(223+FirstMessage::fresh_ns).pid);
+    assert(!service_client(ipc,0,links,223,GeoAnalytics).pid);
+    const auto wait=begin();
+    assert(wait.pid==33 && !begin().pid);
+    auto finish=[&](uint64_t now=1000223) { return wait.finish(ipc,0,links,now); };
+    assert(!finish().pid);
+    ipc.ports[2].head=&work;
+    const auto ready=finish();
+    assert(ready.pid==33 && ready.bound_ns==222 && ready.work==wait.link);
+    assert(service_client(ipc,0,links,1000223,GeoAnalytics).work==ready.work);
+    assert(!finish(223+FirstMessage::fresh_ns).pid);
+    ++work.sender_uid; assert(!finish().pid); --work.sender_uid;
+    ++work.sender_asid; assert(!finish().pid); --work.sender_asid;
+    ++work.sender_pid; assert(!finish().pid); --work.sender_pid;
+    ++ipc.ports[2].receiver_epoch; assert(!finish().pid); --ipc.ports[2].receiver_epoch;
+    ++links[0].bound_ns; assert(!finish().pid); --links[0].bound_ns;
+    // Even another valid queued message may not replace the old channel.
+    ++receive.incarnation; ++ipc.ports[2].incarnation;
+    assert(!finish().pid);
+    --receive.incarnation; --ipc.ports[2].incarnation;
+    ++ipc.tasks[1].identity; ++links[0].identity;
+    assert(!finish().pid);
+    --ipc.tasks[1].identity; --links[0].identity;
+    ++msg.sender_asid; ++work.sender_asid;
+    assert(!finish().pid);
+    --msg.sender_asid; --work.sender_asid;
+    Message other=msg;
+    msg.next=&other;
+    assert(!finish().pid);
+    links[0]=edge;
+    ipc.ports[2].head=nullptr;
+    assert(!begin().pid);
+    msg.next=nullptr;
+    ipc.ports[2].head=&work;
+    assert(!begin().pid);
+    ipc.ports[2].head=nullptr;
+    links[1]=edge;
+    assert(!begin().pid);
+    links[1]={};
+    service_port.head=nullptr;
+    assert(!begin().pid);
+    service_port.head=&msg;
+    assert(begin().pid==33);
+  }
+  {
     // A later lookup of the normal port must not hide a queued
     // interactive request. Both can subsequently have work in flight.
     Binding links[4]{};
@@ -231,8 +338,11 @@ int main() {
     Binding index[]{edge};
     Message work{33,501,81,0,nullptr};
     auto queue=[&](uint64_t now=222){return unique_client(ipc,0,index,now,true).pid;};
+    auto sysmond=[&]{return service_client(ipc,0,index,223,Sysmond);};
+    assert(!sysmond().pid);
     assert(!queue());
     ipc.ports[2].head=&work;
+    assert(sysmond().pid==33 && sysmond().work.identity==123 && sysmond().work.channel==2);
     assert(queue()==33 && !queue(223+desktop_cache_ns));
     auto active=[&]{return service_client(ipc,0,index,223+desktop_cache_ns,Calendar).work;};
     assert((active()==QueuedWork{123,1,17,5,2,17}));
@@ -254,11 +364,18 @@ int main() {
     assert(!candidate(last+1)); // Non-desktop policies have independent expiry.
     {
       auto choose=[&](Service kind){return service_client(ipc,0,pair,last,kind).pid;};
-      assert(!choose(Reminders) && !choose(AdPrivacy));
+      assert(!choose(Reminders) && !choose(AdPrivacy) && !choose(MapsSync));
       Message work{34,501,81,0,nullptr};
       ipc.ports[2].head=&work;
       assert(choose(Reminders)==34 && choose(Calendar)==34 && choose(Timers)==34);
       assert(!choose(AuthenticationAgent) && !choose(SetStoreUpdate));
+      assert(choose(MapsSync)==34);
+      for (auto kind:{ChessPolicy,ChessGame,CallHistory}) {
+        assert(choose(kind)==34);
+        ++work.sender_pid; assert(!choose(kind)); --work.sender_pid;
+        ++work.sender_asid; assert(!choose(kind)); --work.sender_asid;
+        ipc.ports[2].head=nullptr; assert(!choose(kind)); ipc.ports[2].head=&work;
+      }
       ++msg.sender_asid; assert(!choose(Reminders)); --msg.sender_asid;
       ++work.sender_pid; assert(!choose(Reminders)); --work.sender_pid;
       Descriptor channel=receive;
@@ -268,7 +385,7 @@ int main() {
       ipc.ports[2].head=&first_work;
       ipc.ports[3].recv_task=-1;
       ipc.ports[3].head=&work;
-      assert(choose(Reminders)==34 && !choose(GeoUser));
+      assert(choose(Reminders)==34 && !choose(GeoUser) && !choose(MapsSync));
       pair[0].bound_ns=last; assert(!choose(Reminders));
       pair[0]=edge;
       ipc.ports[2].head=ipc.ports[3].head=nullptr;
@@ -510,7 +627,8 @@ int main() {
     struct Launches {
       struct { int pid=32,slot=0; uint64_t time=1; } recent[1];
       uint64_t interval=20000000000ull;
-      bool application_image(std::string_view s) const { return s.ends_with("MacOS/Test") || s==calendar_app; }
+      bool application_image(std::string_view s) const { return s.ends_with("MacOS/Test") || s==calendar_app || s==activity_monitor ||
+          s==maps_app || s==chess_app || s==phone_app || s==facetime_app; }
     } demand;
     AppWindow apps;
     Caller client{32,1,81};
@@ -639,6 +757,110 @@ int main() {
       assert(link("/System/Cryptexes/App/System/Applications/../Test.app/Contents/MacOS/Test")<0);
       assert(link("/System/Applications/Test.app/Contents/PlugIns/X.appex/Contents/MacOS/Test")<0);
       assert(link("/Applications/Test.app/Contents/MacOS/Test")<0);
+      p[0].path=original;
+    }
+    {
+      AppWindow services;
+      constexpr uint64_t sec=1000000000ull;
+      Caller request{32,1,81,sec};
+      idroid::pressure::DesktopUsage raw{3250424,152,152,113900};
+      Interaction input{32,sec,2*sec,0,640};
+      auto attempt=[&](int ordinary=2,uint64_t at=2000000000ull,bool room=true) {
+        return services.client_retry(Sysmond,request,p,demand,at,ordinary,room,raw,&audit,input,6,12);
+      };
+      const auto old=p[0].path;
+      request.work={123,1,17,5,2,17};
+      assert(attempt()<0);
+      p[0].path=activity_monitor.data();
+      assert(attempt(-1)<0 && attempt(2,12*sec)<0 && attempt(2,2*sec,false)<0);
+      --raw.measured; assert(attempt()<0); ++raw.measured;
+      input.spare_mib=639; assert(attempt()<0); input.spare_mib=640;
+      raw.pending_kib=640*1024; assert(attempt()<0); raw.pending_kib=113900;
+      request.work={}; assert(attempt()<0);
+      request.work={123,1,17,5,2,17};
+      ++request.session; assert(attempt()<0); --request.session;
+      ++request.task; assert(attempt()<0); --request.task;
+      assert(attempt()==2 && attempt()<0);
+      p[0].path=old;
+    }
+    {
+      const auto saved=p[0].path;
+      constexpr uint64_t sec=1000000000ull;
+      for (auto kind:{ChessPolicy,ChessGame,CallHistory}) {
+        Caller c{32,1,81,2*sec};
+        idroid::pressure::DesktopUsage u{3480284,159,159,158272};
+        Interaction input{97,1,sec,0,640};
+        AppWindow services;
+        auto retry=[&](int slot=2,uint64_t now=3000000000ull) {
+          return services.client_retry(kind,c,p,demand,now,slot,true,u,&audit,input,6,12);
+        };
+        assert(AppWindow::retry_mib(kind)==96);
+        p[0].path=(kind==CallHistory ? phone_app : chess_app).data();
+        assert(retry()<0);
+        c.work={123,1,17,5,2,17};
+        assert(services.claim(c,p,demand,3*sec,2,true,usage,&audit,kind)<0);
+        assert(retry(-1)<0 && retry(6)<0 && retry(2,13*sec)<0);
+        c.work.channel=0; assert(retry()<0); c.work.channel=2;
+        c.work.port=0; assert(retry()<0); c.work.port=1;
+        ++c.session; assert(retry()<0); --c.session;
+        ++c.task; assert(retry()<0); --c.task;
+        --u.measured; assert(retry()<0); ++u.measured;
+        --input.spare_mib; assert(retry()<0); ++input.spare_mib;
+        p[0].path=(kind==CallHistory ? chess_app : phone_app).data();
+        assert(retry()<0);
+        p[0].path=(kind==CallHistory ? facetime_app : chess_app).data();
+        assert(retry()==2 && retry()<0 && services.history[0].hits==1);
+        if (kind==CallHistory) {
+          p[0].path=phone_app.data();
+          services={};
+          assert(retry()==2 && retry()<0);
+        }
+      }
+      AppWindow services;
+      p[0].path=chess_app.data();
+      Caller c{32,1,81,2*sec};
+      c.work={123,1,17,5,2,17};
+      auto launch=[&](Service kind) {
+        return services.client_retry(kind,c,p,demand,3*sec,2,true,
+            {3480284,159,159,158272},&audit,{97,1,sec,0,640},6,12);
+      };
+      assert(launch(GeoUser)==2 && launch(ChessPolicy)==2 && launch(ChessGame)==2);
+      assert(services.history[0].hits==3 && launch(AdPrivacy)<0);
+      p[0].path=saved;
+    }
+    {
+      // Maps can already have a GeoServices and a notification grant.
+      // Only a real request from that app may use the last shared grant.
+      AppWindow services;
+      constexpr uint64_t sec=1000000000ull;
+      Caller c{32,1,81,2*sec};
+      idroid::pressure::DesktopUsage u{3480284,159,159,158272};
+      Interaction input{97,1,sec,0,640};
+      auto retry=[&](Service kind=MapsSync,int slot=2,uint64_t now=12000000000ull) {
+        return services.client_retry(kind,c,p,demand,now,slot,true,u,&audit,input,6,12);
+      };
+      const auto original=p[0].path;
+      p[0].path=maps_app.data();
+      assert(retry(GeoUser)==2 && retry(Notifications)<0);
+      assert(services.claim(c,p,demand,12*sec,2,true,usage,&audit,Notifications)==2);
+      assert(retry()<0);
+      c.work={123,1,17,5,2,17};
+      p[0].path=calendar_app.data();
+      assert(retry()<0);
+      p[0].path=maps_app.data();
+      assert(retry(MapsSync,-1)<0 && retry(MapsSync,2,13*sec)<0);
+      --u.measured; assert(retry()<0); ++u.measured;
+      --input.spare_mib; assert(retry()<0); ++input.spare_mib;
+      assert(retry()==2 && retry()<0 && retry(AdPrivacy)<0);
+      assert(retry(GeoAnalytics)<0); // never a fourth grant
+      services={};
+      p[0].path=phone_app.data();
+      assert(retry(GeoAnalytics)<0);
+      p[0].path=maps_app.data();
+      c.work.channel=0; assert(retry(GeoAnalytics)<0); c.work.channel=2;
+      assert(retry(GeoAnalytics,-1)<0 && retry(GeoAnalytics,2,13*sec)<0);
+      assert(retry(GeoUser)==2 && retry()==2 && retry(GeoAnalytics)==2);
+      assert(retry(GeoAnalytics)<0 && services.history[0].hits==3);
       p[0].path=original;
     }
     {
@@ -990,6 +1212,27 @@ int main() {
       const auto left=(5120ull-160)*1024-sample.kib;
       assert(admit(left+1)<0 && admit()==2 && admit()<0);
       assert(admit(left+1,Cache)<0 && admit(left,Cache)==2);
+    }
+    {
+      // Pro S Safari launch with two WebKit workers still growing. The
+      // first request must not consume a slot or a hit. A later request
+      // needs both the host and the raw session headroom for translationd.
+      static_assert(!AppWindow::local_mib(Translation) && !AppWindow::retry_mib(Translation));
+      static_assert(AppWindow::claim_mib(Translation)==96);
+      AppWindow services;
+      auto u=usage;
+      u={179,179,3969188};
+      Caller c{32,1,81,2000000000ull};
+      Interaction input{32,1,c.bound_ns,0,640};
+      auto request=[&](uint64_t pending) {
+        return services.claim(c,p,demand,c.bound_ns,2,true,u,&audit,Translation,nullptr,input,300,pending,7);
+      };
+      constexpr uint64_t left=(640-96)*1024;
+      assert(request(678444)<0 && request(UINT64_MAX)<0 && request(left+1)<0);
+      --u.measured; assert(request(0)<0); ++u.measured;
+      --input.spare_mib; assert(request(left)<0); ++input.spare_mib;
+      assert(!services.history[0].hits);
+      assert(request(left)==2 && request(0)<0 && services.history[0].hits==1);
     }
     {
       // A live application requests a helper 14s after launch.

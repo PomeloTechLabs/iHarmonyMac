@@ -7,6 +7,7 @@ from verify_release_pair import check_device, verify_profile
 
 BUNDLE = "com.pomelotech.hsm"
 WRITE_CODE = "ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY"
+WIFI = "ohos.permission.GET_WIFI_INFO"
 FILES = "ohos.permission.FILE_ACCESS_PERSIST"
 BASE = ["ohos.permission.INTERNET", "ohos.permission.GET_NETWORK_INFO", FILES]
 
@@ -30,13 +31,16 @@ class ReleasePermissions(unittest.TestCase):
         verify_profile(profile(), "internaltesting", BUNDLE, "device-A")
         with self.assertRaisesRegex(ValueError, "ALLOW_WRITABLE_CODE_MEMORY"):
             check_permissions(module(*BASE), BUNDLE)
-        check_permissions(module(*BASE, WRITE_CODE), BUNDLE)
+        with self.assertRaisesRegex(ValueError, "GET_WIFI_INFO"):
+            check_permissions(module(*BASE, WRITE_CODE), BUNDLE)
+        check_permissions(module(*BASE, WRITE_CODE, WIFI), BUNDLE)
         check_permissions(module(*BASE), "com.pomelotech.iharmonymac")
 
     def test_no_unneeded_pasteboard_or_duplicates(self):
-        for extra in ("ohos.permission.READ_PASTEBOARD", FILES):
+        for extra in ("ohos.permission.READ_PASTEBOARD", "ohos.permission.LOCATION",
+                      "ohos.permission.SET_WIFI_INFO", FILES):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
-                check_permissions(module(*BASE, WRITE_CODE, extra), BUNDLE)
+                check_permissions(module(*BASE, WRITE_CODE, WIFI, extra), BUNDLE)
 
     def test_profile_must_authorize_both_runtime_acls(self):
         for name in (WRITE_CODE, FILES):
@@ -62,7 +66,7 @@ class ReleasePermissions(unittest.TestCase):
 
     def test_installed_grants_follow_permission_order(self):
         identity = {"bundleName": BUNDLE, "versionName": "1.0.4", "versionCode": 115}
-        manifest = {"app": identity, "module": module(*BASE, WRITE_CODE)}
+        manifest = {"app": identity, "module": module(*BASE, WRITE_CODE, WIFI)}
         test = profile()
         test["bundle-info"].update({
             "app-identifier": "test",
@@ -71,7 +75,7 @@ class ReleasePermissions(unittest.TestCase):
         app = dict(identity, appProvisionType="release", appDistributionType="internaltesting",
                    debug=False, fingerprint=hashlib.sha256(b"test").hexdigest())
         installed = {"applicationInfo": app, "appIdentifier": "test",
-                     "reqPermissions": [WRITE_CODE, *BASE], "reqPermissionStates": [0, 0, 0, 0]}
+                     "reqPermissions": [WRITE_CODE, WIFI, *BASE], "reqPermissionStates": [0, 0, 0, 0, 0]}
         check_device(installed, manifest, test)
         installed["reqPermissionStates"][0] = -1
         with self.assertRaisesRegex(ValueError, "ALLOW_WRITABLE_CODE_MEMORY"):
