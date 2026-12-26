@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string_view>
+#include "mac_pressure.h"
 
 namespace idroid::system_jobs {
 inline constexpr std::string_view settings_app=
@@ -62,6 +63,30 @@ bool account_room(unsigned kind,const Process* app,const Process (&table)[N],Fit
   if (!kind || kind>last_account_job || !app) return false;
   if (kind<=5) return fits(96);
   return has_account_pane(*app,table) && fits(96+128);
+}
+
+// On Pro S, a single xpcproxy that never left its first image stopped
+// self-reporting after dyld setup. total() still charges it as unknown.
+// Match the exact lifetime and charge an additional 128 MiB for it on
+// both ledgers. A new image, other missing task or stale desktop fails.
+template<class Process,size_t N,class Ledger>
+bool settings_budget(const Process (&table)[N],const Ledger& ledger,
+                     const typename Ledger::Total& u,uint64_t now,unsigned spare,unsigned cost) {
+  if (!u.newest_ns || now<u.newest_ns || now-u.newest_ns>=2000000000ull ||
+      !cost || cost>640 || spare>640) return false;
+  const pressure::DesktopUsage usage{u.kib,u.measured,u.live,u.pending_kib};
+  if (u.live==u.measured) return usage.fits_launch(spare,cost);
+  if (u.live!=u.measured+1 || u.gap!=Ledger::Gap::expired || u.gap_pid<=1 || u.gap_host<=0 ||
+      !usage.fits_launch(spare,cost+128,1)) return false;
+  for (size_t i=0;i<N;++i) {
+    const auto& p=table[i];
+    if (!p.used || p.exited || p.pid!=u.gap_pid || p.host_pid!=u.gap_host) continue;
+    return p.ppid==1 && p.start_ticks && !p.task_gone && !p.gui_client && !p.content_worker &&
+           !p.execs.load() && p.proxy_step.load()==4 && std::string_view(p.path)=="/usr/libexec/xpcproxy" &&
+           ledger.gap(i,p,now)==Ledger::Gap::expired && ledger.data[i].kib &&
+           ledger.data[i].kib<=(32ull<<10);
+  }
+  return false;
 }
 
 // Only the XML plist subset used by system ExtensionKit manifests. No entity

@@ -4860,14 +4860,19 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (system_jobs::settings_front(app,focus.front_seen,sample_time)) settings=app;
     }
 #endif
-    // Only an ordinary, fully charged position can unblock a synchronous
-    // request. Never take a browser slot or change launchd's credentials.
+    // Use the ordinary pool first. Only an active Apple ID pane can
+    // share the existing UI helper pool, keeping six helper vacancies.
+    int settings_slot=-1;
     const auto settings_room=[&](unsigned cost) {
       if (!settings || !room || !ipc::host_memory_normal()) return false;
       const auto u=usage_now();
-      return u.newest_ns && sample_time>=u.newest_ns && sample_time-u.newest_ns<2000000000ull &&
-          pressure::DesktopUsage{u.kib,u.measured,u.live,u.pending_kib}.fits_launch(page_mib,cost) &&
-          ClientRetries::ordinary_slot(g->procs)>=0;
+      settings_slot=ClientRetries::ordinary_slot(g->procs);
+      if (settings_slot<0 && u.live<180 && system_jobs::has_account_pane(*settings,g->procs)) {
+        settings_slot=pressure::free_ui_slot(g->procs,kDesktopRenderer+1,kDesktopWeb,6);
+        cost+=128;
+      }
+      return settings_slot>=0 &&
+             system_jobs::settings_budget(g->procs,g->service_memory,u,sample_time,page_mib,cost);
     };
     bool settings_store=false;
     if (pane_job==pane_dependency::SetStoreUpdate && !account_setup && !initial_proxy &&
@@ -4988,8 +4993,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     static pane_dependency::FilePreview files{};
     uint16_t local_agent_mib=0;
     if (settings_store || (pslot<0 && system_jobs::account_room(account_kind,settings,g->procs,settings_room))) {
-      if (pslot<0) pslot=ClientRetries::ordinary_slot(g->procs);
+      if (pslot<0) pslot=settings_slot;
       if (pslot>=0) local_agent_mib=settings_store ? pane_dependency::AppWindow::store_mib : 96;
+      if (pslot>=0) {
+        const auto u=usage_now();
+        ILOG(kLoad,"macOS settings grant kind=%u helper=%d expired=%u",
+             account_kind,int(pslot>kDesktopRenderer),u.live-u.measured);
+      }
     }
 #if !defined(NDEBUG) || defined(MINE_TECH_PREVIEW)
     if (pslot<0 && socket_child && child_time && ipc::host_memory_normal()) {

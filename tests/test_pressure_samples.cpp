@@ -769,8 +769,65 @@ static void session_trim() {
   assert(!state.reserve_window(u,true));
   DesktopUsage::reset_runtime_limits();
 }
+static void settings_expired_proxy() {
+  using Ledger=task_memory::ServiceBudget<2>;
+  Ledger ledger{};
+  struct Client:Process {
+    const char* path="/usr/libexec/xpcproxy";
+    std::atomic<unsigned> proxy_step{4};
+  } tasks[2];
+  auto& proxy=tasks[1];
+  proxy.pid=245;
+  proxy.host_pid=24176;
+  const auto now=second+Ledger::lifetime;
+  ledger.data[0]={Ledger::key(tasks[0]),now,3328000,false};
+  ledger.data[1]={Ledger::key(proxy),second,14968,false};
+  auto u=ledger.total(tasks,now);
+  const auto fits=[&](unsigned spare=640) {
+    return system_jobs::settings_budget(tasks,ledger,u,now,spare,224);
+  };
+  assert(u.kib==3328000+Ledger::unknown && u.measured==1 && u.live==2);
+  assert(fits(352) && !fits(351));
+  u.pending_kib=1;
+  assert(!fits(352));
+  u.pending_kib=0;
+  u.newest_ns=now-2*second;
+  assert(!fits());
+  u.newest_ns=now;
+  ++proxy.start_ticks;
+  assert(!fits());
+  --proxy.start_ticks;
+  proxy.execs=1;
+  assert(!fits());
+  proxy.execs=0;
+  proxy.path="/usr/libexec/xpcproxy-other";
+  assert(!fits());
+  proxy.path="/usr/libexec/xpcproxy";
+  proxy.proxy_step=3;
+  assert(!fits());
+  proxy.proxy_step=4;
+  proxy.content_worker=true;
+  assert(!fits());
+  proxy.content_worker=false;
+  proxy.gui_client=true;
+  assert(!fits());
+  proxy.gui_client=false;
+  ledger.data[1].kib=(32ull<<10)+1;
+  assert(!fits());
+  --ledger.data[1].kib;
+  assert(fits());
+  u.gap=Ledger::Gap::empty;
+  assert(!fits());
+  u.gap=Ledger::Gap::expired;
+  ++u.live;
+  assert(!fits());
+  ledger.data[1].time=now;
+  u=ledger.total(tasks,now);
+  assert(fits(224) && !fits(223));
+}
 int main() {
   tier_boundaries();
+  settings_expired_proxy();
   idle_service_trim();
   settings_discovery();
   session_trim();
