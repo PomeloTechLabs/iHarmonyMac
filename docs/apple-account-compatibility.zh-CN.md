@@ -16,11 +16,13 @@ Pro S 第一份 1.0.7 候选上，原版账户页显示输入框，可以点入�
 
 第三份候选仅在该任务仍是同一次启动的非窗口、非网页 xpcproxy，且最后测量不超过 32 MiB 时，保留未知任务原有扣费并额外预留 128 MiB。其余样本和宿主压力检查不变。普通位置不足时，只有同组账户面板可在少于 180 个任务时使用界面辅助进程的空位，且必须再保留 6 个空位和 128 MiB。未修改全局预算。
 
+**第三份候选（`1b03eb3`）在 Pro S 登录验收失败。** 账户持有人输入邮箱或手机号，点“继续”后仍停在当前页面，无法切换“通用”。观察到 `AppleIDSettings`、`akd`、`appleaccountd`、`cdpd`、`amsaccountsd`、`adid`、`ctkd`、`followupd` 和 `coreauthd` 运行，采样时 175 个任务的内存数据均有效。两次 `ctkd` 获得辅助名额时没有过期样本。仍需定位等待的具体请求，不能由进程列表推断认证已经完成。尚未进入密码或双重认证步骤。
+
 另有一处可独立复现的 HTTPS 崩溃。Pro S 上，原生 curl 在 DNS 工作线程退出后访问失去映射的共享库数据页，收到信号 11。鸿蒙 SDK 的 pthread 退出路径会停用并释放线程备用信号栈。此前退出发生在 iKernel 的备用栈上。现在[工作线程](../kernel/threads.cpp)先完成来宾清理，再返回宿主线程栈并恢复鸿蒙的备用栈。没有改动证书校验或增加固定延迟。修复后在同一用户卷连续六次访问 `https://idmsa.apple.com` 成功。此测试没有提交账户信息，也没有检验登录结果。
 
 ## 26B131 内建应用与服务
 
-下表记录账户服务调整时的结果。后续扩展到 78 项接口的最新盘点见[应用依赖与系统服务兼容性](app-service-compatibility.zh-CN.md)。
+下表记录账户服务调整时的结果。后续 78 项接口的盘点见[应用依赖与系统服务兼容性](app-service-compatibility.zh-CN.md)。第三份候选之后的 82 项检查见下文。
 
 扫描了系统应用、实用工具和 App Cryptex，共找到 66 个应用入口。288 个 ExtensionKit 扩展中有 52 个设置面板，内核的 `SettingsManifest` 也能从原始清单识别这 52 个面板。检出了 487 个 LaunchAgent 和 424 个 LaunchDaemon，另有一份 jetsam 内存配置。
 
@@ -48,9 +50,20 @@ Pro S 第一份 1.0.7 候选上，原版账户页显示输入框，可以点入�
 
 ## 对照 iDroid
 
-- 参考 [账户与云服务 #1627](https://github.com/tiann/iDroid/pull/1627)、[商店 #1192](https://github.com/tiann/iDroid/pull/1192) 与 [imagent #4540](https://github.com/tiann/iDroid/pull/4540)。macOS 通过 LaunchAgents 和 LaunchDaemons 区分用户及系统域。保留各自的原版服务名和调度条件。26B131 的 `imagent` 声明 `com.apple.imagent.desktop.auth`，不假定它提供 iOS 同名的双重认证接口。上游也有[验证失败的报告](https://github.com/tiann/iDroid/issues/2377)。
+- [#1627 的设备复测](https://github.com/tiann/iDroid/pull/1627#issuecomment-7687895023)记录了与“继续”无反应相似的症状。iOS 和 iPadOS 恢复 14 个任务，更新旧禁用项和启动缓存，保留 Mach 服务，移除自动启动条件。测试者随后能看到验证结果，仍报告验证失败。[#4540](https://github.com/tiann/iDroid/pull/4540) 后续恢复了 `imagent`。[#2377](https://github.com/tiann/iDroid/issues/2377#issuecomment-8032083442) 中仍有验证失败反馈。不同平台、不同阶段的症状须分开判断。
+- [macOS 实验 #4490](https://github.com/tiann/iDroid/pull/4490) 保留账户和商店服务，同时调整软件密钥包的用户和锁定状态。下游设备曾在重启后显示账户，后续仍提示重新连接 iCloud，商店下载也未完成。该 PR 已关闭且未合并。26B131 的 `appleaccountd`、`amsaccountsd`、`commerce`、`amsengagementd` 和两个域的 `cloudd` 在 HSM 精简模式本来就可见。`apsd` 仍为可选项。此轮未改密钥存储或认证结果。
+- [#3438](https://github.com/tiann/iDroid/pull/3438) 针对 macOS 本地密码授权窗口。上游记录到 `coreauthd` 查询 `com.apple.biometrickitd` 时服务不存在，导致无法取得 LocalAuthentication 上下文。HSM 第三份候选也隐藏了该任务，当前没有证据表明这次“继续”卡住正好在等待这一服务。
+- macOS 通过 LaunchAgents 和 LaunchDaemons 区分用户及系统域。26B131 的 `imagent` 声明 `com.apple.imagent.desktop.auth`，不假定它提供 iOS 同名的双重认证接口。[商店 #1192](https://github.com/tiann/iDroid/pull/1192) 的登录和下载也要单独验证。
 - 参考 [DNSAgent #4766](https://github.com/tiann/iDroid/pull/4766) 和 iDroid 的 NECP 客户端实现。保留本项目已有的宿主 DNS、实际接口和路由心跳，按描述符跟踪客户端、数据流及未读更新，处理通配读取、重复描述符、fork 与 exec。当前通过一次性定时器触发重查，已获得 DNS 配置时等待约 15 秒，未获得时约 5 秒。尚未覆盖跨进程的 NECP 委托接管。
-- 从 [#4767](https://github.com/tiann/iDroid/pull/4767) 适配了 persona 查询的名称、编号、类型组合过滤与错误码。保留现有身份和权限机制。Mach 消息及线程间的 voucher 传递、采纳仍未完整移植，跨服务的云盘操作需要重点验证。
+- 从 [#4767](https://github.com/tiann/iDroid/pull/4767) 适配了 persona 查询的名称、编号、类型组合过滤与错误码。保留现有身份和权限机制。Mach 消息及[线程间的 voucher 传递与采纳](https://github.com/tiann/iDroid/pull/4815)仍未完整移植，上游报告涉及 `bird`、`fileproviderd` 和 `accountsd` 的通知，尚未证实与本次卡住有关。
+
+### 第三份候选之后的本地授权修正
+
+精简桌面在 PID 1 枚举目录时保留 `com.apple.biometrickitd.plist`。原版任务有 Mach 服务和硬件匹配事件，没有启用 `RunAtLoad` 或 `KeepAlive`。不预启动、不添加 Touch ID 设备，不改变本地密码验证或 Apple 账户验证。系统卷和用户卷无需重写。
+
+将 `1b03eb3` 和修正后的过滤代码分别用于同一份 26B131 恢复镜像的 911 个任务，只有这个系统域任务的可见性不同。标准配置仍为 804 个，精简配置从 757 增至 758 个。新增用户域与系统域的 CoreAuthentication、系统域 BiometricKit、用户域 commerce 四项检查。82 项中均能找到声明及对应程序，精简配置下 72 项可见，含 17 项账户、3 项本地授权、6 项商店检查。此处只检查静态清单。
+
+实机复核时，先在无 Apple 账户输入的本地授权窗口检查服务请求。诊断中 `account_gate_samples` 的 `biometrickitd` 对应编号 10，仅观察正常名额分配，不能借用前台账户辅助名额。再用 `account_execs`、`account_fault_reports` 和 `process_outcomes` 区分执行、故障和退出。两个域的 `coreauthd` 同名，需结合各自的服务注册情况判断。只有原生 Apple 账户页可继续响应、完成验证且重启后可用，才能通过登录验收。
 
 ## 复核
 

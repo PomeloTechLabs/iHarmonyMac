@@ -12,7 +12,7 @@ constexpr bool firmware_updater(std::string_view file) {
          file=="com.apple.suhelperd.plist";
 }
 
-// Standalone HarmonyOS container has no Apple biometric/NFC/FindMy/PTP
+// Standalone HarmonyOS container has no Apple NFC/FindMy/PTP
 // hardware, enterprise MDM enrollment, Apple XProtect/ALF firewall, or
 // Spotlight bulk indexing. Hide only these exact plists at readdir time so
 // the imported system/data volumes stay untouched and ~800-950 MiB of idle
@@ -24,10 +24,12 @@ constexpr bool omit_container_idle_job(std::string_view file, bool daemon) {
   if (daemon) {
     // Keep ManagedClient* (loginwindow auth mechanism) and
     // backgroundtaskmanagementd (macOS Login Items gate for /Library/LaunchAgents
-    // like dev.mine.desktop.backdrop.plist).
+    // like dev.mine.desktop.backdrop.plist). Keep biometrickitd too:
+    // coreauthd looks it up for LocalAuthentication even without Touch ID.
+    // Leave the original Mach service and hardware triggers to launchd.
     constexpr std::string_view skip_daemons[] = {
       "icloud.findmydeviced", "findmymac", "findmymacmessenger",
-      "findmy.findmybeaconingd", "biometrickitd", "seld",
+      "findmy.findmybeaconingd", "seld",
       "mdmclient.daemon",
       "devicemanagementclient.managedappsd",
       "devicemanagementclient.managedeventsd",

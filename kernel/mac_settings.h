@@ -22,9 +22,13 @@ constexpr unsigned account_job(std::string_view label) {
          label=="com.apple.amsaccountsd" ? 6 :
          label=="com.apple.adid" ? 7 :
          label=="com.apple.ctkd" ? 8 :
-         label=="com.apple.followupd" ? 9 : 0;
+         label=="com.apple.followupd" ? 9 :
+         label=="com.apple.biometrickitd" ? 10 : 0;
 }
-inline constexpr unsigned last_account_job=9;
+inline constexpr unsigned last_account_job=10;
+// Observe the system biometric service separately. Only the original
+// nine helpers may use Settings' foreground launch budget.
+inline constexpr unsigned last_settings_helper=9;
 
 template<class Process>
 bool settings_front(const Process* app,uint64_t seen,uint64_t now) {
@@ -60,7 +64,7 @@ bool settings_group(const Process& app,const Process (&table)[N],const uint64_t*
 // for another 128 MiB of GUI work in addition to the actual charge.
 template<class Process,size_t N,class Fits>
 bool account_room(unsigned kind,const Process* app,const Process (&table)[N],Fits fits) {
-  if (!kind || kind>last_account_job || !app) return false;
+  if (!kind || kind>last_settings_helper || !app) return false;
   if (kind<=5) return fits(96);
   return has_account_pane(*app,table) && fits(96+128);
 }

@@ -457,6 +457,8 @@ static void settings_discovery() {
   static_assert(account_job("com.apple.appleidsetupd")==4 && account_job("com.apple.cdpd")==5);
   static_assert(account_job("com.apple.amsaccountsd")==6 && account_job("com.apple.adid")==7);
   static_assert(account_job("com.apple.ctkd")==8 && account_job("com.apple.followupd")==9);
+  static_assert(account_job("com.apple.biometrickitd")==10 && last_account_job==10);
+  static_assert(!account_job("com.apple.biometrickitd.pearl"));
   static_assert(!account_job("com.apple.xpc.amsaccountsd") && !account_job("com.apple.adid.other"));
   static_assert(!account_job("com.apple.akd.helper") && !account_job("com.apple.accountsd"));
   assert(settings_front(&tasks[0],second,2*second));
@@ -475,6 +477,7 @@ static void settings_discovery() {
   tasks[1].path=account_app.data();
   assert(settings_group(tasks[0],tasks,ids));
   for (unsigned kind=6;kind<=9;++kind) assert(eligible(kind) && !eligible(kind,223));
+  assert(!eligible(account_job("com.apple.biometrickitd"),640)); // observe only, even with a live pane
   assert(!account_room(6,static_cast<const Client*>(nullptr),tasks,[](unsigned){return true;}));
   ++tasks[1].coalition[1];
   assert(!eligible(6));

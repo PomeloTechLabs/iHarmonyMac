@@ -53,6 +53,11 @@ CHECKS = {
         ("LaunchAgents", "appleaccountd", "aa.accountService.xpc"),
         ("LaunchAgents", "appleidsetupd", "appleidsetupd.setup.xpc"),
     ],
+    "local_authentication": [
+        ("LaunchAgents", "CoreAuthentication.agent", "CoreAuthentication.agent"),
+        ("LaunchDaemons", "CoreAuthentication.daemon", "CoreAuthentication.daemon"),
+        ("LaunchDaemons", "biometrickitd", "biometrickitd"),
+    ],
     "icloud": [
         ("LaunchAgents", "cloudd", "cloudd"),
         ("LaunchDaemons", "cloudd", "cloudd.system"),
@@ -74,6 +79,7 @@ CHECKS = {
          "AuthenticationServicesCore.AuthenticationServicesAgent"),
     ],
     "app_store": [
+        ("LaunchAgents", "commerce", "commerce"),
         ("LaunchAgents", "amsaccountsd", "xpc.amsaccountsd"),
         ("LaunchAgents", "amsengagementd", "xpc.amsengagementd"),
         ("LaunchAgents", "appstoreagent", "appstoreagent.xpc"),

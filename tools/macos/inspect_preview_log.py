@@ -15,11 +15,11 @@ UI_SERVICES = ("UIKitSystem", "amsaccountsd", "mobiletimerd", "calaccessd",
                "SafariPlatformSupport.Helper", "SetStoreUpdateService", "devicecheckd",
                "contentlinkingd", "adprivacyd", "geod", "csnameddatad")
 ACCOUNT_SERVICES = ("akd", "appleaccountd", "AuthKitUIMacService", "appleidsetupd", "cdpd",
-                    "amsaccountsd", "adid", "ctkd", "followupd")
+                    "amsaccountsd", "adid", "ctkd", "followupd", "biometrickitd")
 AUDIO = r"(?:coreaudiod|audiomxd|com\.apple\.audio\.SandboxHelper)"
 # Keep in sync with account_component in mac_diagnostics.h. No free-form labels.
 ACCOUNT = (r"(?:AppleIDSettings|akd|appleaccountd|appleidsetupd|accountsd|AuthKitUIMacService|"
-           r"AuthKitUIService|AuthenticationServicesAgent|authd|coreauthd|cdpd|cloudd|bird|swcd|apsd|"
+           r"AuthKitUIService|AuthenticationServicesAgent|authd|coreauthd|biometrickitd|cdpd|cloudd|bird|swcd|apsd|"
            r"identityservicesd|imagent|amsaccountsd|amsengagementd|amsondevicestoraged|App Store|"
            r"appstored|appstoreagent|appstorecomponentsd|storeaccountd|storekitd|storekitagent|"
            r"syncdefaultsd|cloudphotod|photolibraryd|followupd|adid|ctkd)")
@@ -262,7 +262,7 @@ def observe_process(run, event, mono=None):
     if event in ("guest apple push enabled=0", "guest apple push enabled=1"):
         run["apple_push_job_enabled"] = event.endswith("=1")
         return
-    gate = re.fullmatch(r"guest account gate kind=([1-9]) slotOk=([01]) focused=([01]) live=([1-9][0-9]{0,2})", event)
+    gate = re.fullmatch(r"guest account gate kind=([1-9]|10) slotOk=([01]) focused=([01]) live=([1-9][0-9]{0,2})", event)
     if gate:
         kind, granted, focused, live = map(int, gate.groups())
         if live <= DESKTOP_SLOTS:

@@ -118,6 +118,12 @@ class BuiltinAuditTests(unittest.TestCase):
     def test_extended_services_use_real_labels_and_profile(self):
         # Filename drives filtering, while Label identifies the Mach service provider.
         cases = [
+            ("LaunchAgents", "CoreAuthentication.agent", "CoreAuthentication.agent", "CoreAuthentication.agent",
+             "local_authentication"),
+            ("LaunchDaemons", "CoreAuthentication.daemon", "CoreAuthentication.daemon", "CoreAuthentication.daemon",
+             "local_authentication"),
+            ("LaunchDaemons", "biometrickitd", "biometrickitd", "biometrickitd", "local_authentication"),
+            ("LaunchAgents", "commerce", "commerce", "commerce", "app_store"),
             ("LaunchDaemons", "dasd-OSX", "dasd", "duetactivityscheduler", "background_tasks"),
             ("LaunchDaemons", "revisiond", "revisiond", "revisiond", "document_versions"),
             ("LaunchDaemons", "mediaremoted", "mediaremoted", "mediaremoted.xpc", "media_controls"),

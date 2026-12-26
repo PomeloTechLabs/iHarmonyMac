@@ -50,7 +50,7 @@ int main() {
       assert(hidden("com.apple.wallpaper.plist") == (local && backdrop));
       assert(!hidden("com.apple.wallpaper.plist", true));
       for (auto file : {"com.apple.softwareupdated.plist", "com.apple.icloud.findmydeviced.plist",
-                        "com.apple.AssetCache.builtin.plist", "com.apple.biometrickitd.plist"}) {
+                        "com.apple.AssetCache.builtin.plist", "com.apple.seld.plist"}) {
         assert(hidden(file, true) == local);
         assert(!hidden(file));
       }
@@ -76,6 +76,9 @@ int main() {
           assert(!omitted("com.apple.CoreLocationAgent.plist"));
           assert(!omitted("com.apple.Maps.mapssyncd.plist"));
           assert(!omitted("com.apple.locationd.plist", true));
+          assert(!omitted("com.apple.CoreAuthentication.agent.plist"));
+          assert(!omitted("com.apple.CoreAuthentication.daemon.plist", true));
+          assert(!omitted("com.apple.biometrickitd.plist", true));
           assert(omitted("com.apple.routined.plist"));
           assert(omitted("com.apple.sociallayerd.plist"));
           assert(omitted("com.apple.apsd.plist", true) == !push);

@@ -378,10 +378,10 @@ class PreviewLogTests(unittest.TestCase):
 
     def test_account_gate_reports_slots_separately_from_execs(self):
         services = ["akd", "appleaccountd", "AuthKitUIMacService", "appleidsetupd", "cdpd",
-                    "amsaccountsd", "adid", "ctkd", "followupd"]
+                    "amsaccountsd", "adid", "ctkd", "followupd", "biometrickitd"]
         events = ["1 mono=11 guest account gate kind=1 slotOk=0 focused=1 live=1"]
         events.extend(f"{i+1} mono={i+11} guest account gate kind={i} slotOk=1 focused=0 live=278"
-                      for i in range(1, 10))
+                      for i in range(1, len(services)+1))
         first, second = summarize(["0 launch requested", *events, "20 launch requested"])
         tail = rotated_session(["0 session running=1 pid=4183 exit=0 stage=4 gpu=ready direct=1 frame=1 "
                                 "elapsedSec=37 rssKiB=100 presents=2", *events, "20 mono=20 child exit pid=4183",
@@ -392,7 +392,8 @@ class PreviewLogTests(unittest.TestCase):
             samples = run["account_gate_samples"]
             self.assertEqual(samples[0], dict(mono_ms=11, service="akd", slot_granted=False, focused=True, live=1))
             self.assertEqual([s["service"] for s in samples[1:]], services)
-            self.assertEqual(samples[-1], dict(mono_ms=20, service="followupd", slot_granted=True, focused=False, live=278))
+            self.assertEqual(samples[-1], dict(mono_ms=21, service="biometrickitd", slot_granted=True,
+                                               focused=False, live=278))
             self.assertNotIn("account_execs", run)
         self.assertNotIn("account_gate_counts", second)
         self.assertNotIn("account_gate_samples", second)
@@ -408,7 +409,8 @@ class PreviewLogTests(unittest.TestCase):
         self.assertNotIn("account_gate_samples", reset)
 
     def test_account_gate_rejects_unknown_and_private_fields(self):
-        invalid = ["kind=0 slotOk=1 focused=1 live=1", "kind=10 slotOk=1 focused=1 live=1",
+        invalid = ["kind=0 slotOk=1 focused=1 live=1", "kind=11 slotOk=1 focused=1 live=1",
+                   "kind=010 slotOk=1 focused=1 live=1", "kind=10 slotOk=1 focused=1 live=1 private",
                    "kind=06 slotOk=1 focused=1 live=1", "kind=9 slotOk=1 focused=1 live=1 private",
                    "kind=01 slotOk=1 focused=1 live=1", "kind=1 slotOk=2 focused=1 live=1",
                    "kind=1 slotOk=1 focused=-1 live=1", "kind=1 slotOk=1 live=1",
@@ -427,13 +429,14 @@ class PreviewLogTests(unittest.TestCase):
 4 mono=4 guest fault component=AuthKitUIMacService pid=31 signal=11 code=1
 5 mono=5 guest lost pid=32 signal=9 component=akd
 6 mono=6 guest exit component=App Store pid=33 status=256
-7 mono=7 guest reaped pid=34 exit=0 component=bird""".splitlines()
+7 mono=7 guest reaped pid=34 exit=0 component=bird
+8 mono=8 guest exec component=biometrickitd""".splitlines()
         first, second = summarize(["0 launch requested", *events, "20 launch requested"])
         tail = rotated_session(["0 session running=1 pid=4183 exit=0 stage=4 gpu=ready direct=1 frame=1 "
                                 "elapsedSec=37 rssKiB=100 presents=2", *events, "20 mono=20 child exit pid=4183",
                                 *events])
         for run in (first, tail):
-            self.assertEqual(run["account_execs"], {"akd": 2, "App Store": 1})
+            self.assertEqual(run["account_execs"], {"akd": 2, "App Store": 1, "biometrickitd": 1})
             self.assertEqual(run["account_fault_reports"], {"AuthKitUIMacService": {"signal_11": 1}})
             self.assertEqual(run["process_outcomes"], {"akd": {"host_signal_9": 1}, "bird": {"host_exit_0": 1},
                                                        "App Store": {"guest_exit_1": 1}})
@@ -443,6 +446,7 @@ class PreviewLogTests(unittest.TestCase):
 
     def test_account_events_reject_unknown_names_and_invalid_fields(self):
         events = ["exec component=akd.extra", "exec component=AppleIDSettings user@example.invalid",
+                  "exec component=biometrickitd.pearl",
                   "lost pid=42 signal=9 component=appleaccountd /private/path",
                   "exit component=App Store Helper pid=42 status=256",
                   "fault component=cloudd pid=42 signal=11 code=1 /private/path",
