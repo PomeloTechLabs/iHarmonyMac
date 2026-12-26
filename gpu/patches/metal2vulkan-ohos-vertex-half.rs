@@ -7,7 +7,29 @@ use rspirv::dr::{self, Instruction, Operand as O};
 use rspirv::spirv::{Capability, Decoration, ExecutionMode, ExecutionModel, GlslStd450Op, Op};
 use std::collections::HashMap;
 
+fn has_float16_capability(words: &[u32]) -> bool {
+    // SPIR-V §2.4 places every OpCapability immediately after the 5-word header.
+    let mut at = 5;
+    while let Some(&instruction) = words.get(at) {
+        let width = (instruction >> 16) as usize;
+        if width == 0 || width > words.len() - at {
+            return false;
+        }
+        if instruction as u16 != Op::Capability as u16 {
+            return false;
+        }
+        if width == 2 && words[at + 1] == Capability::Float16 as u32 {
+            return true;
+        }
+        at += width;
+    }
+    false
+}
+
 pub(crate) fn lower(words: &[u32]) -> Option<Vec<u32>> {
+    if !has_float16_capability(words) {
+        return None;
+    }
     let mut module = dr::load_words(words).ok()?;
     let [entry] = module.entry_points.as_slice() else { return None };
     if !matches!(entry.operands.first(), Some(O::ExecutionModel(ExecutionModel::Vertex)))

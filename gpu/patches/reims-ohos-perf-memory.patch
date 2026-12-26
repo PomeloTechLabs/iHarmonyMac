@@ -1,0 +1,871 @@
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index 4431cab..ae10819 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -2236,6 +2236,8 @@ impl Device {
+             .name("reims-vgpu.graphics-control".to_owned())
+             .spawn(move || {
+                 crate::threads::started();
++                #[cfg(target_env = "ohos")]
++                ohos_set_interactive_qos("control");
+                 control.control_thread();
+             })
+             .ok()?;
+@@ -2247,6 +2249,8 @@ impl Device {
+             };
+             let started = std::thread::Builder::new().name(name).spawn(move || {
+                 crate::threads::started();
++                #[cfg(target_env = "ohos")]
++                ohos_set_interactive_qos("refresh");
+                 refresh.refresh_thread(display);
+             });
+             if started.is_err() {
+@@ -4604,6 +4608,8 @@ impl Shared {
+             .name(lanes::thread_name(index))
+             .spawn(move || {
+                 crate::threads::started();
++                #[cfg(target_env = "ohos")]
++                ohos_set_interactive_qos("ring0");
+                 serve_ring0(&lanes, &shared, index, key);
+             });
+         if let Err(e) = started {
+@@ -5660,7 +5666,7 @@ impl Shared {
+         // Each graphics queue owns a dedicated thread. Only the OHOS panel
+         // experiment opts in. Never change the submitter or guest threads.
+         #[cfg(target_env = "ohos")]
+-        if std::env::var_os("MINE_PANEL_QUEUE_QOS").as_deref() == Some(std::ffi::OsStr::new("1")) {
++        if std::env::var_os("MINE_PANEL_QUEUE_QOS").as_deref() != Some(std::ffi::OsStr::new("0")) {
+             #[link(name = "qos")]
+             unsafe extern "C" {
+                 fn OH_QoS_SetThreadQoS(level: i32) -> i32;
+@@ -6916,3 +6922,18 @@ fn submit_room() -> Vec<u8> {
+ 
+ #[cfg(test)]
+ pub(crate) mod tests;
++
++#[cfg(target_env = "ohos")]
++fn ohos_set_interactive_qos(role: &str) {
++    if std::env::var_os("MINE_PANEL_QUEUE_QOS").as_deref() == Some(std::ffi::OsStr::new("0")) {
++        return;
++    }
++    #[link(name = "qos")]
++    unsafe extern "C" {
++        fn OH_QoS_SetThreadQoS(level: i32) -> i32;
++    }
++    const QOS_USER_INTERACTIVE: i32 = 5;
++    // SAFETY: operates on this dedicated graphics service thread.
++    let set = unsafe { OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE) };
++    log::info!("OHOS panel {role} QoS set={set}");
++}
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+index 0ead06e..ade1c79 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -10,7 +10,7 @@ mod budget;
+ mod clock;
+ mod device_lend;
+ mod dma_buf;
+-#[cfg(target_env = "gnu")]
++#[cfg(any(target_env = "gnu", target_env = "ohos"))]
+ mod heap_trim;
+ mod hints;
+ mod import;
+@@ -27,7 +27,7 @@ pub use device_lend::{
+     mappings_held,
+ };
+ pub(crate) use device_lend::{dma_bufs_of_host, through_dma_bufs};
+-#[cfg(target_env = "gnu")]
++#[cfg(any(target_env = "gnu", target_env = "ohos"))]
+ pub use heap_trim::make_ended;
+ #[cfg(test)]
+ pub(crate) use import::{FreshImports, imports_need_files, several_dma_bufs_refused};
+@@ -100,7 +100,7 @@ pub fn install_process_services() {
+ /// A compile-pool make ended after `took` of wall time: nothing where the allocator is not
+ /// glibc's, whose heap `heap_trim` trims after a heavy make. Other allocators keep free memory
+ /// otherwise, and are out of its scope.
+-#[cfg(not(target_env = "gnu"))]
++#[cfg(not(any(target_env = "gnu", target_env = "ohos")))]
+ pub fn make_ended(_took: std::time::Duration) {}
+ 
+ /// The registry ID the platform answers for the runtime's default device in place of its own:
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
+index d86ea89..5d983a7 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
+@@ -107,6 +107,16 @@ fn heavy(took: Duration) -> bool {
+ 
+ /// The trim thread's body: one trim after another, each when asked.
+ fn serve() {
++    #[cfg(target_env = "ohos")]
++    {
++        #[link(name = "qos")]
++        unsafe extern "C" {
++            fn OH_QoS_SetThreadQoS(level: i32) -> i32;
++        }
++        const QOS_BACKGROUND: i32 = 0;
++        // SAFETY: keeps background heap trimming off interactive cores.
++        let _ = unsafe { OH_QoS_SetThreadQoS(QOS_BACKGROUND) };
++    }
+     loop {
+         TRIMMER.serve_one(trim);
+     }
+@@ -158,9 +168,25 @@ fn trim(asks: u32) {
+     let clock = LinuxClock::new();
+     let before = Resident::now();
+     let started = clock.now_mono();
++    #[cfg(target_env = "gnu")]
+     // SAFETY: `malloc_trim` takes no pointer of ours. glibc walks its own arenas, each under its
+     // lock, and hands back only pages no allocation holds.
+     let _ = unsafe { libc::malloc_trim(0) };
++    #[cfg(target_env = "ohos")]
++    {
++        unsafe extern "C" {
++            fn mallopt(param: i32, value: i32) -> i32;
++        }
++        const M_FLUSH_THREAD_CACHE: i32 = -1002;
++        const M_PURGE: i32 = -101;
++        const M_PURGE_ALL: i32 = -104;
++        // SAFETY: HarmonyOS musl/jemalloc ignores unknown params cleanly and purges dirty pages.
++        unsafe {
++            let _ = mallopt(M_FLUSH_THREAD_CACHE, 0);
++            let _ = mallopt(M_PURGE, 0);
++            let _ = mallopt(M_PURGE_ALL, 0);
++        }
++    }
+     let took = clock.now_mono().saturating_duration_since(started);
+     let after = Resident::now();
+     let returned = match (before, after) {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 68a0cfd..d553048 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1006,33 +1006,151 @@ fn synced(code: &'static str, written: u64, clock: &crate::os::OsClock, began: M
+     crate::answer::count_kind_by(SYNC_NS_CODE, u64::try_from(took).unwrap_or(u64::MAX));
+ }
+ 
+-/// An exact summary of each uniform page, kept under the same lock as the
+-/// words it describes. Never summarize live CPU/GPU memory in a second pass.
++/// Bounded per-buffer recycle pool of 4 KiB baseline pages (at most 32 KiB)
++/// so alternating uniform <-> non-uniform frames avoid allocator churn under lock.
++const SPARE_PAGE_CAP: usize = 8;
++
++/// One 4 KiB baseline page: uniform pages store only their repeated word,
++/// avoiding a 4 KiB heap allocation until non-uniform bytes appear.
++enum BasePage {
++    Uniform(u64),
++    Full(Box<[u64; WORDS]>),
++}
++
++impl BasePage {
++    /// Fallibly allocates a 4 KiB full baseline page without aborting on OOM.
++    fn try_alloc_words(words: &[u64; WORDS]) -> Option<Box<[u64; WORDS]>> {
++        let mut buf = Vec::new();
++        buf.try_reserve_exact(WORDS).ok()?;
++        buf.extend_from_slice(words);
++        buf.into_boxed_slice().try_into().ok()
++    }
++
++    /// Builds a page baseline from `CHUNK` readable bytes without forcing a
++    /// heap allocation when the page is uniform (e.g. zero-initialized slabs).
++    ///
++    /// # Safety
++    ///
++    /// `ptr` exposes `CHUNK` readable bytes.
++    unsafe fn from_raw(ptr: *const u8) -> Option<Self> {
++        // SAFETY: caller guarantees CHUNK >= 8 readable bytes.
++        let word = unsafe { ptr.cast::<u64>().read_unaligned() };
++        // SAFETY: caller guarantees CHUNK readable bytes.
++        if unsafe { matches_fill(ptr, word) } {
++            return Some(Self::Uniform(word));
++        }
++        let mut buf = Vec::new();
++        buf.try_reserve_exact(WORDS).ok()?;
++        buf.resize(WORDS, 0_u64);
++        // SAFETY: buf holds CHUNK writable bytes and ptr holds CHUNK readable bytes.
++        unsafe { std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr().cast::<u8>(), CHUNK) };
++        let boxed: Box<[u64; WORDS]> = buf.into_boxed_slice().try_into().ok()?;
++        Some(Self::Full(boxed))
++    }
++}
++
++/// Sparse per-page baseline kept under the same lock as sync operations.
+ struct Baseline {
+-    words: Box<[u64]>,
+-    fills: Vec<Option<u64>>,
++    pages: Vec<BasePage>,
++    spare: Vec<Box<[u64; WORDS]>>,
++    #[cfg(test)]
++    allocs: u64,
++    #[cfg(test)]
++    reuses: u64,
++    #[cfg(test)]
++    alloc_failures: u64,
++    #[cfg(test)]
++    fail_next_allocs: usize,
+ }
+ 
+ impl Baseline {
+-    fn new(words: Vec<u64>) -> Self {
+-        let mut fills = Vec::new();
+-        let pages = words.as_chunks::<WORDS>().0;
+-        if cfg!(target_env = "ohos") && !pages.is_empty()
+-            && std::env::var_os("MINE_PANEL_SNAPSHOT_ALL").is_none()
+-            && std::env::var_os("MINE_PANEL_COMPARE_ALL").is_none()
+-            && fills.try_reserve_exact(pages.len()).is_ok()
+-        {
+-            fills.extend(pages.iter().map(uniform_word));
+-            // Sparse isolated hits can interrupt two sequential streams more
+-            // often than they save traffic. Decide once per imported buffer.
+-            // Falling back only drops the hint, never any bytes to compare.
+-            if fills.len() >= 4 && fills.iter().flatten().count() < fills.len().div_ceil(2)
+-                && !fills.windows(2).any(|pair| pair[0].is_some() && pair[1].is_some())
++    fn empty() -> Self {
++        Self {
++            pages: Vec::new(),
++            spare: Vec::new(),
++            #[cfg(test)]
++            allocs: 0,
++            #[cfg(test)]
++            reuses: 0,
++            #[cfg(test)]
++            alloc_failures: 0,
++            #[cfg(test)]
++            fail_next_allocs: 0,
++        }
++    }
++
++    #[cfg(test)]
++    fn is_empty(&self) -> bool {
++        self.pages.is_empty()
++    }
++
++    /// Prepares the target `BasePage` for `words` before mutating copy/home.
++    /// Reuses a recycled page from `spare` first; falls back to fallible heap
++    /// allocation so OOM never aborts the process.
++    fn try_page_for(&mut self, words: &[u64; WORDS]) -> Option<BasePage> {
++        if let Some(word) = uniform_word(words) {
++            return Some(BasePage::Uniform(word));
++        }
++        if let Some(mut page) = self.spare.pop() {
++            *page = *words;
++            #[cfg(test)]
+             {
+-                fills = Vec::new();
++                self.reuses += 1;
+             }
++            return Some(BasePage::Full(page));
+         }
+-        Self { words: words.into_boxed_slice(), fills }
++        #[cfg(test)]
++        if self.fail_next_allocs > 0 {
++            self.fail_next_allocs -= 1;
++            self.alloc_failures += 1;
++            return None;
++        }
++        let Some(page) = BasePage::try_alloc_words(words) else {
++            #[cfg(test)]
++            {
++                self.alloc_failures += 1;
++            }
++            return None;
++        };
++        #[cfg(test)]
++        {
++            self.allocs += 1;
++        }
++        Some(BasePage::Full(page))
++    }
++
++    fn demote_to_uniform(&mut self, chunk: usize, word: u64) {
++        let prev = std::mem::replace(&mut self.pages[chunk], BasePage::Uniform(word));
++        if let BasePage::Full(page) = prev {
++            if self.spare.len() < SPARE_PAGE_CAP {
++                self.spare.push(page);
++            }
++        }
++    }
++
++    /// # Safety
++    ///
++    /// `ptr` exposes `chunks * CHUNK` readable bytes.
++    unsafe fn from_raw(ptr: *const u8, chunks: usize) -> Option<Self> {
++        let mut pages = Vec::new();
++        pages.try_reserve_exact(chunks).ok()?;
++        for c in 0..chunks {
++            // SAFETY: chunk c lies within chunks * CHUNK.
++            let page = unsafe { BasePage::from_raw(ptr.add(c * CHUNK)) }?;
++            pages.push(page);
++        }
++        Some(Self {
++            pages,
++            spare: Vec::new(),
++            #[cfg(test)]
++            allocs: 0,
++            #[cfg(test)]
++            reuses: 0,
++            #[cfg(test)]
++            alloc_failures: 0,
++            #[cfg(test)]
++            fail_next_allocs: 0,
++        })
+     }
+ }
+ 
+@@ -1131,25 +1249,21 @@ impl Copied {
+         if len == 0 || !len.is_multiple_of(CHUNK) || len > cap {
+             return None;
+         }
+-        let mut base = Vec::new();
+-        let words = match kind {
+-            Kind::Drops | Kind::Unchanging { .. } => 0,
+-            Kind::Merges => len / 8,
+-        };
+-        base.try_reserve_exact(words).ok()?;
+-        base.resize(words, 0_u64);
+-        // SAFETY: the pages' `len` bytes are readable, and the copy's `cap` bytes, then the
+-        // base's `words` words, are memory of the copy's own (the caller's).
++        // SAFETY: the pages' `len` bytes are readable, and the copy's `cap` bytes are
++        // memory of the copy's own (the caller's).
+         unsafe {
+             std::ptr::copy_nonoverlapping(home.as_ptr(), copy.as_ptr(), len);
+             copy.as_ptr().add(len).write_bytes(0, cap - len);
+-            let to = base.as_mut_ptr().cast::<u8>();
+-            std::ptr::copy_nonoverlapping(copy.as_ptr(), to, 8 * words);
+         }
++        let baseline = match kind {
++            Kind::Drops | Kind::Unchanging { .. } => Baseline::empty(),
++            // SAFETY: copy holds len readable bytes, a multiple of CHUNK.
++            Kind::Merges => unsafe { Baseline::from_raw(copy.as_ptr(), len / CHUNK) }?,
++        };
+         Some(Copied {
+             home,
+             copy,
+-            base: Mutex::new(Baseline::new(base)),
++            base: Mutex::new(baseline),
+             kind,
+             why: 0,
+             len,
+@@ -1175,28 +1289,57 @@ impl Copied {
+         let mut now = [0_u64; WORDS];
+         let mut written = 0;
+         let mut scanned = 0;
+-        let Baseline { words, fills } = &mut *base;
+-        let pages = words.as_chunks_mut::<WORDS>().0;
+         let mut matches = 0;
+         for chunk in chunks.flatten() {
+             scanned += CHUNK.to_u64();
+-            let was = &mut pages[chunk];
+-            let fill = fills.get_mut(chunk);
+             let at = chunk * CHUNK;
+             // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
+             let from = unsafe { self.home.as_ptr().add(at) };
+-            // SAFETY: same chunk as above, and the base lock protects both views.
+-            if !unsafe { read_changed(from, was, &mut now, fill, &mut matches) } {
+-                continue;
+-            }
+-            for (i, (now, was)) in now.iter().zip(was.iter_mut()).enumerate() {
+-                if now != was {
+-                    // SAFETY: the word lies in the copy's first bytes, the length of the pages,
+-                    // 8-aligned as the copy is.
+-                    let to = unsafe { self.copy.as_ptr().add(at + 8 * i) };
++            match &mut base.pages[chunk] {
++                BasePage::Uniform(word) => {
++                    let old = *word;
++                    // SAFETY: same chunk bounds; uniform page needs no baseline memory read.
++                    if unsafe { matches_fill(from, old) } {
++                        matches += 1;
++                        continue;
++                    }
+                     // SAFETY: as above.
+-                    written += unsafe { store(to, *now, *was, None) };
+-                    *was = *now;
++                    unsafe { read_chunk(from, &mut now) };
++                    if now.iter().all(|&w| w == old) {
++                        continue;
++                    }
++                    // Reserve/prepare the promoted baseline page fallibly BEFORE mutating `copy`.
++                    let next = base.try_page_for(&now);
++                    for (i, &w) in now.iter().enumerate() {
++                        if w != old {
++                            // SAFETY: the word lies in the copy's first bytes, 8-aligned.
++                            let to = unsafe { self.copy.as_ptr().add(at + 8 * i) };
++                            // SAFETY: as above.
++                            written += unsafe { store(to, w, old, None) };
++                        }
++                    }
++                    if let Some(next) = next {
++                        base.pages[chunk] = next;
++                    }
++                }
++                BasePage::Full(was) => {
++                    // SAFETY: same chunk as above, and the base lock protects both views.
++                    if !unsafe { read_changed_full(from, was, &mut now) } {
++                        continue;
++                    }
++                    for (i, (now, was)) in now.iter().zip(was.iter_mut()).enumerate() {
++                        if now != was {
++                            // SAFETY: the word lies in the copy's first bytes, the length of the pages,
++                            // 8-aligned as the copy is.
++                            let to = unsafe { self.copy.as_ptr().add(at + 8 * i) };
++                            // SAFETY: as above.
++                            written += unsafe { store(to, *now, *was, None) };
++                            *was = *now;
++                        }
++                    }
++                    if let Some(word) = uniform_word(was) {
++                        base.demote_to_uniform(chunk, word);
++                    }
+                 }
+             }
+         }
+@@ -1261,30 +1404,61 @@ impl Copied {
+         let (mut gpu, mut cpu) = ([0_u64; WORDS], [0_u64; WORDS]);
+         let mut written = 0;
+         let mut scanned = 0;
+-        let Baseline { words, fills } = &mut *base;
+-        let pages = words.as_chunks_mut::<WORDS>().0;
+         let mut matches = 0;
+         for chunk in chunks.flatten() {
+             scanned += CHUNK.to_u64();
+-            let was = &mut pages[chunk];
+-            let fill = fills.get_mut(chunk);
+             let at = chunk * CHUNK;
+             // SAFETY: the chunk lies in the copy's first bytes, the length of the pages.
+             let from = unsafe { self.copy.as_ptr().add(at) };
+-            // SAFETY: same chunk as above, and the base lock protects both views.
+-            if !unsafe { read_changed(from, was, &mut gpu, fill, &mut matches) } {
+-                continue;
+-            }
+-            // SAFETY: the chunk lies in the pages, mapped until the copy goes.
+-            unsafe { read_chunk(self.home.as_ptr().add(at), &mut cpu) };
+-            let words = gpu.iter().zip(cpu.iter()).zip(was.iter_mut());
+-            for (i, ((gpu, cpu), was)) in words.enumerate() {
+-                if gpu != was {
+-                    // SAFETY: the word lies in the pages, 8-aligned as they are.
+-                    let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
++            match &mut base.pages[chunk] {
++                BasePage::Uniform(word) => {
++                    let old = *word;
++                    // SAFETY: same chunk bounds; uniform page needs no baseline memory read.
++                    if unsafe { matches_fill(from, old) } {
++                        matches += 1;
++                        continue;
++                    }
+                     // SAFETY: as above.
+-                    written += unsafe { store(to, *gpu, *was, Some(*cpu)) };
+-                    *was = *gpu;
++                    unsafe { read_chunk(from, &mut gpu) };
++                    if gpu.iter().all(|&g| g == old) {
++                        continue;
++                    }
++                    // Reserve/prepare the promoted baseline page fallibly BEFORE mutating `home`.
++                    let next = base.try_page_for(&gpu);
++                    // SAFETY: the chunk lies in the pages, mapped until the copy goes.
++                    unsafe { read_chunk(self.home.as_ptr().add(at), &mut cpu) };
++                    for (i, (&g, &c)) in gpu.iter().zip(cpu.iter()).enumerate() {
++                        if g != old {
++                            // SAFETY: the word lies in the pages, 8-aligned as they are.
++                            let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
++                            // SAFETY: as above.
++                            written += unsafe { store(to, g, old, Some(c)) };
++                        }
++                    }
++                    if let Some(next) = next {
++                        base.pages[chunk] = next;
++                    }
++                }
++                BasePage::Full(was) => {
++                    // SAFETY: same chunk as above, and the base lock protects both views.
++                    if !unsafe { read_changed_full(from, was, &mut gpu) } {
++                        continue;
++                    }
++                    // SAFETY: the chunk lies in the pages, mapped until the copy goes.
++                    unsafe { read_chunk(self.home.as_ptr().add(at), &mut cpu) };
++                    let words = gpu.iter().zip(cpu.iter()).zip(was.iter_mut());
++                    for (i, ((gpu, cpu), was)) in words.enumerate() {
++                        if gpu != was {
++                            // SAFETY: the word lies in the pages, 8-aligned as they are.
++                            let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
++                            // SAFETY: as above.
++                            written += unsafe { store(to, *gpu, *was, Some(*cpu)) };
++                            *was = *gpu;
++                        }
++                    }
++                    if let Some(word) = uniform_word(was) {
++                        base.demote_to_uniform(chunk, word);
++                    }
+                 }
+             }
+         }
+@@ -1323,6 +1497,39 @@ unsafe fn read_chunk(from: *const u8, into: &mut [u64; WORDS]) {
+     unsafe { std::ptr::copy_nonoverlapping(from, into.as_mut_ptr().cast::<u8>(), CHUNK) };
+ }
+ 
++/// Four-lane NEON comparison of a live 4 KiB page against a locked baseline.
++///
++/// # Safety
++///
++/// `from` exposes `CHUNK` readable bytes.
++#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
++#[inline]
++unsafe fn neon_page_matches(from: *const u8, base: &[u64; WORDS]) -> bool {
++    use std::arch::aarch64::*;
++    const { assert!(CHUNK % 1024 == 0 && WORDS * 8 == CHUNK) };
++    let base_bytes = base.as_ptr().cast::<u8>();
++    // SAFETY: vld1q_u8 accepts unaligned addresses and each offset stays inside CHUNK.
++    unsafe {
++        for group in 0..CHUNK / 1024 {
++            let mut lanes = [vdupq_n_u8(0); 4];
++            for block in 0..16 {
++                for (lane, delta) in lanes.iter_mut().enumerate() {
++                    let offset = group * 1024 + block * 64 + lane * 16;
++                    let live = vld1q_u8(from.add(offset));
++                    let expected = vld1q_u8(base_bytes.add(offset));
++                    *delta = vorrq_u8(*delta, veorq_u8(live, expected));
++                }
++            }
++            let left = vorrq_u8(lanes[0], lanes[1]);
++            let right = vorrq_u8(lanes[2], lanes[3]);
++            if vmaxvq_u8(vorrq_u8(left, right)) != 0 {
++                return false;
++            }
++        }
++    }
++    true
++}
++
+ /// Compare every word without materializing unchanged pages. Use raw
+ /// unaligned loads: home may have arbitrary alignment and may be updated
+ /// independently. No borrow of shared bytes survives this check.
+@@ -1333,20 +1540,28 @@ unsafe fn read_chunk(from: *const u8, into: &mut [u64; WORDS]) {
+ #[cfg(target_env = "ohos")]
+ #[inline]
+ unsafe fn page_matches(from: *const u8, base: &[u64; WORDS]) -> bool {
+-    // An OR reduction of the XORs preserves every difference, including
+-    // repeated identical changes. Stop between 1 KiB groups on dirty pages.
+-    for (part, words) in base.chunks_exact(128).enumerate() {
+-        let mut delta = 0u64;
+-        for (i, &word) in words.iter().enumerate() {
+-            // SAFETY: each word lies entirely in the current chunk.
+-            let ptr = unsafe { from.add((part * 128 + i) * 8) };
+-            delta |= word ^ unsafe { ptr.cast::<u64>().read_unaligned() };
+-        }
+-        if delta != 0 {
+-            return false;
++    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
++    {
++        // SAFETY: same bounds as scalar fallback.
++        return unsafe { neon_page_matches(from, base) };
++    }
++    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
++    {
++        // An OR reduction of the XORs preserves every difference, including
++        // repeated identical changes. Stop between 1 KiB groups on dirty pages.
++        for (part, words) in base.chunks_exact(128).enumerate() {
++            let mut delta = 0u64;
++            for (i, &word) in words.iter().enumerate() {
++                // SAFETY: each word lies entirely in the current chunk.
++                let ptr = unsafe { from.add((part * 128 + i) * 8) };
++                delta |= word ^ unsafe { ptr.cast::<u64>().read_unaligned() };
++            }
++            if delta != 0 {
++                return false;
++            }
+         }
++        true
+     }
+-    true
+ }
+ 
+ /// Compare four independent lanes before folding. LLVM otherwise expands
+@@ -1422,39 +1637,23 @@ unsafe fn scalar_matches_fill(from: *const u8, word: u64) -> bool {
+ ///
+ /// `from` exposes CHUNK readable bytes.
+ #[inline]
+-unsafe fn read_changed(
++unsafe fn read_changed_full(
+     from: *const u8,
+     base: &[u64; WORDS],
+     into: &mut [u64; WORDS],
+-    fill: Option<&mut Option<u64>>,
+-    matches: &mut usize,
+ ) -> bool {
+     #[cfg(target_env = "ohos")]
+     {
+         static COMPARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+         let compare = *COMPARE.get_or_init(|| std::env::var_os("MINE_PANEL_SNAPSHOT_ALL").is_none());
+         // SAFETY: same bounds as read_chunk. The caller holds the base lock.
+-        if let Some(&Some(word)) = fill.as_deref() {
+-            // SAFETY: a comparison reads at most CHUNK bytes.
+-            if unsafe { matches_fill(from, word) } {
+-                *matches += 1;
+-                return false;
+-            }
+-        } else if compare && unsafe { page_matches(from, base) } {
++        if compare && unsafe { page_matches(from, base) } {
+             return false;
+         }
+     }
+     // SAFETY: forwarded from caller.
+     unsafe { read_chunk(from, into) };
+-    if into == base {
+-        return false;
+-    }
+-    // Both merge loops adopt this snapshot into the base, even for
+-    // conflicting CPU writes. No other thread can observe either yet.
+-    if let Some(slot) = fill {
+-        *slot = uniform_word(into);
+-    }
+-    true
++    into != base
+ }
+ 
+ /// The GPU can only replace a byte that the CPU has left unchanged.
+@@ -1803,7 +2002,7 @@ mod tests {
+         // SAFETY: the pages live until the test's end, past the copy.
+         let mut copied = unsafe { copy_of(home, len, Kind::Drops) }.expect("a copy");
+         assert!(copied.kind.drops());
+-        assert!(copied.base.lock().words.is_empty(), "no base");
++        assert!(copied.base.lock().is_empty(), "no base");
+         copied.why = 5;
+         let copied = Arc::new(copied);
+ 
+@@ -1951,6 +2150,130 @@ mod tests {
+         assert_eq!(word[0], u64::from_ne_bytes(kept));
+     }
+ 
++    #[test]
++    fn sparse_baseline_keeps_uniform_pages_unallocated_and_demotes_clean_zeros() {
++        let mut backing = chunks(2);
++        let home = NonNull::new(backing.as_mut_ptr().cast::<u8>()).unwrap();
++        let len = 2 * CHUNK;
++        // SAFETY: backing belongs to this test and stays live past copied.
++        let copied = unsafe { copy_of(home, len, Kind::Merges) }.expect("a copy");
++        {
++            let base = copied.base.lock();
++            assert_eq!(base.pages.len(), 2);
++            assert!(matches!(base.pages[0], BasePage::Uniform(0)));
++            assert!(matches!(base.pages[1], BasePage::Uniform(0)));
++        }
++        // Mutate one byte in chunk 0 -> promotes chunk 0 to Full, chunk 1 stays Uniform(0).
++        // SAFETY: offset 24 lies inside chunk 0.
++        unsafe { home.as_ptr().add(24).write(0x5a) };
++        let (written, scanned) = copied.copy_in(std::iter::once(0..2));
++        assert_eq!(written, 1);
++        assert_eq!(scanned, (2 * CHUNK) as u64);
++        {
++            let base = copied.base.lock();
++            assert!(matches!(base.pages[0], BasePage::Full(_)));
++            assert!(matches!(base.pages[1], BasePage::Uniform(0)));
++        }
++        // Restore chunk 0 back to zero -> demotes back to Uniform(0) and drops the 4 KiB Box.
++        // SAFETY: offset 24 lies inside chunk 0.
++        unsafe { home.as_ptr().add(24).write(0) };
++        let (written, _) = copied.copy_in(std::iter::once(0..1));
++        assert_eq!(written, 1);
++        {
++            let base = copied.base.lock();
++            assert!(matches!(base.pages[0], BasePage::Uniform(0)));
++        }
++        // GPU writes into chunk 1 copy -> merge_back updates home and promotes chunk 1.
++        // SAFETY: offset CHUNK + 16 lies inside chunk 1.
++        unsafe { copied.copy.as_ptr().add(CHUNK + 16).write(0x7c) };
++        let (written, _) = copied.merge_back(std::iter::once(0..2));
++        assert_eq!(written, 1);
++        assert_eq!(bytes(home, len)[CHUNK + 16], 0x7c);
++        assert!(matches!(copied.base.lock().pages[1], BasePage::Full(_)));
++    }
++
++    #[test]
++    fn sparse_baseline_reuses_spare_pages_across_uniform_and_gradient_alternation() {
++        let mut backing = chunks(4);
++        let home = NonNull::new(backing.as_mut_ptr().cast::<u8>()).unwrap();
++        let len = 4 * CHUNK;
++        // SAFETY: backing lives past copied.
++        let copied = unsafe { copy_of(home, len, Kind::Merges) }.expect("a copy");
++
++        for round in 0..4u8 {
++            // Paint non-uniform gradient across all 4 pages.
++            for i in 0..len {
++                // SAFETY: i < len.
++                unsafe { home.as_ptr().add(i).write(((i + round as usize) & 0xff) as u8) };
++            }
++            let (written, _) = copied.copy_in(std::iter::once(0..4));
++            assert!(written > 0);
++            assert_eq!(bytes(copied.copy, len), bytes(home, len));
++
++            // Clear all 4 pages back to a uniform fill -> demotes into spare pool.
++            let fill = round.wrapping_mul(0x11);
++            // SAFETY: len bytes inside backing.
++            unsafe { std::ptr::write_bytes(home.as_ptr(), fill, len) };
++            copied.copy_in(std::iter::once(0..4));
++            assert_eq!(bytes(copied.copy, len), vec![fill; len]);
++            let base = copied.base.lock();
++            assert!(base.pages.iter().all(|p| matches!(p, BasePage::Uniform(_))));
++            assert_eq!(base.spare.len(), 4);
++        }
++
++        // Only the very first gradient round allocated 4 pages; later rounds recycled from spare.
++        let base = copied.base.lock();
++        assert_eq!(base.allocs, 4);
++        assert_eq!(base.reuses, 12);
++        assert_eq!(base.alloc_failures, 0);
++    }
++
++    #[test]
++    fn sparse_baseline_handles_oom_fault_injection_and_recovers() {
++        let mut backing = chunks(2);
++        let home = NonNull::new(backing.as_mut_ptr().cast::<u8>()).unwrap();
++        let len = 2 * CHUNK;
++        // SAFETY: backing lives past copied.
++        let copied = unsafe { copy_of(home, len, Kind::Merges) }.expect("a copy");
++
++        // Inject OOM during copy_in promotion of chunk 0 and merge_back promotion of chunk 1.
++        copied.base.lock().fail_next_allocs = 2;
++
++        // CPU writes non-uniform bytes in chunk 0.
++        // SAFETY: offsets inside chunk 0.
++        unsafe {
++            home.as_ptr().add(8).write(0x33);
++            home.as_ptr().add(16).write(0x44);
++        }
++        let (written, _) = copied.copy_in(std::iter::once(0..1));
++        assert_eq!(written, 2);
++        assert_eq!(bytes(copied.copy, len)[8], 0x33);
++        assert_eq!(bytes(copied.copy, len)[16], 0x44);
++        assert!(matches!(copied.base.lock().pages[0], BasePage::Uniform(0)));
++
++        // GPU writes non-uniform bytes in chunk 1 while CPU edits another byte in chunk 1.
++        // SAFETY: offsets inside chunk 1.
++        unsafe {
++            copied.copy.as_ptr().add(CHUNK + 8).write(0x77);
++            home.as_ptr().add(CHUNK + 24).write(0x99);
++        }
++        let (written, _) = copied.merge_back(std::iter::once(1..2));
++        assert_eq!(written, 1);
++        assert_eq!(bytes(home, len)[CHUNK + 8], 0x77);
++        assert_eq!(bytes(home, len)[CHUNK + 24], 0x99);
++        assert!(matches!(copied.base.lock().pages[1], BasePage::Uniform(0)));
++        assert_eq!(copied.base.lock().alloc_failures, 2);
++
++        // Once OOM clears, subsequent sync cleanly promotes both pages to Full with exact data.
++        copied.copy_in(std::iter::once(0..2));
++        assert_eq!(bytes(copied.copy, len)[8], 0x33);
++        assert_eq!(bytes(copied.copy, len)[CHUNK + 8], 0x77);
++        assert_eq!(bytes(copied.copy, len)[CHUNK + 24], 0x99);
++        let base = copied.base.lock();
++        assert!(matches!(base.pages[0], BasePage::Full(_)));
++        assert!(matches!(base.pages[1], BasePage::Full(_)));
++    }
++
+     /// A length of no whole number of chunks takes no copy, and nor does one past the memory.
+     #[test]
+     fn a_copy_is_of_whole_chunks() {
+@@ -1985,7 +2308,7 @@ mod tests {
+         // SAFETY: the pages live until the test's end, past the copy.
+         let copied = Arc::new(unsafe { copy_of(home, len, kind) }.expect("a copy"));
+         assert!(copied.kind.drops());
+-        assert!(copied.base.lock().words.is_empty(), "no base");
++        assert!(copied.base.lock().is_empty(), "no base");
+         assert_eq!(bytes(copied.copy, len), vec![0x11; len]);
+ 
+         // A process that said the pages would not change writes 3 bytes of them; the GPU, a word
+diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+index cef35dc..07daaa6 100644
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -296,6 +296,17 @@ pub(crate) fn open(window: &Arc<Window>) {
+ /// presenter go, and with it the swapchain and the surface, and only then its reference to
+ /// `native`, so the surface always goes before the window under it.
+ fn run(window: &Window, native: NativeWindow) {
++    #[cfg(target_env = "ohos")]
++    if std::env::var_os("MINE_PANEL_QUEUE_QOS").as_deref() != Some(std::ffi::OsStr::new("0")) {
++        #[link(name = "qos")]
++        unsafe extern "C" {
++            fn OH_QoS_SetThreadQoS(level: i32) -> i32;
++        }
++        const QOS_USER_INTERACTIVE: i32 = 5;
++        // SAFETY: operates on this dedicated window presentation thread.
++        let set = unsafe { OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE) };
++        log::info!("OHOS panel window QoS set={set}");
++    }
+     let surface = window.surface();
+     let mut presenting = Presenting::new(window.port());
+     let mut retry = false;
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index e46c9a0..7157c6f 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -465,7 +465,16 @@ fn deferred_budget(features: u64, own_memory: u64) -> u64 {
+ /// writes them back (job m3-max-64350).
+ fn cache_budget(own_memory: u64, unified: bool) -> u64 {
+     if unified {
+-        own_memory / 2
++        #[cfg(target_env = "ohos")]
++        {
++            const MIN_BUDGET: u64 = 512 << 20;
++            const MAX_BUDGET: u64 = 1536 << 20;
++            (own_memory / 16).clamp(MIN_BUDGET, MAX_BUDGET).min(own_memory / 2)
++        }
++        #[cfg(not(target_env = "ohos"))]
++        {
++            own_memory / 2
++        }
+     } else {
+         own_memory / 3 * 2
+     }
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 026af6f..29f4e7c 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -447,6 +447,18 @@ impl CompilePool {
+                 .name(format!("{THREAD_PREFIX}{i}"))
+                 .spawn(move || {
+                     reims_vgpu_vulkan::pacing::name_this_thread();
++                    #[cfg(target_env = "ohos")]
++                    if std::env::var_os("MINE_PANEL_QUEUE_QOS").as_deref()
++                        != Some(std::ffi::OsStr::new("0"))
++                    {
++                        #[link(name = "qos")]
++                        unsafe extern "C" {
++                            fn OH_QoS_SetThreadQoS(level: i32) -> i32;
++                        }
++                        const QOS_UTILITY: i32 = 1;
++                        // SAFETY: lowers background compile worker below interactive render threads.
++                        let _ = unsafe { OH_QoS_SetThreadQoS(QOS_UTILITY) };
++                    }
+                     while let Some(queued) = next_compile(&shared) {
+                         #[cfg(test)]
+                         gate.pass();
+@@ -686,7 +698,17 @@ fn run(shared: &Shared, queued: Queued) {
+     shared.state.lock().ended(of.context(), of.kind);
+     // Wake waiters (pre-pass limit or snapshot quiesce wait_idle).
+     shared.waiting.notify_all();
+-    reims_vgpu_vulkan::os::make_ended(ended.saturating_duration_since(started));
++    let compile_took = ended.saturating_duration_since(started);
++    #[cfg(target_env = "ohos")]
++    if compile_took >= Duration::from_millis(250) {
++        unsafe extern "C" {
++            fn mallopt(param: i32, value: i32) -> i32;
++        }
++        const M_FLUSH_THREAD_CACHE: i32 = -1002;
++        // SAFETY: flushes this compile worker's jemalloc tcache after a heavy lowering/compile.
++        let _ = unsafe { mallopt(M_FLUSH_THREAD_CACHE, 0) };
++    }
++    reims_vgpu_vulkan::os::make_ended(compile_took);
+ }
+ 
+ /// A gate the tests shut to hold every compile.
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index d63aab1..61942a7 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -2505,7 +2505,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     cfg!(target_env = "ohos") && ops.len() < DEAL_MIN_BYTES
+                         && self.deal_min_bytes() == DEAL_MIN_BYTES
+                         && *SHORT.get_or_init(|| std::env::var_os("MINE_PANEL_SHORT_WHOLE").as_deref()
+-                            == Some(std::ffi::OsStr::new("1")))
++                            != Some(std::ffi::OsStr::new("0")))
+                 },
+                 events: waits_at_begin,
+                 rate: Arc::clone(&rate),

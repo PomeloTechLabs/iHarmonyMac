@@ -4,6 +4,7 @@ import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import process from '@ohos.process';
 import { hiAppEvent, hidebug, hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
+import { sessionBrightness } from '../runtime/SessionBrightness';
 import { isPanelMode, MacRuntimeManager } from '../runtime/MacRuntimeManager';
 import { reportMemoryLevel } from 'libiharmony.so';
 import { MacJournal } from '../runtime/MacJournal';
@@ -184,6 +185,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(stage: window.WindowStage): void {
+    sessionBrightness.bind(stage);
     stage.loadContent('pages/Index', (err) => {
       if (err && err.code) {
         hilog.error(0x1200, 'IHarmony', 'loadContent failed code=%{public}d', err.code);
@@ -200,17 +202,22 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    sessionBrightness.setForeground(true);
+    AppStorage.setOrCreate('macHostForeground', true);
     MacJournal.event('foreground');
     hilog.info(0x1200, 'IHarmony', 'macOS host lifecycle foreground');
   }
 
   onBackground(): void {
+    sessionBrightness.setForeground(false);
+    AppStorage.setOrCreate('macHostForeground', false);
     MacJournal.event('background');
     MacJournal.flush();
     hilog.info(0x1200, 'IHarmony', 'macOS host lifecycle background');
   }
 
   onWindowStageDestroy(): void {
+    sessionBrightness.bind();
     hilog.info(0x1200, 'IHarmony', 'macOS host lifecycle stage destroyed');
   }
 

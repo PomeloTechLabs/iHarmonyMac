@@ -1,0 +1,283 @@
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 3c9492e..aebcbe7 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -252,7 +252,20 @@ const BLEND: u32 = 32;
+ const BIAS: u32 = 64;
+ const STENCIL: u32 = 128;
+ const LOCATIONS: u32 = 256;
+-const ALL: u32 = 511;
++// A viewport also clips the scissor. A scissor alone never changes the viewport.
++const SCISSOR: u32 = 512;
++const ALL: u32 = VIEWPORT | SCISSOR | CULL | FRONT | DEPTH | REFERENCE | BLEND | BIAS | STENCIL | LOCATIONS;
++
++// Keep signed zero distinct for depth folding and the Vulkan viewport transform.
++#[inline]
++fn same_viewport(a: &Viewport, b: &Viewport) -> bool {
++    a.origin_x.to_bits() == b.origin_x.to_bits()
++        && a.origin_y.to_bits() == b.origin_y.to_bits()
++        && a.width.to_bits() == b.width.to_bits()
++        && a.height.to_bits() == b.height.to_bits()
++        && a.znear.to_bits() == b.znear.to_bits()
++        && a.zfar.to_bits() == b.zfar.to_bits()
++}
+ 
+ /// An image the pass moved whole to the feedback layout, which its second barrier moves home.
+ struct Moved {
+@@ -1989,6 +2002,9 @@ impl RenderCommandEncoder {
+     /// render area.
+     pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), Error> {
+         let v = self.checked(viewport)?;
++        if self.viewport_count == 1 && same_viewport(&self.viewports[0], &v) {
++            return Ok(());
++        }
+         self.viewports[0] = v;
+         self.viewports_set(1);
+         Ok(())
+@@ -2090,21 +2106,28 @@ impl RenderCommandEncoder {
+     /// which Metal's validation stops, is cut to it, as plain Metal cuts it; the pass's load and
+     /// store reach past it to 32-pixel rounding (`RenderPassDescriptor::render_target_width`).
+     pub fn set_scissor_rect(&mut self, rect: ScissorRect) {
+-        self.scissors[0] = self.cut(rect);
+-        self.scissor_count = 1;
+-        self.dirty |= VIEWPORT;
++        let cut = self.cut(rect);
++        if self.scissor_count != 1 || self.scissors[0] != cut {
++            self.scissors[0] = cut;
++            self.scissor_count = 1;
++            self.dirty |= SCISSOR;
++        }
+     }
+ 
+     /// `setCullMode:`. Metal's default culls nothing.
+     pub fn set_cull_mode(&mut self, mode: CullMode) {
+-        self.cull_mode = mode;
+-        self.dirty |= CULL;
++        if self.cull_mode != mode {
++            self.cull_mode = mode;
++            self.dirty |= CULL;
++        }
+     }
+ 
+     /// `setFrontFacingWinding:`. Metal's default is clockwise.
+     pub fn set_front_facing_winding(&mut self, winding: Winding) {
+-        self.winding = winding;
+-        self.dirty |= FRONT;
++        if self.winding != winding {
++            self.winding = winding;
++            self.dirty |= FRONT;
++        }
+     }
+ 
+     /// `setDepthStencilState:`; `None` sets Metal's default state again, which tests nothing. A
+@@ -2141,14 +2164,20 @@ impl RenderCommandEncoder {
+ 
+     /// `setStencilFrontReferenceValue:backReferenceValue:`, each saturated to 255.
+     pub fn set_stencil_front_back_reference_value(&mut self, front: u32, back: u32) {
+-        self.stencil_reference = [front.min(255), back.min(255)];
+-        self.dirty |= REFERENCE;
++        let reference = [front.min(255), back.min(255)];
++        if self.stencil_reference != reference {
++            self.stencil_reference = reference;
++            self.dirty |= REFERENCE;
++        }
+     }
+ 
+     /// `setBlendColorRed:green:blue:alpha:`. Metal's default is zero.
+     pub fn set_blend_color(&mut self, red: f32, green: f32, blue: f32, alpha: f32) {
+-        self.blend_color = [red, green, blue, alpha];
+-        self.dirty |= BLEND;
++        let color = [red, green, blue, alpha];
++        if self.blend_color.map(f32::to_bits) != color.map(f32::to_bits) {
++            self.blend_color = color;
++            self.dirty |= BLEND;
++        }
+     }
+ 
+     /// `setAlphaTestReferenceValue:` (Apple SPI, of OpenGL on Metal): the reference a state with
+@@ -2408,8 +2437,12 @@ impl RenderCommandEncoder {
+         for (at, viewport) in checked.iter_mut().zip(viewports) {
+             *at = self.checked(*viewport)?;
+         }
+-        self.viewports = checked;
+-        self.viewports_set(viewports.len());
++        if self.viewport_count != viewports.len()
++            || !checked[..viewports.len()].iter().zip(&self.viewports).all(|(a, b)| same_viewport(a, b))
++        {
++            self.viewports = checked;
++            self.viewports_set(viewports.len());
++        }
+         Ok(())
+     }
+ 
+@@ -2424,11 +2457,16 @@ impl RenderCommandEncoder {
+                 kind: DrawKind::Viewports,
+             }));
+         }
++        let mut changed = self.scissor_count != rects.len();
+         for (at, rect) in rects.iter().enumerate() {
+-            self.scissors[at] = self.cut(*rect);
++            let cut = self.cut(*rect);
++            changed |= self.scissors[at] != cut;
++            self.scissors[at] = cut;
+         }
+         self.scissor_count = rects.len();
+-        self.dirty |= VIEWPORT;
++        if changed {
++            self.dirty |= SCISSOR;
++        }
+         Ok(())
+     }
+ 
+@@ -5024,7 +5062,7 @@ impl RenderCommandEncoder {
+                     device.cmd_set_viewport(command, 0, &viewports[..count]);
+                 }
+             }
+-            if dirty & VIEWPORT != 0 || hidden != self.hidden {
++            if dirty & (VIEWPORT | SCISSOR) != 0 || hidden != self.hidden {
+                 let mut scissors = [vk::Rect2D::default(); MAX_VIEWPORTS];
+                 if !hidden {
+                     for (at, scissor) in scissors[..count].iter_mut().enumerate() {
+@@ -5319,6 +5357,17 @@ impl RenderCommandEncoder {
+     }
+ }
+ 
++/// One Vulkan command suffices for equal values on both faces. When recording deltas
++/// their old values must agree too, so testing the front never misses a back-only change.
++#[inline]
++fn stencil_faces(same: bool) -> &'static [vk::StencilFaceFlags] {
++    if same {
++        &[vk::StencilFaceFlags::FRONT_AND_BACK]
++    } else {
++        &[vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK]
++    }
++}
++
+ /// Records the fields of `tests` that differ from `was`, the tests last recorded (every field
+ /// where none were), of its depth part and of its stencil part where `parts` says so.
+ ///
+@@ -5333,7 +5382,6 @@ unsafe fn record_tests(
+     (depth, stencil): (bool, bool),
+     dynamic_state: bool,
+ ) {
+-    let both = [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK];
+     // SAFETY: by the caller.
+     unsafe {
+         if dynamic_state && depth {
+@@ -5351,7 +5399,8 @@ unsafe fn record_tests(
+             if dynamic_state && was.is_none_or(|w| w.stencil != t.stencil) {
+                 device.cmd_set_stencil_test_enable(command, t.stencil);
+             }
+-            for (at, face) in both.iter().enumerate() {
++            let same = t.faces[0] == t.faces[1] && was.is_none_or(|w| w.faces[0] == w.faces[1]);
++            for (at, face) in stencil_faces(same).iter().enumerate() {
+                 let f = &t.faces[at];
+                 let old = was.map(|w| w.faces[at]);
+                 let ops = |f: &Face| (f.fail, f.pass, f.depth_fail, f.compare);
+@@ -5382,8 +5431,8 @@ unsafe fn record_tests(
+ ///
+ /// As [`record_tests`].
+ unsafe fn record_reference(device: &ash::Device, command: vk::CommandBuffer, reference: [u32; 2]) {
+-    let both = [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK];
+-    for (face, reference) in both.iter().zip(reference) {
++    let faces = stencil_faces(reference[0] == reference[1]);
++    for (face, reference) in faces.iter().zip(reference) {
+         // SAFETY: by the caller.
+         unsafe { device.cmd_set_stencil_reference(command, *face, reference) };
+     }
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index fb51d8a..25d6eef 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -2470,6 +2470,91 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// The first draw must set every required state even when Metal's defaults were
++    /// explicitly repeated. Then draw four stripes while changing the back mask only,
++    /// switching winding, and finally restoring both faces to the same state.
++    #[test]
++    fn every_device_deduplicates_dynamic_state_across_two_sided_stencil_draws() {
++        let Some(library) = examples() else {
++            return;
++        };
++        let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        d.stencil_format = Some(PixelFormat::Stencil8);
++        each_device("draw_dynamic_dedup", |name, _, device| {
++            let pipeline = state(name, &device, &d);
++            let mut buffers = Buffers::new(&device);
++            let (positions, colors) = vertices(&device, &mut buffers);
++            let color = target(&device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET);
++            let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
++            let mut replace = DepthStencilDescriptor::default();
++            replace.front_face_stencil.depth_stencil_pass_operation = StencilOperation::Replace;
++            replace.back_face_stencil.depth_stencil_pass_operation = StencilOperation::Replace;
++            let both = device.new_depth_stencil_state(&replace);
++            replace.back_face_stencil.write_mask = 0x0f;
++            let split = device.new_depth_stencil_state(&replace);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let cb = queue.command_buffer().expect("a command buffer");
++            let mut encoder = cb.render_command_encoder(&pass(&color, Some(&stencil))).unwrap();
++            let full = super::viewport(0.0, 0.0, f64::from(SIDE), f64::from(SIDE));
++            let stripe = |x| ScissorRect { x, y: 0, width: 2, height: u64::from(SIDE) };
++            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++            draw(encoder.set_render_pipeline_state(&pipeline));
++            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++            let initial = encoder.unrecorded();
++            assert_ne!(initial, 0);
++            draw(encoder.set_viewport(full));
++            encoder.set_cull_mode(CullMode::None);
++            encoder.set_front_facing_winding(crate::Winding::Clockwise);
++            encoder.set_blend_color(0.0, 0.0, 0.0, 0.0);
++            encoder.set_stencil_reference_value(0);
++            assert_eq!(encoder.unrecorded(), initial);
++            draw(encoder.set_depth_stencil_state(Some(&both)));
++            encoder.set_stencil_reference_value(255);
++            encoder.set_scissor_rect(stripe(0));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++
++            draw(encoder.set_viewports(&[full]));
++            draw(encoder.set_scissor_rects(&[ScissorRect { height: 80, ..stripe(0) }]));
++            draw(encoder.set_depth_stencil_state(Some(&both)));
++            encoder.set_stencil_front_back_reference_value(256, 511);
++            encoder.set_blend_color(0.0, 0.0, 0.0, 0.0);
++            encoder.set_cull_mode(CullMode::None);
++            encoder.set_front_facing_winding(crate::Winding::Clockwise);
++            assert_eq!(encoder.unrecorded(), 0, "{name}: repeated effective state");
++            encoder.set_scissor_rect(stripe(2));
++            let scissor = encoder.unrecorded();
++            assert_eq!(scissor.count_ones(), 1);
++            encoder.set_scissor_rect(stripe(2));
++            assert_eq!(encoder.unrecorded(), scissor, "{name}: change stays pending");
++            draw(encoder.set_depth_stencil_state(Some(&split)));
++            encoder.set_stencil_front_back_reference_value(0x17, 0x32);
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++
++            encoder.set_stencil_front_back_reference_value(0x17, 0x32);
++            assert_eq!(encoder.unrecorded(), 0, "{name}: repeated asymmetric reference");
++            encoder.set_front_facing_winding(crate::Winding::CounterClockwise);
++            draw(encoder.set_scissor_rects(&[stripe(4)]));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++
++            encoder.set_front_facing_winding(crate::Winding::Clockwise);
++            encoder.set_stencil_reference_value(255);
++            draw(encoder.set_depth_stencil_state(Some(&both)));
++            encoder.set_scissor_rect(stripe(6));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++            draw(encoder.set_viewport(super::viewport(0.0, 0.0, 4.0, 8.0)));
++            assert_ne!(encoder.unrecorded(), 0);
++            assert_eq!(encoder.unrecorded() & scissor, 0, "{name}: separate viewport bit");
++            encoder.end_encoding();
++            run(name, &cb);
++            assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}: coverage");
++            if stencil.unit().is_some() {
++                let want = [255, 255, 2, 2, 0x17, 0x17, 255, 255].repeat(SIDE as usize);
++                assert_eq!(read(&stencil, 1), want, "{name}: front/back transitions");
++            }
++        });
++    }
++
+     /// The user-space instructions a draw retires on the encoding thread: on the draw path with no
+     /// depth attachment (Metal's default depth-stencil state), under a depth test set once, under
+     /// one whose state and bias are set again unchanged every draw, and under one whose state and

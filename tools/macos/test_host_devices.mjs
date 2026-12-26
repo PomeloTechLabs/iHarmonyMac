@@ -1,0 +1,159 @@
+// Run the production ArkTS methods against in-memory HarmonyOS providers.
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+
+const source = name => readFileSync(new URL('../../harmony/entry/src/main/ets/runtime/' + name + '.ets',
+  import.meta.url), 'utf8')
+const values = new Map(), reports = []
+const AppStorage = { get: k => values.get(k), setOrCreate: (k, v) => values.set(k, v) }
+const testCode = source('MacHostDevices')
+const create = new Function('batteryInfo', 'wifiManager', 'access', 'audio', 'canIUse', 'taskpool',
+  'AppStorage', 'Date', 'reportHostDevices',
+  stripTypeScriptTypes(testCode.slice(testCode.indexOf('function sampleDevices()')).replace('export class', 'class')) +
+  '\nreturn MacHostDevices')
+let now = 100, supported = true, route = 3, bluetooth = 5
+const battery = {
+  isBatteryPresent: true, batterySOC: 0, pluggedType: 1, chargingStatus: 1,
+  BatteryPluggedType: { NONE: 0, WIRELESS: 3 }, BatteryChargeState: { ENABLE: 1, FULL: 3 }
+}
+const wifi = { isWifiActive() { return true } }
+const access = {
+  BluetoothState: { STATE_OFF: 0, STATE_ON: 2, STATE_BLE_ON: 5, STATE_TURNING_ON: 1 },
+  getState: () => bluetooth
+}
+const audio = {
+  StreamUsage: { STREAM_USAGE_MOVIE: 10 },
+  DeviceType: { SPEAKER: 1, WIRED_HEADSET: 2, BLUETOOTH_A2DP: 3, USB_DEVICE: 4, HDMI: 5, EARPIECE: 6, INVALID: 0,
+    NEARLINK: 8, HEARING_AID: 9, REMOTE_CAST: 10, LINE_DIGITAL: 11 },
+  getAudioManager: () => ({ getRoutingManager: () => ({
+    getPreferredOutputDeviceForRendererInfoSync(info) {
+      assert.deepEqual(info, { usage: 10, rendererFlags: 0 })
+      return route === -1 ? [] : [{ deviceType: route }]
+    }
+  }) })
+}
+const taskpool = { execute: async fn => fn() }
+const manager = create(battery, wifi, access, audio, () => supported, taskpool, AppStorage,
+  { now: () => now }, (...args) => reports.push(args))
+values.set('macHostBearer', 1)
+values.set('macHostWifiUnit', 1)
+await manager.refresh()
+assert.deepEqual(reports.at(-1), [0, 3, 1, 2, 1, 3, 1])
+assert.equal(values.get('macHostPower'), '0% · 充电中')
+assert.equal(values.get('macHostAudio'), '蓝牙音频')
+assert.equal(values.get('macHostBluetooth'), '仅低功耗蓝牙')
+now += 4900
+await manager.refresh()
+assert.equal(reports.length, 1)
+now += 100
+battery.batterySOC = 100
+battery.chargingStatus = 3
+bluetooth = 1
+route = 4
+await manager.refresh()
+assert.deepEqual(reports.at(-1), [100, 5, 1, 3, 1, 4, 1])
+assert.equal(values.get('macHostPower'), '100% · 已充满')
+battery.isBatteryPresent = false
+wifi.isWifiActive = () => false
+bluetooth = 0
+supported = false
+await manager.refresh(true)
+assert.deepEqual(reports.at(-1), [-1, 0, 0, 0, 1, 0, 1])
+assert.equal(values.get('macHostWifi'), '已关闭')
+assert.equal(values.get('macHostPower'), '未获取')
+assert.equal(values.get('macHostAudio'), '未获取')
+supported = true
+battery.isBatteryPresent = true
+battery.batterySOC = 101
+wifi.isWifiActive = () => { throw Error('no permission') }
+bluetooth = 20
+for (route of [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 99, -1]) {
+  await manager.refresh(true)
+  if (route === 8) assert.equal(values.get('macHostAudio'), '星闪音频')
+  if (route === 9) assert.equal(values.get('macHostAudio'), '助听器')
+  assert.deepEqual(reports.at(-1), [-1, 0, -1, -1, 1, Math.max(0, Math.min(route, 7)), 1])
+}
+assert.equal(values.get('macHostWifi'), '未获取')
+const blocked = []
+taskpool.execute = () => new Promise(resolve => blocked.push(resolve))
+const count = reports.length
+const pending = manager.refresh(true)
+values.set('macHostBearer', 4)
+values.set('macHostWifiUnit', 0)
+blocked.shift()([70, 1, 1, 1, 1])
+await pending
+assert.equal(reports.length, count)
+const first = manager.refresh()
+now += 10001
+const second = manager.refresh()
+now += 10001
+await manager.refresh()
+assert.equal(blocked.length, 2)
+assert.deepEqual(reports.at(-1), [-1, 0, -1, -1, 0, 0, 0])
+blocked.shift()([70, 1, 1, 1, 1])
+await first
+taskpool.execute = async () => [60, 0, 1, 1, 1]
+await manager.refresh()
+blocked.shift()([50, 1, 1, 1, 1])
+await second
+assert.deepEqual(reports.at(-1), [60, 0, 1, 1, 4, 1, 0])
+taskpool.execute = async () => { throw Error('pool unavailable') }
+await manager.refresh(true)
+assert.deepEqual(reports.at(-1), [-1, 0, -1, -1, 4, 0, 0])
+
+const windowCode = source('SessionBrightness')
+const control = new Function('AppStorage', stripTypeScriptTypes(windowCode.slice(windowCode.indexOf('export class'))
+  .replaceAll('export ', '')) + '\nreturn sessionBrightness')(AppStorage)
+const calls = []
+let level = -1, write, fail = false, delay = false
+const stage = { getMainWindowSync: () => ({
+  getWindowProperties: () => ({ brightness: level }),
+  async setWindowBrightness(value) {
+    calls.push(value)
+    if (fail) throw Error('window not available')
+    if (delay) { delay = false; await new Promise(resolve => { write = resolve }) }
+    level = value
+  }
+}) }
+control.bind(stage)
+control.setForeground(true)
+await control.release()
+assert.deepEqual(calls, [])
+await Promise.all([control.set(75), control.set(0), control.set(80)])
+assert.deepEqual(calls, [.8])
+assert.equal(values.get('macWindowBrightness'), 80)
+await control.set(0)
+assert.equal(level, .05)
+await control.set(-1)
+assert.equal(level, -1)
+await control.release()
+level = .37
+delay = true
+const late = control.set(65)
+await new Promise(resolve => setImmediate(resolve))
+const leave = control.release()
+write()
+await Promise.all([late, leave])
+assert.deepEqual(calls.slice(-2), [.65, .37])
+await control.set(60)
+control.setForeground(false)
+await control.release()
+assert.equal(level, .60)
+control.setForeground(true)
+await new Promise(resolve => setImmediate(resolve))
+assert.equal(level, .37)
+fail = true
+await control.set(90)
+assert.equal(values.get('macBrightnessError'), true)
+assert.equal(level, .37)
+fail = false
+await control.set(120)
+assert.equal(values.get('macBrightnessError'), false)
+assert.equal(level, 1)
+await control.release()
+assert.equal(level, .37)
+control.bind()
+await control.set(90)
+assert.equal(level, .37)
+console.log('Host status, handoff, timeout, brightness and session restore passed')

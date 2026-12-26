@@ -87,6 +87,7 @@
 
 #if defined(__OHOS__)
 #include <hilog/log.h>
+#include <malloc.h>
 #include <native_window/external_window.h>
 class DisplayOut;
 #include "mac_video.h"
@@ -99,6 +100,8 @@ extern "C" uint64_t rvg_ohos_draw_progress() __attribute__((weak));
 extern "C" uint64_t rvg_ohos_draw_ticket() __attribute__((weak));
 extern "C" uint64_t rvg_ohos_wait_draw(uint64_t, uint64_t, uint32_t) __attribute__((weak));
 extern "C" uint64_t rvg_ohos_wait_presented(uint64_t, uint32_t) __attribute__((weak));
+extern "C" uint32_t rvg_ohos_compiling() __attribute__((weak));
+extern "C" void rvg_ohos_session_idle(const RvgGraphicsDevice*) __attribute__((weak));
 static const std::atomic<uint64_t>* panel_surface;
 static uint64_t bound_surface;
 static char ohos_adapter[RGFX_DEVICE_NAME_LEN + 1];
@@ -790,6 +793,67 @@ class Host {
     }
   }
 
+#if defined(__OHOS__)
+  // Flush pipeline caches and reclaim host surface RAM, Vulkan caches and
+  // allocator pages once every guest GPU client has detached after stop.
+  void session_idle() {
+    for (int i = 0; i < 24; ++i) {
+      bool empty = false;
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        empty = clients_.empty();
+      }
+      if (empty) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    present_none("session idle");
+    {
+      std::lock_guard<std::mutex> hold(present_lock_);
+      panel_has_video_ = false;
+      if (rvg_ohos_video) rvg_ohos_video(nullptr, mac_video::rgba, nullptr);
+    }
+    if (rvg_ohos_session_idle && device_) rvg_ohos_session_idle(device_);
+    bool trimmed_ram = false;
+    uint64_t trimmed_region_mib = 0;
+    {
+      std::lock_guard<std::mutex> shold(surface_lock_);
+      std::lock_guard<std::mutex> lhold(lock_);
+      if (!clients_.empty() || !surfaces_.empty()) return;
+      if (ram_base_ && ram_size_) {
+        if (madvise(ram_base_, ram_size_, MADV_REMOVE) == 0) {
+          trimmed_ram = true;
+        } else if (ram_fd_ >= 0 &&
+                   fallocate(ram_fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0,
+                             static_cast<off_t>(ram_size_)) == 0) {
+          trimmed_ram = true;
+        }
+      }
+      if (region_ && region_fd_ >= 0) {
+        uint64_t punched = 0;
+        for (const auto& [off, len] : free_) {
+          if (off >= RGFX_CONTEXT_ALLOCATIONS_OFFSET && len >= kPage &&
+              off <= size_ && len <= size_ - off) {
+            if (madvise(const_cast<uint8_t*>(region_ + off), len, MADV_REMOVE) == 0 ||
+                fallocate(region_fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                          static_cast<off_t>(off), static_cast<off_t>(len)) == 0) {
+              punched += len;
+            }
+          }
+        }
+        trimmed_region_mib = punched >> 20;
+      }
+    }
+    constexpr int kFlushTcache = -1002;
+    constexpr int kPurge = -101;
+    constexpr int kPurgeAll = -104;
+    (void)mallopt(kFlushTcache, 0);
+    (void)mallopt(kPurge, 0);
+    (void)mallopt(kPurgeAll, 0);
+    say("OHOS GPU session idle trimmed ram=%d region_mib=%llu",
+        int(trimmed_ram), (unsigned long long)trimmed_region_mib);
+  }
+#endif
+
  private:
   struct Waiter {
     uint32_t type;
@@ -924,6 +988,20 @@ class Host {
   // queues' rings (RgfxAccelerator::queueInterrupt), which wakes a process's completion thread
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
+#if defined(__OHOS__)
+    const char* qos_env = getenv("MINE_PANEL_QUEUE_QOS");
+    if (!qos_env || strcmp(qos_env, "0") != 0) {
+      if (void* qos = dlopen("libqos.so", RTLD_LAZY | RTLD_LOCAL)) {
+        using SetQos = int (*)(int);
+        if (auto set_qos = reinterpret_cast<SetQos>(dlsym(qos, "OH_QoS_SetThreadQoS"))) {
+          const int rc = set_qos(5);  // QOS_USER_INTERACTIVE
+          say("OHOS gpu-host service QoS set=%d", rc);
+        }
+      }
+    } else {
+      say("OHOS gpu-host service QoS disabled by MINE_PANEL_QUEUE_QOS=0");
+    }
+#endif
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
     for (;;) {
@@ -2919,6 +2997,7 @@ class Host {
     const auto ticket = [] { return rvg_ohos_draw_ticket ? rvg_ohos_draw_ticket() : 0ull; };
     const auto issued = ticket() >> 1;
     const int budget_ms = 160;
+    int effective_budget_ms = budget_ms;
     bool answered;
     double posted, serviced;
 #ifndef NDEBUG
@@ -2982,6 +3061,24 @@ class Host {
       }
       answered = panel_done_.wait_until(hold, deadline, complete) &&
                  id == panel_sequence_ && panel_accepted_;
+      if (!answered && !complete() && rvg_ohos_compiling && rvg_ohos_compiling() > 0) {
+        // A driver VkPipeline compile is actively running on this device.
+        // Extend the single-frame present deadline so first-time shader
+        // compiles do not falsely trigger CPU readback fallback.
+        constexpr int kCompileGraceMs = 450;
+        const auto max_deadline = waiting + std::chrono::milliseconds(kCompileGraceMs);
+        while (!complete() && std::chrono::steady_clock::now() < max_deadline &&
+               rvg_ohos_compiling() > 0) {
+          const auto step = std::min(max_deadline,
+                                     std::chrono::steady_clock::now() + std::chrono::milliseconds(40));
+          if (panel_done_.wait_until(hold, step, complete)) break;
+        }
+        answered = complete() && id == panel_sequence_ && panel_accepted_;
+        if (answered) {
+          effective_budget_ms = kCompileGraceMs;
+          say("OHOS panel compile grace surface %u wait %.1f ms", surface, trace_now_ms() - started);
+        }
+      }
       serviced = answered ? panel_answer_at_ : posted;
       if (!answered && !complete()) {
         hold.unlock();
@@ -3004,7 +3101,7 @@ class Host {
     // Keep the full control-ring deadline. After a positive reply the
     // draw can use at most the usual display grace (three 60 Hz periods).
     // A missed swap still follows the conservative readback/release path.
-    const double remaining = std::min<double>(budget_ms - ack_ms, kPresentDrawnMs);
+    const double remaining = std::min<double>(effective_budget_ms - ack_ms, kPresentDrawnMs);
     const uint32_t grace = answered && !exhausted && remaining > 0 ? static_cast<uint32_t>(remaining) : 0;
     // A final empty draw can also arrive after the reply. The new wait
     // observes it under the same condition variable as a successful swap.
@@ -3023,7 +3120,7 @@ class Host {
 #endif
     if (!answered || shown == before || bound_surface != panel_surface->load()) {
       say("OHOS panel fallback surface %u ack %d shown %llu wait %.1f ms budget %d ack_time %.2f", surface, answered,
-          (unsigned long long)shown, elapsed, budget_ms, ack_ms);
+          (unsigned long long)shown, elapsed, effective_budget_ms, ack_ms);
       if (rvg_ohos_draw_progress) {
         const auto last = sample();
         const auto delta = [&](unsigned shift, unsigned mask) {
@@ -3072,15 +3169,18 @@ class Host {
     panel_service_ms_ += serviced - posted;
     panel_max_swap_ms_ = std::max(panel_max_swap_ms_, elapsed - ack_ms);
     panel_over_frame_ += elapsed > 1000.0 / 60.0;
+    panel_over_120_ += elapsed > 1000.0 / 120.0;
     if (trace_now_ms() - panel_report_ >= 1000) {
-      say("OHOS panel direct %llu presents total %llu wait %.2f ms each ack %.2f swap %.2f ms max_swap %.2f over_frame %u post %.2f service %.2f resume %.2f",
+      say("OHOS panel direct %llu presents total %llu wait %.2f ms each ack %.2f swap %.2f ms max_swap %.2f over_frame %u post %.2f service %.2f resume %.2f over_120 %u",
           (unsigned long long)panel_frames_, (unsigned long long)shown, panel_ms_ / panel_frames_,
           panel_ack_ms_ / panel_frames_, (panel_ms_ - panel_ack_ms_) / panel_frames_,
           panel_max_swap_ms_, panel_over_frame_, panel_post_ms_ / panel_frames_,
-          panel_service_ms_ / panel_frames_, (panel_ack_ms_ - panel_post_ms_ - panel_service_ms_) / panel_frames_);
+          panel_service_ms_ / panel_frames_, (panel_ack_ms_ - panel_post_ms_ - panel_service_ms_) / panel_frames_,
+          panel_over_120_);
       panel_post_ms_ = panel_service_ms_ = 0;
       panel_max_swap_ms_ = 0;
       panel_over_frame_ = 0;
+      panel_over_120_ = 0;
       panel_ack_ms_ = 0;
       panel_report_ = trace_now_ms();
       panel_frames_ = 0;
@@ -3400,7 +3500,7 @@ class Host {
   bool shown_block_known_ = false;
   uint64_t panel_sequence_ = 0, panel_frames_ = 0;
   idroid::mac_gpu::PanelRecovery panel_recovery_;
-  unsigned panel_over_frame_ = 0;
+  unsigned panel_over_frame_ = 0, panel_over_120_ = 0;
   double panel_max_swap_ms_ = 0;
   // The service thread stamps the matching answer under present_lock_.
   double panel_answer_at_ = 0, panel_post_ms_ = 0, panel_service_ms_ = 0;
@@ -3419,6 +3519,14 @@ class Host {
 }  // namespace
 
 #if defined(__OHOS__)
+static std::atomic<Host*> g_ohos_host{nullptr};
+
+extern "C" __attribute__((visibility("default"))) void idroid_gpu_session_idle() {
+  if (Host* host = g_ohos_host.load(std::memory_order_acquire)) {
+    host->session_idle();
+  }
+}
+
 extern "C" __attribute__((visibility("default"))) int idroid_gpu_host_main(
     int argc, char** argv, void (*ready)()) {
 #else
@@ -3528,6 +3636,7 @@ int main(int argc, char** argv) {
     if (path[0] != '@') unlink(path);
     return 1;
   }
+  g_ohos_host.store(&host, std::memory_order_release);
   ready();
 #else
   // SIGUSR1 (the rings) and SIGUSR2 (the threads) are taken by one thread that waits for them

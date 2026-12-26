@@ -796,6 +796,17 @@ bool entirely_non_executable(uint64_t addr, uint64_t len) {
   return next == end;
 }
 
+bool has_local_overlap(uint64_t addr, uint64_t len) {
+  if (!len || g_local_count.load(std::memory_order_relaxed) == 0) return false;
+  const uint64_t end = len > UINT64_MAX - addr ? UINT64_MAX : addr + len;
+  LocalGuard lg;
+  for (int i = 0; i < g_local_used; ++i) {
+    const LocalMap& m = g_local[i];
+    if (m.lo < end && m.hi > addr) return true;
+  }
+  return false;
+}
+
 int protection_info(uint64_t addr, uint64_t len, int* host, bool* backed) {
   LocalMap local;
   if (find_local_covering(addr, len, &local)) {

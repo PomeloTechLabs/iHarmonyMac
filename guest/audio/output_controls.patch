@@ -1,0 +1,133 @@
+--- a/idroid_audio.c
++++ b/idroid_audio.c
+@@ -22,5 +22,9 @@
+ #include <unistd.h>
+ 
+-enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3 };
++#include "audio/output_gain.h"
++enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjVolume, kObjMute };
++#include "audio/output_objects.h"
++static uint32_t gGain = kGainOne;
++_Static_assert(__atomic_always_lock_free(sizeof gGain, 0), "WriteMix needs a lock-free gain");
+ 
+ #define kDeviceUID CFSTR("Speaker")
+@@ -93,5 +97,50 @@
+   const bool output_side = a->mScope == kAudioObjectPropertyScopeGlobal || a->mScope == kAudioObjectPropertyScopeOutput;
+   static const AudioObjectID kDevice[1] = {kObjDevice}, kStream[1] = {kObjStream};
++  if (a->mSelector == kAudioObjectPropertyOwnedObjects && (object == kObjPlugIn || object == kObjDevice)) {
++    AudioObjectID children[3];
++    int count = output_owned(object, output_side, qualifierSize, qualifier, children);
++    if (count < 0) return kAudioHardwareBadPropertySizeError;
++    return put_array(children, (UInt32)count, sizeof(AudioObjectID), inSize, outSize, out);
++  }
+   switch (object) {
++    case kObjVolume:
++    case kObjMute: {
++      if (a->mScope != kAudioObjectPropertyScopeGlobal || a->mElement != kAudioObjectPropertyElementMain)
++        return kAudioHardwareUnknownPropertyError;
++      const bool volume = object == kObjVolume;
++      const uint32_t state = __atomic_load_n(&gGain, __ATOMIC_RELAXED);
++      switch (a->mSelector) {
++        case kAudioObjectPropertyBaseClass: PUT(AudioClassID, volume ? kAudioLevelControlClassID : kAudioBooleanControlClassID);
++        case kAudioObjectPropertyClass: PUT(AudioClassID, volume ? kAudioVolumeControlClassID : kAudioMuteControlClassID);
++        case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjDevice);
++        case kAudioObjectPropertyOwnedObjects: return put_array(kStream, 0, sizeof(AudioObjectID), inSize, outSize, out);
++        case kAudioControlPropertyScope: PUT(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
++        case kAudioControlPropertyElement: PUT(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
++      }
++      if (!volume) {
++        if (a->mSelector == kAudioBooleanControlPropertyValue) PUT(UInt32, !!(state & kGainMute));
++        break;
++      }
++      switch (a->mSelector) {
++        case kAudioLevelControlPropertyScalarValue: PUT(Float32, gain_scalar(state));
++        case kAudioLevelControlPropertyDecibelValue: PUT(Float32, gain_to_db(gain_scalar(state)));
++        case kAudioLevelControlPropertyDecibelRange: {
++          const AudioValueRange range = {MINE_MIN_DB, 0};
++          PUT(AudioValueRange, range);
++        }
++        case kAudioLevelControlPropertyConvertScalarToDecibels:
++        case kAudioLevelControlPropertyConvertDecibelsToScalar: {
++          *outSize = sizeof(Float32);
++          if (!out) return kAudioHardwareNoError;
++          if (inSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
++          Float32* value = out;
++          if (!isfinite(*value)) return kAudioHardwareIllegalOperationError;
++          *value = a->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels
++              ? gain_to_db(*value) : gain_from_db(*value);
++          return kAudioHardwareNoError;
++        }
++      }
++      break;
++    }
+     case kObjPlugIn:
+       switch (a->mSelector) {
+@@ -100,5 +149,4 @@
+         case kAudioObjectPropertyOwner: PUT(AudioObjectID, kAudioObjectUnknown);
+         case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("iDroid"));
+-        case kAudioObjectPropertyOwnedObjects:
+         case kAudioPlugInPropertyDeviceList: return put_array(kDevice, 1, sizeof(AudioObjectID), inSize, outSize, out);
+         case kAudioPlugInPropertyBoxList: return put_array(kDevice, 0, sizeof(AudioObjectID), inSize, outSize, out);
+@@ -135,7 +183,9 @@
+         case kAudioDevicePropertyLatency:
+         case kAudioDevicePropertySafetyOffset: PUT(UInt32, 0);
+-        case kAudioObjectPropertyOwnedObjects:
++        case kAudioObjectPropertyControlList: {
++          static const AudioObjectID controls[] = {kObjVolume, kObjMute};
++          return put_array(controls, output_side ? 2 : 0, sizeof(AudioObjectID), inSize, outSize, out);
++        }
+         case kAudioDevicePropertyStreams: return put_array(kStream, output_side, sizeof(AudioObjectID), inSize, outSize, out);
+-        case kAudioObjectPropertyControlList: return put_array(kStream, 0, sizeof(AudioObjectID), inSize, outSize, out);
+         case kAudioDevicePropertyNominalSampleRate: PUT(Float64, kSampleRate);
+         case kAudioDevicePropertyAvailableNominalSampleRates: {
+@@ -197,4 +247,7 @@
+ 
+ static bool settable(AudioObjectID object, AudioObjectPropertySelector selector) {
++  if (object == kObjVolume)
++    return selector == kAudioLevelControlPropertyScalarValue || selector == kAudioLevelControlPropertyDecibelValue;
++  if (object == kObjMute) return selector == kAudioBooleanControlPropertyValue;
+   if (object == kObjDevice) return selector == kAudioDevicePropertyNominalSampleRate;
+   if (object == kObjStream)
+@@ -258,4 +311,32 @@
+   os_log_debug(gLog, "set '%{public}s' of object %u (%u bytes)", fourcc(address->mSelector, sel), object, inDataSize);
+   if (!settable(object, address->mSelector)) return kAudioHardwareUnsupportedOperationError;
++  if (object == kObjVolume || object == kObjMute) {
++    if (address->mScope != kAudioObjectPropertyScopeGlobal || address->mElement != kAudioObjectPropertyElementMain)
++      return kAudioHardwareUnknownPropertyError;
++    if (!inData || inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
++    uint32_t mask, bits;
++    if (object == kObjMute) {
++      mask = kGainMute;
++      bits = *(const UInt32*)inData ? kGainMute : 0;
++    } else {
++      Float32 value = *(const Float32*)inData;
++      if (!isfinite(value)) return kAudioHardwareIllegalOperationError;
++      if (address->mSelector == kAudioLevelControlPropertyDecibelValue) value = gain_from_db(value);
++      mask = ~kGainMute;
++      bits = gain_level(value);
++    }
++    uint32_t before = __atomic_load_n(&gGain, __ATOMIC_RELAXED);
++    do {
++      if ((before & mask) == bits) return kAudioHardwareNoError;
++    } while (!__atomic_compare_exchange_n(&gGain, &before, (before & ~mask) | bits,
++                                           false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
++    const AudioObjectPropertyAddress levels[] = {
++      {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
++      {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}
++    };
++    if (gHost) gHost->PropertiesChanged(gHost, object, object == kObjVolume ? 2 : 1,
++                                        object == kObjVolume ? levels : address);
++    return kAudioHardwareNoError;
++  }
+   switch (address->mSelector) {
+     case kAudioDevicePropertyNominalSampleRate:
+@@ -387,5 +468,8 @@
+   // The mix, in the stream's format. A write that is not taken (nobody reads fast enough)
+   // is a cycle lost: this thread does not wait.
+-  if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);
++  if (gSpeaker >= 0 && mainBuffer && frames) {
++    gain_apply(__atomic_load_n(&gGain, __ATOMIC_RELAXED), mainBuffer, (size_t)frames * kChannels);
++    write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);
++  }
+   return kAudioHardwareNoError;
+ }

@@ -1,0 +1,21 @@
+--- a/harmony/entry/src/main/cpp/ohos_entry.cpp
++++ b/harmony/entry/src/main/cpp/ohos_entry.cpp
+@@ -285,6 +285,10 @@
+     return;
+   }
+   const bool direct_requested = panel && !display.readback;
++  if (direct_requested) {
++    setenv("MINE_PANEL_FRAMES", "1", 1);
++    setenv("REIMS_VGPU_LOG", "info,reims_vgpu::summary=debug", 1);
++  }
+   diagnostics.record("gpu display requested=%s", direct_requested ? "direct" : panel ? "readback" : "offscreen");
+   // A direct macOS panel can answer the exact frame at a successful swap.
+   // Keep periodic-only delivery for readback and explicit comparisons.
+@@ -2047,6 +2051,7 @@
+ #endif
+     if (ui_test) {
+       setenv("MINE_TEST_VIRTUAL_DISPLAY", "1", 1);
++      setenv("MINE_TEST_DRAG_TIMING", "1", 1);
+       if (imported_desktop) {
+         balanced = true;
+ #ifndef NDEBUG

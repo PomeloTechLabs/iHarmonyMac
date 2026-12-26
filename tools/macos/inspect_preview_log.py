@@ -15,10 +15,18 @@ UI_SERVICES = ("UIKitSystem", "amsaccountsd", "mobiletimerd", "calaccessd",
                "SafariPlatformSupport.Helper", "SetStoreUpdateService", "devicecheckd",
                "contentlinkingd", "adprivacyd", "geod", "csnameddatad")
 AUDIO = r"(?:coreaudiod|audiomxd|com\.apple\.audio\.SandboxHelper)"
+# Keep in sync with account_component in mac_diagnostics.h. No free-form labels.
+ACCOUNT = (r"(?:AppleIDSettings|akd|appleaccountd|appleidsetupd|accountsd|AuthKitUIMacService|"
+           r"AuthKitUIService|AuthenticationServicesAgent|authd|coreauthd|cdpd|cloudd|bird|swcd|apsd|"
+           r"identityservicesd|imagent|amsaccountsd|amsengagementd|amsondevicestoraged|App Store|"
+           r"appstored|appstoreagent|appstorecomponentsd|storeaccountd|storekitd|storekitagent|"
+           r"syncdefaultsd|cloudphotod|photolibraryd|followupd|adid|ctkd)")
+ACCOUNT_FAULT = re.compile(r"guest fault component=(" + ACCOUNT +
+                           r") pid=([1-9][0-9]{0,9}) signal=([0-9]{1,2}) code=([0-9]{1,3})")
 WORKER = (r"(?:WeChat|WeChatAppEx(?:Helper|GPU|Renderer|Plugin)?|"
           r"com\.apple\.WebKit\.(?:GPU|WebContent|Networking))")
 PROCESS = (r"(?:WindowServer|iconservicesagent|GeneralSettings|AboutExtension|DisplaysExt|"
-           + WORKER + "|" + AUDIO + ")")
+           + WORKER + "|" + AUDIO + "|" + ACCOUNT + ")")
 WAIT = re.compile(r"guest exit component=(" + PROCESS + r") pid=[1-9][0-9]{0,9} status=([0-9]{1,10})")
 REAPER = re.compile(r"guest (lost|reaped) pid=[1-9][0-9]{0,9} (signal|exit)=([0-9]{1,3}) component=(" +
                     PROCESS + r")")
@@ -232,6 +240,23 @@ def observe_process(run, event, mono=None):
         checks = run.setdefault("guest_checkpoints", [])
         checks.append(dict(zip(keys, values)))
         del checks[:-48]
+        return
+    if event in ("guest apple push enabled=0", "guest apple push enabled=1"):
+        run["apple_push_job_enabled"] = event.endswith("=1")
+        return
+    if event in ("guest extended app services enabled=0", "guest extended app services enabled=1"):
+        run["extended_app_services_enabled"] = event.endswith("=1")
+        return
+    if account := re.fullmatch(r"guest exec component=(" + ACCOUNT + ")", event):
+        counts = run.setdefault("account_execs", {})
+        counts[account[1]] = counts.get(account[1], 0) + 1
+        return
+    if fault := ACCOUNT_FAULT.fullmatch(event):
+        pid, sig, code = map(int, fault.groups()[1:])
+        if 1 < pid <= 2147483647 and 1 <= sig <= 64 and code <= 255:
+            counts = run.setdefault("account_fault_reports", {}).setdefault(fault[1], {})
+            key = f"signal_{sig}"
+            counts[key] = counts.get(key, 0) + 1
         return
     if audio := re.fullmatch(r"guest exec component=(" + AUDIO + ")", event):
         counts = run.setdefault("audio_execs", {})

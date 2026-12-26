@@ -1,0 +1,35 @@
+--- a/harmony/entry/src/main/cpp/ohos_entry.cpp
++++ b/harmony/entry/src/main/cpp/ohos_entry.cpp
+@@ -285,6 +285,10 @@
+     return;
+   }
+   const bool direct_requested = panel && !display.readback;
++  if (direct_requested) {
++    setenv("MINE_PANEL_FRAMES", "1", 1);
++    setenv("REIMS_VGPU_LOG", "info,reims_vgpu::summary=debug,reims_vgpu::graphics::present_timing=debug", 1);
++  }
+   diagnostics.record("gpu display requested=%s", direct_requested ? "direct" : panel ? "readback" : "offscreen");
+   // A direct macOS panel can answer the exact frame at a successful swap.
+   // Keep periodic-only delivery for readback and explicit comparisons.
+@@ -2047,6 +2051,7 @@
+ #endif
+     if (ui_test) {
+       setenv("MINE_TEST_VIRTUAL_DISPLAY", "1", 1);
++      setenv("MINE_TEST_DRAG_TIMING", "1", 1);
+       if (imported_desktop) {
+         balanced = true;
+ #ifndef NDEBUG
+--- a/kernel/iokit.cpp
++++ b/kernel/iokit.cpp
+@@ -1541,6 +1541,11 @@
+       }
+       swap = std::move(g_swaps.front());
+       g_swaps.pop_front();
++    }
++    if (swap.timing.down) {
++      logf("macOS drag sync down %llu swap %u waits %zu signals %zu video %d desktop %d",
++           (unsigned long long)swap.timing.down, swap.id, swap.waits.size(), swap.signals.size(),
++           int(swap.movie.id != 0), int(swap.update_desktop));
+     }
+     if (swap.blank) {
+       // The GPU's host shows the surface no longer, so the compositor may let go of it.

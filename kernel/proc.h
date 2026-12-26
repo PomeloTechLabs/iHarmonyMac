@@ -101,6 +101,7 @@ trap::Sys deny_debug_attach();
 int task_for_caller(int32_t pid);
 int task_of_pid(int32_t pid);  // -1: no such process
 int32_t host_pid_of(int32_t pid);  // -1: no such process
+int32_t guest_pid_of(int32_t host);  // live guest peers only, -1 if not mapped
 uint32_t task_memory_info(int32_t pid, int flavor, int32_t* out, uint32_t cap);
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.

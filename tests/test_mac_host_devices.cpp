@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "mac_host_devices.h"
+#include "mac_wifi.h"
+#include <cassert>
+#include <fcntl.h>
+#include <sys/wait.h>
+
+using namespace idroid;
+using namespace mac_hardware;
+
+static void shared_device_status() {
+  constexpr Sample first{0, true, true, false, 1, 2, 1, 7, 512};
+  constexpr auto value = encode(first, 10);
+  static_assert(decode(value, 40).percent == 0);
+  static_assert(decode(value, 41).percent == -1);
+  static_assert(decode(value, 9).wifi == -1);
+  static_assert(decode(value | (1ULL << 31), 11).percent == -1);
+  static_assert(decode(value | 127, 11).transport == 0);
+  static_assert(decode(value, 11).wifi_unit == 512);
+  constexpr auto bad = decode(encode({101, true, true, true, -2, 4, 7, 8, 513}, 1), 2);
+  static_assert(!bad.external && !bad.charging && !bad.full && bad.percent == -1 &&
+                bad.wifi == -1 && bad.bluetooth == -1 && !bad.transport && !bad.audio && !bad.wifi_unit);
+  static_assert(!decode(encode({100, true, true, true}, 10), 11).charging);
+  static_assert(!decode(encode({0, false, false, false, 0, 0, 1, 0, 1}, 1), 2).wifi_unit);
+  int sync[2];
+  assert(pipe(sync) == 0);
+  assert(!attach(dup(sync[0])));
+  Publisher pub;
+  pub.publish(first);
+  const int fd = pub.start();
+  assert(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+  const int reader = dup(fd);
+  close(fd);
+  assert(attach(reader) && fcntl(reader, F_GETFD) < 0 && errno == EBADF);
+  const auto s = mac_hardware::read();
+  assert(s.percent == 0 && s.external && s.charging && !s.full && s.wifi == 1 &&
+         s.bluetooth == 2 && s.audio == 7 && s.transport == 1 && s.wifi_unit == 512);
+
+  // The UI owns the writer. In this test the forked reader inherits a
+  // writer mapping too, but never calls a publisher method.
+  int ack[2];
+  assert(pipe(ack) == 0);
+  pid_t child = fork();
+  assert(child >= 0);
+  char b = 1;
+  if (!child) {
+    close(sync[1]); close(ack[0]);
+    assert(read(sync[0], &b, 1) == 1);
+    const auto next = mac_hardware::read();
+    assert(next.percent == 100 && next.full && !next.charging && next.bluetooth == 0 &&
+           next.audio == 1 && next.transport == 2 && !next.wifi_unit);
+    assert(write(ack[1], &b, 1) == 1);
+    assert(read(sync[0], &b, 1) == 1);
+    assert(mac_hardware::read().percent == -1 && mac_hardware::read().wifi == -1);
+    _exit(0);
+  }
+  close(sync[0]); close(ack[1]);
+  pub.publish({100, true, false, true, 0, 0, 2, 1, 1});
+  assert(write(sync[1], &b, 1) == 1 && read(ack[0], &b, 1) == 1);
+  pub.disconnect();
+  int other = pub.start();
+  assert(other >= 0);
+  pub.publish(first);
+  close(other);
+  assert(write(sync[1], &b, 1) == 1);
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  close(sync[1]); close(ack[0]);
+  assert(!munmap(const_cast<Word*>(source), sizeof(Word)));
+  source = nullptr;
+}
+
+static void wifi_status() {
+  using namespace mac_wifi;
+  static_assert(unit("wlan0") == 1 && unit("wifi255") == 512 && unit("wlan255") == 256);
+  static_assert(!unit("wlan") && !unit("wlan01") && !unit("wifi256") && !unit("en0"));
+  Sample s{64, false, false, false, 1, 0, 1, 1, 1};
+  Request req{"wlan0", 19, -1, 24, 0x1000};
+  unsigned flags = IFF_UP | IFF_RUNNING;
+  uint32_t data[6]{};
+  size_t size = 0;
+  int error = 0;
+  auto run = [&] {
+    size = 0;
+    return query(req, s, [&](const char*, unsigned& f) { f = flags; return error; },
+                 [&](uint64_t addr, const void* src, size_t n) {
+      if (addr != 0x1000 || n > sizeof data) return false;
+      memcpy(data, src, n);
+      size = n;
+      return true;
+    });
+  };
+  assert(!run() && size == 24 && data[0] == 1 && data[1] == 1 && data[2] == 1);
+  req.length = 23;
+  assert(run() == EINVAL && !size);
+  req.length = 24;
+  s.wifi = -1;
+  assert(run() == ENOTSUP);
+  s.wifi = 0;
+  assert(!run() && !data[2]);
+  req.type = 13;
+  assert(!run() && req.value == 0 && data[1] == 0);
+  s.wifi = 1;
+  assert(!run() && req.value == 4 && data[1] == 4 && size == 8);
+  flags = IFF_UP;
+  assert(run() == ENOTSUP);
+  flags |= IFF_RUNNING;
+  s.transport = 4;
+  assert(run() == ENOTSUP);
+  s.transport = 1;
+  s.wifi_unit = 257;
+  assert(run() == ENOTSUP);
+  strcpy(req.name, "wifi0");
+  req.data = 0;
+  assert(run() == EFAULT);
+  req.length = 0;
+  assert(!run() && req.value == 4 && !size);
+  error = ENODEV;
+  assert(run() == ENODEV);
+  error = 0;
+  flags |= IFF_LOOPBACK;
+  assert(run() == ENOTSUP);
+  flags &= ~IFF_LOOPBACK;
+  req.type = 1;  // no SSID
+  assert(run() == ENOTSUP);
+  req.type = 19;
+  memset(req.name, 'w', sizeof req.name);
+  assert(run() == ENOTSUP);
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  assert(fd >= 0 && !interface_flags(fd, "lo", flags) && (flags & IFF_LOOPBACK));
+  close(fd);
+}
+int main() {
+  shared_device_status();
+  wifi_status();
+}

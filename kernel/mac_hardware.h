@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "mac_host_devices.h"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>

@@ -121,11 +121,12 @@ export class PanelConnection {
   private sends: Promise<void> = Promise.resolve();
 
   private readonly onFrame: (frame: PanelFrame) => void;
-  private readonly onPower: (on: boolean) => void;
+  private readonly onPower: (on: boolean, refreshHz?: number) => void;
 
   private readonly onNative?: () => void;
 
-  constructor(onFrame: (frame: PanelFrame) => void, onPower: (on: boolean) => void, onNative?: () => void) {
+  constructor(onFrame: (frame: PanelFrame) => void, onPower: (on: boolean, refreshHz?: number) => void,
+    onNative?: () => void) {
     this.onNative = onNative;
     this.onFrame = onFrame;
     this.onPower = onPower;
@@ -226,7 +227,7 @@ export class PanelConnection {
         continue;
       }
       if (magic === POWER) {
-        this.onPower(header.getUint32(4, true) !== 0);
+        this.onPower(header.getUint32(4, true) !== 0, header.getUint32(8, true));
         continue;
       }
       if (magic === ROWS) {
@@ -287,6 +288,16 @@ export class PanelConnection {
     if (down) { this.pressed.add(usage); } else { this.pressed.delete(usage); }
     this.sendKey(usage, down);
     return true;
+  }
+
+  // Control + arrows moves between macOS Spaces, including full-screen
+  // windows. Do not mix a swipe with a held physical key or a sticky modifier.
+  switchWindow(mode: number, next: boolean): boolean {
+    if (!this.ready || this.pressed.size !== 0) { return false; }
+    if (mode === 1) { return this.tapCombo([224, next ? 79 : 80]); }
+    if (mode !== 2 && mode !== 3) { return false; }
+    const key = mode === 2 ? 43 : 53; // Tab or grave
+    return this.tapCombo(next ? [227, key] : [227, 225, key]);
   }
 
   tapCombo(usages: number[]): boolean {

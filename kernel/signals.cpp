@@ -31,6 +31,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "shm.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -1197,6 +1198,7 @@ void install_signal_handlers() {
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
+  shm::install_term_guard();
   dump_signal_mask(SIG_BLOCK);
 }
 

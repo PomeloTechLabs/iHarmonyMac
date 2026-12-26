@@ -3,6 +3,7 @@
 #include "setup_disk.h"
 #include "desktop_profile.h"
 #include "mac_hardware.h"
+#include "mac_battery.h"
 #include "mac_link.h"
 #include "mac_drag.h"
 #include "mac_video.h"
@@ -427,11 +428,15 @@ struct Node {
 };
 
 std::vector<Node> g_nodes;
-int g_dt_root = -1;
+int g_dt_root = -1, g_battery = -1;
 std::atomic<bool> g_loaded{};
 std::mutex g_registry_lock;
 int setup_drive = -1, setup_driver = -1, setup_medium = -1;
 bool published(int i) {
+  if (g_battery >= 0) {
+    if (i == g_battery) return mac_battery::available(mac_hardware::read());
+    if (i >= 0 && !g_nodes[i].planes && g_nodes[i].cls == mac_battery::service) return false;
+  }
   return (i != setup_drive && i != setup_driver && i != setup_medium) || setup_disk::active();
 }
 
@@ -957,6 +962,9 @@ void load() {
   std::lock_guard lock(g_registry_lock);
   if (!g_loaded.load(std::memory_order_relaxed)) {
     build_registry();
+    // Both the imported registry and the built-in fallback use this same
+    // slot. After publication only the per-request reading changes.
+    if (loader::macos_profile()) g_battery = mac_battery::prepare(g_nodes);
     g_loaded.store(true, std::memory_order_release);
   }
 }
@@ -1032,7 +1040,8 @@ int from_path(const std::string& path) {
     // published here: resolve the last component among the services.
     std::string last = rest.substr(rest.rfind('/') + 1);
     for (size_t k = 0; k < g_nodes.size(); ++k)
-      if ((g_nodes[k].planes & 1) && (g_nodes[k].name == last || g_nodes[k].cls == last))
+      if ((g_nodes[k].planes & 1) && (g_nodes[k].name == last || g_nodes[k].cls == last) &&
+          published(static_cast<int>(k)))
         return static_cast<int>(k);
     return -1;
   }
@@ -1072,16 +1081,24 @@ std::string path_of(int i, const std::string& plane) {
 
 bool matches(int i, const Value& m);
 
-bool prop_match(const Node& n, const Value& want) {
+// Keep a property pointer valid through serialization, even if the host
+// publishes another reading meanwhile. Never mutate the shared template.
+const Value& properties(int i, Value& snapshot) {
+  if (i != g_battery) return g_nodes[i].props;
+  snapshot = mac_battery::properties<Value>(mac_hardware::read());
+  return snapshot;
+}
+
+bool prop_match(const Value& props, const Value& want) {
   for (const auto& kv : want.dict) {
-    const Value* have = n.props.get(kv.first.c_str());
+    const Value* have = props.get(kv.first.c_str());
     if (!have || !equal(*have, kv.second)) return false;
   }
   return true;
 }
 
 bool matches(int i, const Value& m) {
-  if (!published(i)) return false;
+  if (i != g_battery && !published(i)) return false;
   const Node& n = g_nodes[i];
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
   if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
@@ -1095,16 +1112,19 @@ bool matches(int i, const Value& m) {
     for (const auto& x : v->arr) any = any || name_matches(n, x.s);
     if (!any) return false;
   }
+  Value snapshot;
+  const auto& props = properties(i, snapshot);
+  if (i == g_battery && props.t != Value::kDict) return false;
   if (const Value* v = m.get("IOPropertyMatch")) {
-    if (v->t == Value::kDict && !prop_match(n, *v)) return false;
+    if (v->t == Value::kDict && !prop_match(props, *v)) return false;
     if (v->t == Value::kArray) {
       bool any = false;
-      for (const auto& x : v->arr) any = any || prop_match(n, x);
+      for (const auto& x : v->arr) any = any || prop_match(props, x);
       if (!any) return false;
     }
   }
   if (const Value* v = m.get("IOPropertyExistsMatch")) {
-    if (v->t == Value::kString && !n.props.get(v->s.c_str())) return false;
+    if (v->t == Value::kString && !props.get(v->s.c_str())) return false;
   }
   if (const Value* v = m.get("IOPathMatch"))
     if (from_path(v->s) != i) return false;
@@ -1132,7 +1152,7 @@ bool matches(int i, const Value& m) {
     if (special) continue;
     if (kv.first == "IOLocationMatch") return false;
     const char* key = kv.first == "IOBSDName" ? "BSD Name" : kv.first.c_str();
-    const Value* have = n.props.get(key);
+    const Value* have = props.get(key);
     if (!have || !equal(*have, kv.second)) return false;
   }
   return true;
@@ -1318,6 +1338,8 @@ bool prop_bytes(const Value& v, std::string* out) {
     case Value::kData: *out = v.s; return true;
     case Value::kString: *out = v.s; out->push_back(0); return true;
     case Value::kNumber: out->assign(reinterpret_cast<const char*>(&v.num), v.bits <= 32 ? 4 : 8); return true;
+    // OSBoolean's property bytes include the terminating NUL (as in XNU).
+    case Value::kBool: out->assign(v.b ? "Yes" : "No", v.b ? 4 : 3); return true;
     default: return false;
   }
 }
@@ -2489,6 +2511,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   Reader rd(rq);
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
+  if (node >= 0 && node == g_battery) {
+    // A stale send right must not expose a fabricated gauge. Property and
+    // matching requests take their own complete snapshot below.
+    switch (rq.id) {
+      case 2805: case 2811: case 2812: case 2844: case 2855:
+      case 2878: case 2879: case 2882: case 2888: case 2889: break;
+      case 2828: case 2821: case 2862:  // No setters or hardware user client.
+      case 2850: case 2869:  // No kernel-owned IOGeneralInterest notifier yet.
+        out.ret = kIOReturnUnsupported;
+        return true;
+      default:
+        if (!published(node)) { out.ret = kIOReturnNoDevice; return true; }
+    }
+  }
   auto need_node = [&]() {
     if (node < 0) { out.ret = kIOReturnBadArgument; return false; }
     return true;
@@ -2522,7 +2558,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2802: {  // io_iterator_next
-      const int item = kind == Kobj::kIoIterator ? ipc::io_iterator_next(rq.kobj_data) : -1;
+      int item = kind == Kobj::kIoIterator ? ipc::io_iterator_next(rq.kobj_data) : -1;
+      while (item >= 0 && item == g_battery && !published(item))
+        item = ipc::io_iterator_next(rq.kobj_data);
       out.ports.push_back(object_port(item));
       return true;
     }
@@ -2656,7 +2694,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!need_node()) return true;
       std::string nm = rd.cstr();
       uint32_t cap = rd.u32();
-      const Value* v = g_nodes[node].props.get(nm.c_str());
+      Value snapshot;
+      const Value* v = properties(node, snapshot).get(nm.c_str());
       std::string bytes;
       if (!v || !prop_bytes(*v, &bytes)) { out.ret = v ? kIOReturnBadArgument : kIOReturnNotFound; return true; }
       if (bytes.size() > cap) bytes.resize(cap);
@@ -2677,8 +2716,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         options = rd.u32();
       }
       const Value* v = nullptr;
-      for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1)
-        v = g_nodes[c].props.get(nm.c_str());
+      Value snapshot;
+      for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1) {
+        const auto& props = properties(c, snapshot);
+        if (c == g_battery && props.t != Value::kDict) { out.ret = kIOReturnNoDevice; return true; }
+        v = props.get(nm.c_str());
+      }
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
@@ -2714,7 +2757,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2811: case 2878: case 2888: {  // get_properties (XML), _bin, _bin_buf(buf, bufsize)
       if (!need_node()) return true;
-      Value all = g_nodes[node].props;
+      Value all = node == g_battery ? mac_battery::properties<Value>(mac_hardware::read()) : g_nodes[node].props;
+      if (node == g_battery && all.t != Value::kDict) { out.ret = kIOReturnNoDevice; return true; }
       if (all.t != Value::kDict) all.t = Value::kDict;
       std::vector<uint8_t> bytes;
       if (rq.id == 2811) {

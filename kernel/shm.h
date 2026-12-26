@@ -5,6 +5,7 @@
 // into it are valid in every process. Holds the IPC tables, messages and the process
 // table. Locks and futexes in it are process-shared.
 #pragma once
+#include <sys/types.h>
 #include <cstddef>
 #include <cstdint>
 
@@ -14,6 +15,16 @@ namespace idroid::shm {
 
 // Maps the arena (call once, in the first process).
 void init();
+// Installs the async-signal-safe SIGTERM guard so SIGTERM never terminates a
+// process mid-critical-section while holding a shared lock.
+void install_term_guard();
+// Clears process-local lock-holder tracking in a freshly forked child and
+// clears any stale dead-PID mark for the child's PID.
+void reset_after_fork();
+// Records in shared memory that a host process has exited (called by waitid /
+// waitpid in its parent before lock-protected teardown).
+void note_host_dead(pid_t pid);
+void note_host_alive(pid_t pid);
 
 // Allocation from the arena (zeroed). Thread- and process-safe.
 void* alloc(size_t size);
@@ -39,6 +50,8 @@ class Lock {
   void unlock();
 
   std::atomic<uint32_t> s_{0};
+  std::atomic<uint32_t> owner_pid_{0};
+  std::atomic<uint32_t> owner_death_seq_{0};
 };
 
 struct Hold {

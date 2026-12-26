@@ -29,6 +29,11 @@ if [[ ${MINE_AUDIO_DIAGNOSTICS:-0} == 1 ]]; then
     mkdir -p "$out/MacOS"
     patch --batch --fuzz=0 "$input" < "$(dirname "$0")/audio_mix_probe.patch"
 fi
+# Keep the pinned iDroid reference intact. Apply the desktop controls
+# to the staged driver only, after the optional mix probe.
+if [[ ${MINE_AUDIO_CLOCK:-continuous} == continuous ]]; then
+    patch --batch --fuzz=0 "$input" < "$src/output_controls.patch"
+fi
 clang --target=arm64e-apple-macos15 -isysroot "$PWD/macos-sdk/MacOSX26.1.sdk" \
     -O2 -Wall -Wno-unused-parameter -fuse-ld=lld --ld-path="$PWD/../macos-linker/lld23/bin/ld64.lld" \
     -I"$(dirname "$0")" -bundle -framework CoreFoundation -framework CoreAudio "$input" -o "$out/MacOS/MineAudio"

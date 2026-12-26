@@ -8,6 +8,7 @@ import { connection } from '@kit.NetworkKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { MacPreferences } from './MacPreferences';
 import { MacJournal } from './MacJournal';
+import { MacHostDevices } from './MacHostDevices';
 import {
   cancelImport,
   checkGraphics,
@@ -70,7 +71,10 @@ export class MacRuntimeManager {
   private static filesDir: string = '';
   private static lastStatus: SessionStatus = emptySessionStatus();
   private static nextNetworkCheck: number = 0;
-  private static networkPending: boolean = false;
+  private static networkEpoch: number = 0;
+  private static networkTimeout: number = -1;
+  private static networkTimer: number = -1;
+  private static networkObserver: connection.NetConnection | undefined = undefined;
   private static linkSnapshot: string = '';
 
   // Only publish the selected interface and its current resolver data. A
@@ -114,38 +118,138 @@ export class MacRuntimeManager {
     }
   }
 
-  private static async refreshNetwork(): Promise<void> {
-    if (MacRuntimeManager.networkPending || Date.now() < MacRuntimeManager.nextNetworkCheck) { return; }
-    MacRuntimeManager.networkPending = true;
-    let label = '状态未知';
-    try {
-      const net = await connection.getDefaultNet();
-      if (net.netId === 0) {
-        label = '未连接';
-        MacRuntimeManager.publishLink();
-      } else {
-        const info = await connection.getNetCapabilities(net);
-        const type = info.bearerTypes.includes(connection.NetBearType.BEARER_WIFI) ? 'Wi-Fi' :
-          (info.bearerTypes.includes(connection.NetBearType.BEARER_ETHERNET) ? '以太网' :
-            (info.bearerTypes.includes(connection.NetBearType.BEARER_CELLULAR) ? '移动网络' : '网络'));
-        const validated = info.networkCap?.includes(connection.NetCap.NET_CAPABILITY_VALIDATED) ?? false;
-        label = type + (validated ? ' · 已联网' : ' · 未验证');
-        try {
-          MacRuntimeManager.publishLink(await connection.getConnectionProperties(net), validated);
-        } catch (_) {
-          MacRuntimeManager.publishLink();
-        }
-      }
-    } catch (_) {
-      label = '状态未知';
-      MacRuntimeManager.publishLink();
-    } finally {
-      MacRuntimeManager.nextNetworkCheck = Date.now() + 4000;
-      MacRuntimeManager.networkPending = false;
+  // macHostBearer describes the selected default only. A powered radio or
+  // an unrelated secondary network cannot establish Wi-Fi association.
+  private static defaultBearer(types: connection.NetBearType[]): number {
+    if (types.includes(connection.NetBearType.BEARER_VPN)) { return 4; }
+    if (types.length === 0) { return 0; }
+    if (types.length !== 1) { return 6; }
+    switch (types[0]) {
+      case connection.NetBearType.BEARER_WIFI: return 1;
+      case connection.NetBearType.BEARER_ETHERNET: return 2;
+      case connection.NetBearType.BEARER_CELLULAR: return 3;
+      case connection.NetBearType.BEARER_BLUETOOTH: return 5;
+      default: return 6;
+    }
+  }
+
+  private static setNetwork(label: string, bearer: number, props?: connection.ConnectionProperties,
+    validated: boolean = false): void {
+    MacRuntimeManager.publishLink(props, validated);
+    // Only expose an exact, canonical station interface. Zero means that
+    // the default network cannot identify a local Wi-Fi adapter.
+    const name = props?.interfaceName ?? '';
+    let unit = 0;
+    if (bearer === 1 && /^(?:wlan|wifi)(?:0|[1-9][0-9]{0,2})$/.test(name)) {
+      const index = Number(name.slice(4));
+      if (index <= 255) { unit = index + (name.startsWith('wlan') ? 1 : 257); }
+    }
+    if (AppStorage.get<number>('macHostWifiUnit') !== unit) {
+      AppStorage.setOrCreate('macHostWifiUnit', unit);
+    }
+    if (AppStorage.get<number>('macHostBearer') !== bearer) {
+      AppStorage.setOrCreate('macHostBearer', bearer);
     }
     if (AppStorage.get<string>('macHostNetwork') !== label) {
       AppStorage.setOrCreate('macHostNetwork', label);
       hilog.info(0x1200, 'IHarmony', 'macOS host network %{public}s', label);
+    }
+  }
+
+  private static invalidateNetworkRequest(): void {
+    ++MacRuntimeManager.networkEpoch;
+    if (MacRuntimeManager.networkTimeout >= 0) {
+      clearTimeout(MacRuntimeManager.networkTimeout);
+      MacRuntimeManager.networkTimeout = -1;
+    }
+  }
+
+  // NetworkKit can deliver lost, available, capabilities and addresses in
+  // one handover. Invalidate the previous request immediately, then read
+  // the current default once for this burst, ignoring the event payload.
+  private static networkChanged(): void {
+    MacRuntimeManager.invalidateNetworkRequest();
+    if (MacRuntimeManager.networkTimer >= 0) { return; }
+    MacRuntimeManager.networkTimer = setTimeout(() => {
+      MacRuntimeManager.networkTimer = -1;
+      MacRuntimeManager.nextNetworkCheck = 0;
+      void MacRuntimeManager.refreshNetwork();
+    }, 100);
+  }
+
+  private static unregisterNetwork(observer: connection.NetConnection): void {
+    try { observer.unregister(() => {}); } catch (_) {}
+  }
+
+  private static watchNetwork(): void {
+    try {
+      const observer = connection.createNetConnection();
+      const changed = (): void => {
+        if (MacRuntimeManager.networkObserver === observer) { MacRuntimeManager.networkChanged(); }
+      };
+      observer.on('netAvailable', changed);
+      observer.on('netLost', changed);
+      observer.on('netUnavailable', changed);
+      observer.on('netCapabilitiesChange', changed);
+      observer.on('netConnectionPropertiesChange', changed);
+      MacRuntimeManager.networkObserver = observer;
+      observer.register((error) => {
+        if (MacRuntimeManager.networkObserver !== observer) {
+          if (!error) { MacRuntimeManager.unregisterNetwork(observer); }
+        } else if (error) {
+          MacRuntimeManager.networkObserver = undefined;
+        }
+      });
+    } catch (_) {
+      // Keep polling when the provider cannot register an observer.
+      MacRuntimeManager.networkObserver = undefined;
+    }
+  }
+
+  private static async refreshNetwork(): Promise<void> {
+    const now = Date.now();
+    if (MacRuntimeManager.pollTimer < 0 || MacRuntimeManager.networkTimer >= 0 ||
+      (now < MacRuntimeManager.nextNetworkCheck && MacRuntimeManager.nextNetworkCheck - now <= 4000)) { return; }
+    MacRuntimeManager.invalidateNetworkRequest();
+    const epoch = MacRuntimeManager.networkEpoch;
+    MacRuntimeManager.nextNetworkCheck = now + 4000;
+    // A stalled provider cannot pin the last network or block the next poll.
+    MacRuntimeManager.networkTimeout = setTimeout(() => {
+      if (epoch !== MacRuntimeManager.networkEpoch) { return; }
+      MacRuntimeManager.invalidateNetworkRequest();
+      MacRuntimeManager.setNetwork('状态未知', 0);
+    }, 3500);
+    try {
+      const net = await connection.getDefaultNet();
+      if (epoch !== MacRuntimeManager.networkEpoch) { return; }
+      if (net.netId <= 0) {
+        MacRuntimeManager.setNetwork('未连接', 0);
+        return;
+      }
+      const info = await connection.getNetCapabilities(net);
+      if (epoch !== MacRuntimeManager.networkEpoch) { return; }
+      const bearer = MacRuntimeManager.defaultBearer(info.bearerTypes);
+      const names = ['网络', 'Wi-Fi', '以太网', '移动网络', 'VPN', '蓝牙网络', '其他网络'];
+      const portal = info.networkCap?.includes(connection.NetCap.NET_CAPABILITY_PORTAL) ?? false;
+      const checking = info.networkCap?.includes(connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY) ?? false;
+      const validated = !checking && !portal &&
+        (info.networkCap?.includes(connection.NetCap.NET_CAPABILITY_VALIDATED) ?? false);
+      const status = portal ? '需登录' : (checking ? '验证中' : (validated ? '已联网' : '未验证'));
+      let props: connection.ConnectionProperties | undefined = undefined;
+      try { props = await connection.getConnectionProperties(net); } catch (_) {}
+      if (epoch !== MacRuntimeManager.networkEpoch) { return; }
+      // Also catch a switch while running in poll-only mode.
+      const current = await connection.getDefaultNet();
+      if (epoch !== MacRuntimeManager.networkEpoch) { return; }
+      if (current.netId !== net.netId) {
+        MacRuntimeManager.networkChanged();
+        return;
+      }
+      MacRuntimeManager.setNetwork(names[bearer] + ' · ' + status, bearer, props, validated);
+    } catch (_) {
+      if (epoch === MacRuntimeManager.networkEpoch) { MacRuntimeManager.setNetwork('状态未知', 0); }
+    } finally {
+      if (epoch === MacRuntimeManager.networkEpoch) { MacRuntimeManager.invalidateNetworkRequest(); }
     }
   }
 
@@ -182,10 +286,14 @@ export class MacRuntimeManager {
 
   static ensurePolling(): void {
     if (MacRuntimeManager.pollTimer >= 0) { return; }
-    MacRuntimeManager.pollNow();
     MacRuntimeManager.pollTimer = setInterval(() => {
       MacRuntimeManager.pollNow();
     }, 1000);
+    MacRuntimeManager.nextNetworkCheck = 0;
+    AppStorage.setOrCreate('macHostBearer', 0);
+    AppStorage.setOrCreate('macHostWifiUnit', 0);
+    MacRuntimeManager.watchNetwork();
+    MacRuntimeManager.pollNow();
   }
 
   static stopPolling(): void {
@@ -193,10 +301,19 @@ export class MacRuntimeManager {
       clearInterval(MacRuntimeManager.pollTimer);
       MacRuntimeManager.pollTimer = -1;
     }
+    MacRuntimeManager.invalidateNetworkRequest();
+    if (MacRuntimeManager.networkTimer >= 0) {
+      clearTimeout(MacRuntimeManager.networkTimer);
+      MacRuntimeManager.networkTimer = -1;
+    }
+    const observer = MacRuntimeManager.networkObserver;
+    MacRuntimeManager.networkObserver = undefined;
+    if (observer) { MacRuntimeManager.unregisterNetwork(observer); }
   }
 
   static pollNow(): SessionStatus {
     void MacRuntimeManager.refreshNetwork();
+    void MacHostDevices.refresh();
     const status = MacRuntimeManager.readStatus();
     MacRuntimeManager.lastStatus = status;
     MacJournal.sample(status);
@@ -245,6 +362,8 @@ export class MacRuntimeManager {
         testProfileReady: parsed.testProfileReady ?? fallback.testProfileReady,
         noWirelessHardware: parsed.noWirelessHardware ?? fallback.noWirelessHardware,
         setupRamdisk: parsed.setupRamdisk ?? fallback.setupRamdisk,
+        applePush: parsed.applePush ?? fallback.applePush,
+        appServices: parsed.appServices ?? fallback.appServices,
         panelSmall: parsed.panelSmall ?? fallback.panelSmall,
         desktopBalanceAvailable: parsed.desktopBalanceAvailable ?? fallback.desktopBalanceAvailable,
         desktopBalance: parsed.desktopBalance ?? fallback.desktopBalance,
@@ -323,6 +442,7 @@ export class MacRuntimeManager {
     MacJournal.flush();
     const showPanel = isPanelMode(mode);
     if (showPanel && mode.startsWith('macos-')) {
+      void MacHostDevices.refresh(true);
       try { await MacPreferences.prepareShares(context); }
       catch (_) {
         hilog.error(0x1200, 'IHarmony', 'Failed to update shared folder grants');

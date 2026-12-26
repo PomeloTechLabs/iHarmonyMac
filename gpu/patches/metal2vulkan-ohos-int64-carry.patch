@@ -1,0 +1,124 @@
+diff --git a/crates/metal2vulkan-runtime/src/ohos_int64.rs b/crates/metal2vulkan-runtime/src/ohos_int64.rs
+index 88df352..fe2e479 100644
+--- a/crates/metal2vulkan-runtime/src/ohos_int64.rs
++++ b/crates/metal2vulkan-runtime/src/ohos_int64.rs
+@@ -15,9 +15,12 @@ pub(crate) fn lower(words: &[u32]) -> Result<Cow<'_, [u32]>, Error> {
+         if width == 0 || width > words.len() - at {
+             return Err(Error::vulkan("invalid SPIR-V")(vk::Result::ERROR_INVALID_SHADER_NV));
+         }
+-        if instruction as u16 == Op::Capability as u16 && width == 2
+-            && words[at + 1] == Capability::Int64 as u32
+-        {
++        let opcode = instruction as u16;
++        if opcode != Op::Capability as u16 {
++            // SPIR-V §2.4 places every OpCapability immediately after the 5-word header.
++            break;
++        }
++        if width == 2 && words[at + 1] == Capability::Int64 as u32 {
+             return match lower_addresses(words) {
+                 Ok(lowered) => Ok(Cow::Owned(lowered)),
+                 Err(reason) => {
+@@ -120,12 +123,9 @@ pub(crate) fn lower_addresses(words: &[u32]) -> Result<Vec<u32>, String> {
+         rewritten.push(inst);
+     }
+     let zero = constant(0);
+-    let one = constant(1);
+     let sign_bit = constant(31);
+-    let (zero_id, one_id, sign_bit_id) = (
+-        zero.result_id.unwrap(), one.result_id.unwrap(), sign_bit.result_id.unwrap(),
+-    );
+-    rewritten.extend([zero, one, sign_bit]);
++    let (zero_id, sign_bit_id) = (zero.result_id.unwrap(), sign_bit.result_id.unwrap());
++    rewritten.extend([zero, sign_bit]);
+     let boolean = boolean.unwrap_or_else(|| {
+         let id = new_id(&mut next);
+         rewritten.push(Instruction::new(Op::TypeBool, None, Some(id), Vec::new()));
+@@ -143,6 +143,7 @@ pub(crate) fn lower_addresses(words: &[u32]) -> Result<Vec<u32>, String> {
+         id
+     });
+     *globals = rewritten;
++    let mut carry_struct = None;
+ 
+     for block in module.functions.iter_mut().flat_map(|f| f.blocks.iter_mut()) {
+         let source = std::mem::take(&mut block.instructions);
+@@ -185,15 +186,17 @@ pub(crate) fn lower_addresses(words: &[u32]) -> Result<Vec<u32>, String> {
+                                               vec![O::IdRef(low), O::IdRef(high)]));
+                 }
+                 (Op::IAdd, [O::IdRef(a), O::IdRef(b)]) if wide(a) && wide(b) => {
++                    let carry_ty = *carry_struct.get_or_insert_with(|| new_id(&mut next));
+                     let [a_low, a_high, b_low, b_high] = [(*a, 0), (*a, 1), (*b, 0), (*b, 1)]
+                         .map(|(id, lane)| emit(out, &mut next, Op::CompositeExtract, uint,
+                                               vec![O::IdRef(id), O::LiteralBit32(lane)]));
+-                    // Preserve the carry out of the low word, as in VKD3D's OHOS query shader.
+-                    let low = emit(out, &mut next, Op::IAdd, uint, vec![O::IdRef(a_low), O::IdRef(b_low)]);
+-                    let overflow = emit(out, &mut next, Op::ULessThan, boolean,
+-                                        vec![O::IdRef(low), O::IdRef(a_low)]);
+-                    let carry = emit(out, &mut next, Op::Select, uint,
+-                                     vec![O::IdRef(overflow), O::IdRef(one_id), O::IdRef(zero_id)]);
++                    // SPIR-V 1.0 OpIAddCarry maps directly to hardware add-with-carry without compare/select.
++                    let sum_carry = emit(out, &mut next, Op::IAddCarry, carry_ty,
++                                         vec![O::IdRef(a_low), O::IdRef(b_low)]);
++                    let low = emit(out, &mut next, Op::CompositeExtract, uint,
++                                   vec![O::IdRef(sum_carry), O::LiteralBit32(0)]);
++                    let carry = emit(out, &mut next, Op::CompositeExtract, uint,
++                                     vec![O::IdRef(sum_carry), O::LiteralBit32(1)]);
+                     let high_sum = emit(out, &mut next, Op::IAdd, uint,
+                                         vec![O::IdRef(a_high), O::IdRef(b_high)]);
+                     let high = emit(out, &mut next, Op::IAdd, uint, vec![O::IdRef(high_sum), O::IdRef(carry)]);
+@@ -211,6 +214,14 @@ pub(crate) fn lower_addresses(words: &[u32]) -> Result<Vec<u32>, String> {
+             }
+         }
+     }
++    if let Some(carry_ty) = carry_struct {
++        module.types_global_values.push(Instruction::new(
++            Op::TypeStruct,
++            None,
++            Some(carry_ty),
++            vec![O::IdRef(uint), O::IdRef(uint)],
++        ));
++    }
+     module.header.as_mut().unwrap().bound = next;
+ 
+     for inst in module.all_inst_iter_mut() {
+@@ -273,3 +284,41 @@ fn emit(out: &mut Vec<Instruction>, next: &mut Word, opcode: Op, ty: Word, args:
+     out.push(Instruction::new(opcode, Some(ty), Some(id), args));
+     id
+ }
++
++#[cfg(test)]
++#[test]
++fn int64_iadd_lowers_with_iadd_carry_and_fast_skips_non_int64() {
++    use rspirv::spirv::{AddressingModel, ExecutionMode, ExecutionModel, MemoryModel};
++    let mut b = rspirv::dr::Builder::new();
++    b.set_version(1, 5);
++    b.capability(Capability::Shader);
++    b.capability(Capability::Int64);
++    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
++    let void = b.type_void();
++    let fn_ty = b.type_function(void, vec![]);
++    let uint = b.type_int(32, 0);
++    let _pair = b.type_vector(uint, 2);
++    let u64_ty = b.type_int(64, 0);
++    let a = b.constant_bit64(u64_ty, 0x0000_0001_ffff_fffe);
++    let c = b.constant_bit64(u64_ty, 0x0000_0000_0000_0005);
++    let func = b.begin_function(void, None, rspirv::spirv::FunctionControl::NONE, fn_ty).unwrap();
++    b.begin_block(None).unwrap();
++    let sum = b.i_add(u64_ty, None, a, c).unwrap();
++    let _low = b.u_convert(uint, None, sum).unwrap();
++    b.ret().unwrap();
++    b.end_function().unwrap();
++    b.entry_point(ExecutionModel::GLCompute, func, "main", vec![]);
++    b.execution_mode(func, ExecutionMode::LocalSize, vec![1, 1, 1]);
++    let words = b.module().assemble();
++
++    let lowered = lower(&words).expect("int64 lowering succeeds");
++    assert!(matches!(lowered, Cow::Owned(_)));
++    let parsed = dr::load_words(&lowered).expect("valid SPIR-V stream");
++    assert!(!parsed.capabilities.iter().any(|i| i.operands == [O::Capability(Capability::Int64)]));
++    assert!(parsed.all_inst_iter().any(|i| i.class.opcode == Op::IAddCarry));
++    assert!(!parsed.all_inst_iter().any(|i| matches!(i.class.opcode, Op::ULessThan | Op::Select)));
++
++    // Lowering a module without Capability::Int64 borrows input with zero allocation.
++    let again = lower(&lowered).expect("no-op pass");
++    assert!(matches!(again, Cow::Borrowed(_)));
++}

@@ -1,0 +1,51 @@
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 065d2c7..2bc8620 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -1290,7 +1290,7 @@ pub(crate) struct Creation<'a> {
+ // A fixed, separate, driver-owned blob for large static graphics pipelines.
+ // Only the reaper does file I/O. Never parse or splice the Vulkan payload.
+ #[cfg(any(target_env = "ohos", test))]
+-const LARGE_LIMIT: u64 = 4 << 20;
++const LARGE_LIMIT: u64 = 16 << 20;
+ 
+ #[cfg(any(target_env = "ohos", test))]
+ fn large_blob<'a>(file: &'a [u8], header: &[u8; 32]) -> Option<&'a [u8]> {
+@@ -1300,14 +1300,14 @@ fn large_blob<'a>(file: &'a [u8], header: &[u8; 32]) -> Option<&'a [u8]> {
+ 
+ #[cfg(any(target_env = "ohos", test))]
+ fn large_static(dynamic: bool, fragment_words: usize) -> bool {
+-    !dynamic && fragment_words >= 192 * 1024
++    !dynamic && fragment_words >= 64 * 1024
+ }
+ 
+ // Drivers may reorder entries on a cheap hit. Preserve the write budget
+ // for growth or for a slow compile that displaced another entry.
+ #[cfg(any(target_env = "ohos", test))]
+ fn large_needs_snapshot(size: u64, previous: Option<u64>, slow: bool, attempts: u8) -> bool {
+-    (33..=LARGE_LIMIT).contains(&size) && attempts < 2
++    (33..=LARGE_LIMIT).contains(&size) && attempts < 6
+         && (slow || size > previous.unwrap_or(0))
+ }
+ 
+@@ -1354,7 +1354,8 @@ fn static_blob_is_bounded_and_device_specific() {
+     data.resize(LARGE_LIMIT as usize + 1, 0);
+     assert!(large_blob(&[frame(&data).as_slice(), data.as_slice()].concat(), &header).is_none());
+     assert!(large_static(false, 199382));
+-    assert!(!large_static(false, 192 * 1024 - 1));
++    assert!(large_static(false, 64 * 1024));
++    assert!(!large_static(false, 64 * 1024 - 1));
+     assert!(!large_static(true, 199382));
+ }
+ 
+@@ -1365,8 +1366,8 @@ fn static_snapshot_skips_warm_lookups_but_keeps_slow_replacements() {
+     assert!(large_needs_snapshot(200, Some(100), false, 1));
+     assert!(!large_needs_snapshot(200, Some(200), false, 0));
+     assert!(!large_needs_snapshot(100, Some(200), false, 0));
+-    assert!(large_needs_snapshot(200, Some(200), true, 1));
+-    assert!(!large_needs_snapshot(200, Some(200), true, 2));
++    assert!(large_needs_snapshot(200, Some(200), true, 5));
++    assert!(!large_needs_snapshot(200, Some(200), true, 6));
+     assert!(!large_needs_snapshot(32, None, true, 0));
+     assert!(!large_needs_snapshot(LARGE_LIMIT + 1, None, true, 0));
+ }

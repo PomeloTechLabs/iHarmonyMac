@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { common } from '@kit.AbilityKit';
+import { displaySync } from '@kit.ArkGraphics2D';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { window } from '@kit.ArkUI';
+import { sessionBrightness } from '../runtime/SessionBrightness';
 import { PanelConnection, PanelFrame } from '../pages/PanelConnection';
 import { setPanelSurface } from 'libiharmony.so';
 import {
@@ -99,7 +101,8 @@ export struct MacSessionView {
   @StorageLink('macHudTransparency') private hudTransparency: number = 20;
 
   @State private pixels: image.PixelMap | undefined = undefined;
-  @StorageLink('macNativePanel') private nativePanel: boolean = false;
+  @StorageLink('macNativePanel') @Watch('syncDisplayRate') private nativePanel: boolean = false;
+  @StorageLink('macHostForeground') @Watch('syncDisplayRate') private hostForeground: boolean = true;
   @StorageLink('macSurfacePixels') private surfacePixels: number = 1920;
   private panelGeneration: number = 0;
   private panelSurface: XComponentController = new XComponentController();
@@ -123,6 +126,9 @@ export struct MacSessionView {
   private composing: boolean = false;
   private imeController: TextInputController = new TextInputController();
   @State private lockedAccessoryUsages: number[] = [];
+  @StorageLink('macWindowBrightness') private windowLevel: number = -1;
+  @StorageLink('macBrightnessError') private brightnessError: boolean = false;
+  @State private brightnessDrag: number = -1;
   @State private windowExpanded: boolean = false;
   private windowChange: Promise<void> = Promise.resolve();
 
@@ -145,7 +151,51 @@ export struct MacSessionView {
   private lastPointerButtons: number = 0;
   private lastDragTime: number = -1;
   private dragTimer: number = -1;
+  private panelRefreshHz: number = 60;
+  private refreshSync: displaySync.DisplaySync | undefined = undefined;
+  private refreshSyncHz: number = 0;
+  private readonly onDisplaySyncFrame: (info: displaySync.IntervalInfo) => void = () => {};
   private lastMemoryHint: number = 0;
+
+  private stopDisplayRate(): void {
+    const ds = this.refreshSync;
+    this.refreshSync = undefined;
+    this.refreshSyncHz = 0;
+    if (!ds) { return; }
+    try {
+      ds.off('frame', this.onDisplaySyncFrame);
+    } catch {
+    }
+    try {
+      ds.stop();
+    } catch {
+    }
+  }
+
+  private syncDisplayRate(): void {
+    const want = this.macos && this.visible && this.active && this.hostForeground &&
+      this.sessionRunning && this.nativePanel && this.on && this.panelRefreshHz > 60;
+    if (!want) {
+      this.stopDisplayRate();
+      return;
+    }
+    const targetHz = Math.min(120, Math.max(60, Math.round(this.panelRefreshHz)));
+    if (this.refreshSync && this.refreshSyncHz === targetHz) { return; }
+    this.stopDisplayRate();
+    try {
+      const ds = displaySync.create();
+      const range: ExpectedFrameRateRange = { expected: targetHz, min: 60, max: targetHz };
+      ds.setExpectedFrameRateRange(range);
+      ds.on('frame', this.onDisplaySyncFrame);
+      ds.start();
+      this.refreshSync = ds;
+      this.refreshSyncHz = targetHz;
+      hilog.info(0x1200, 'IHarmony', 'OHOS panel displaySync expected=%{public}d Hz', targetHz);
+    } catch {
+      this.refreshSync = undefined;
+      this.refreshSyncHz = 0;
+    }
+  }
 
   private onLaunchDeferred(): void {
     if (!this.visible || !this.active || !this.sessionRunning || !this.hasFirstFrame) { return; }
@@ -168,9 +218,16 @@ export struct MacSessionView {
     if (this.visible && this.active) {
       void this.present();
     }
-  }, (on: boolean) => { this.on = on; }, () => {
+  }, (on: boolean, refreshHz?: number) => {
+    this.on = on;
+    if (refreshHz && refreshHz >= 60 && refreshHz <= 240) {
+      this.panelRefreshHz = refreshHz;
+    }
+    this.syncDisplayRate();
+  }, () => {
     this.clearReadback();
     this.nativePanel = true;
+    this.syncDisplayRate();
     this.focusDesktop();
     this.hasFirstFrame = true;
     hilog.info(0x1200, 'IHarmony', 'OHOS panel switched to Vulkan');
@@ -185,10 +242,13 @@ export struct MacSessionView {
     this.loadPreferences();
     if (this.sessionRunning) { this.panel.start(); }
     if (this.active && this.macos) { this.requestFullscreen(true); }
+    this.syncDisplayRate();
   }
 
   aboutToDisappear(): void {
+    void sessionBrightness.release();
     this.visible = false;
+    this.stopDisplayRate();
     this.videoOpen = false;
     if (this.active && this.macos) { this.requestFullscreen(false); }
     this.releaseAllInputs();
@@ -215,8 +275,12 @@ export struct MacSessionView {
   private onRuntimeChanged(): void {
     if (this.sessionRunning) {
       if (this.visible) { this.panel.start(); }
+      this.syncDisplayRate();
       return;
     }
+    this.stopDisplayRate();
+    void sessionBrightness.release();
+    this.brightnessDrag = -1;
     this.releaseAllInputs();
     this.settingsOpen = false;
     this.videoOpen = false;
@@ -233,6 +297,8 @@ export struct MacSessionView {
     if (!this.active) { this.videoOpen = false; }
     if (this.macos) { this.requestFullscreen(this.active); }
     if (!this.active) {
+      void sessionBrightness.release();
+      this.brightnessDrag = -1;
       this.releaseAllInputs();
       this.settingsOpen = false;
       this.keyboardBarOpen = false;
@@ -240,6 +306,7 @@ export struct MacSessionView {
     } else if (this.pending) {
       void this.present();
     }
+    this.syncDisplayRate();
   }
 
   private loadPreferences(): void {
@@ -284,11 +351,12 @@ export struct MacSessionView {
     this.lastPointerX = nx;
     this.lastPointerY = ny;
     if (drag) {
+      const slot = this.panelRefreshHz > 60 ? Math.max(4, Math.floor(1000 / this.panelRefreshHz)) : 16;
       const now = Date.now();
       const elapsed = now - this.lastDragTime;
-      if (this.lastDragTime >= 0 && elapsed >= 0 && elapsed < 16) {
+      if (this.lastDragTime >= 0 && elapsed >= 0 && elapsed < slot) {
         if (this.dragTimer < 0) {
-          this.dragTimer = setTimeout(() => { this.flushDrag(); }, 16 - elapsed);
+          this.dragTimer = setTimeout(() => { this.flushDrag(); }, slot - elapsed);
         }
         return;
       }
@@ -492,7 +560,7 @@ export struct MacSessionView {
       return;
     }
     this.persistControls({ barOpacity: this.controlState.barOpacity, x: this.controlState.x, y: this.controlState.y, expanded: this.controlState.expanded,
-      controlsVisible: true, touchpadMode: this.controlState.touchpadMode });
+      controlsVisible: true, windowSwipe: this.controlState.windowSwipe, touchpadMode: this.controlState.touchpadMode });
     this.editSnapshot = undefined;
     this.editMode = false;
     this.selectedElementId = '';
@@ -545,6 +613,7 @@ export struct MacSessionView {
       y: this.controlState.y,
       expanded: this.controlState.expanded,
       controlsVisible: true,
+      windowSwipe: this.controlState.windowSwipe,
       touchpadMode: this.controlState.touchpadMode
     });
     this.presetsExpanded = false;
@@ -561,6 +630,22 @@ export struct MacSessionView {
     this.keyboardBarOpen = !this.keyboardBarOpen;
     this.composing = false;
     setTimeout(() => { if (this.visible) { this.focusDesktop(); } }, 80);
+  }
+
+  private canSwitchWindow(): boolean {
+    return this.controlState.windowSwipe !== 0 && this.visible && this.active && this.hostForeground &&
+      this.sessionRunning && this.macos && this.on && (this.nativePanel || !!this.pixels) &&
+      !this.editMode && !this.settingsOpen && !this.videoOpen && !this.keyboardBarOpen &&
+      !this.shouldShowBootOverlay();
+  }
+
+  private switchWindow(next: boolean): void {
+    if (!this.canSwitchWindow() || this.lastPointerButtons !== 0) { return; }
+    try {
+      if (!this.context().windowStage.getMainWindowSync().isFocused()) { return; }
+    } catch (_) { return; }
+    this.flushDrag();
+    this.panel.switchWindow(this.controlState.windowSwipe, next);
   }
 
   private seenKeyboard: boolean = false;
@@ -654,6 +739,60 @@ export struct MacSessionView {
               this.settingsOpen = false;
               this.videoOpen = true;
             })
+        }.width('100%')
+
+        Column({ space: 6 }) {
+          Row({ space: 10 }) {
+            Text('窗口亮度').fontSize(13).fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.mac_text')).layoutWeight(1)
+            Text(this.brightnessDrag >= 0 ? this.brightnessDrag + '%' :
+              (this.windowLevel < 0 ? '跟随系统' : this.windowLevel + '%'))
+              .fontSize(12).fontColor($r('app.color.mac_muted'))
+            Button('恢复系统亮度').height(28).fontSize(12).padding({ left: 10, right: 10 })
+              .backgroundColor($r('app.color.mac_selected')).fontColor($r('app.color.mac_accent'))
+              .onClick(() => { this.brightnessDrag = -1; void sessionBrightness.set(-1); })
+          }.width('100%')
+          Slider({ value: this.brightnessDrag >= 0 ? this.brightnessDrag :
+            (this.windowLevel < 0 ? 50 : this.windowLevel), min: 5, max: 100, step: 1 })
+            .selectedColor($r('app.color.mac_accent'))
+            .onChange((value: number, mode: SliderChangeMode) => {
+              this.brightnessDrag = Math.round(value);
+              if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+                void sessionBrightness.set(value);
+                this.brightnessDrag = -1;
+              }
+            })
+          Text(this.brightnessError ? '未能调整窗口亮度，请使用鸿蒙控制中心。' :
+            '仅当前台窗口获得焦点时生效，离开桌面后恢复。')
+            .fontSize(11.5).fontColor($r('app.color.mac_muted')).width('100%')
+        }.width('100%')
+
+        Column({ space: 8 }) {
+          Text('三指左右滑动').fontSize(13).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.mac_text')).width('100%')
+          Row({ space: 4 }) {
+            ForEach(['关闭', '全屏与桌面', '应用', '应用内窗口'], (title: string, idx: number) => {
+              Button(title, { type: ButtonType.Normal })
+                .height(30).fontSize(12).borderRadius(7).padding({ left: 2, right: 2 })
+                .layoutWeight(idx === 0 || idx === 2 ? 1 : 1.9)
+                .backgroundColor(this.controlState.windowSwipe === idx ?
+                  $r('app.color.mac_accent_fill') : $r('app.color.mac_surface_alt'))
+                .fontColor(this.controlState.windowSwipe === idx ?
+                  $r('app.color.mac_on_accent') : $r('app.color.mac_text'))
+                .onClick(() => {
+                  this.controlState.windowSwipe = idx;
+                  MacPreferences.saveSessionControl(this.context(), this.controlState);
+                })
+            }, (title: string) => title)
+          }.width('100%')
+          if (this.controlState.windowSwipe !== 0) {
+            Text(this.controlState.windowSwipe === 1 ?
+              '在桌面上三指左滑进入右侧空间，右滑返回。需先打开全屏窗口或另一个桌面。' :
+              (this.controlState.windowSwipe === 2 ? '三指左右滑动切换 macOS 应用。' : '三指左右滑动切换当前应用的窗口。'))
+              .fontSize(11.5).fontColor($r('app.color.mac_muted')).width('100%')
+            Text('若实体触控板的三指手势由鸿蒙接管，可在悬浮栏上双指横滑，或点按左右箭头。')
+              .fontSize(11.5).fontColor($r('app.color.mac_muted')).width('100%')
+          }
         }.width('100%')
 
         // Performance HUD mode
@@ -925,6 +1064,8 @@ export struct MacSessionView {
         controlBarY: this.controlState.y,
         controlBarExpanded: this.controlState.expanded,
         keyboardBarVisible: this.keyboardBarOpen,
+        swipeEnabled: this.canSwitchWindow(),
+        onWindowSwitch: (next: boolean) => { this.switchWindow(next); },
         panelOffsetX: this.panelOffsetX(),
         panelOffsetY: this.panelOffsetY(),
         panelWidth: this.panelWidth(),
@@ -935,6 +1076,7 @@ export struct MacSessionView {
             barOpacity: this.controlState.barOpacity,
             x: x, y: y, expanded: this.controlState.expanded,
             controlsVisible: this.controlState.controlsVisible,
+            windowSwipe: this.controlState.windowSwipe,
             touchpadMode: this.controlState.touchpadMode
           });
         },
@@ -943,6 +1085,7 @@ export struct MacSessionView {
             barOpacity: this.controlState.barOpacity,
             x: this.controlState.x, y: this.controlState.y, expanded: expanded,
             controlsVisible: this.controlState.controlsVisible,
+            windowSwipe: this.controlState.windowSwipe,
             touchpadMode: this.controlState.touchpadMode
           });
         },
@@ -959,6 +1102,7 @@ export struct MacSessionView {
             x: this.controlState.x, y: this.controlState.y,
             expanded: this.controlState.expanded,
             controlsVisible: visible,
+            windowSwipe: this.controlState.windowSwipe,
             touchpadMode: this.controlState.touchpadMode
           });
         },
@@ -968,6 +1112,7 @@ export struct MacSessionView {
             x: this.controlState.x, y: this.controlState.y,
             expanded: this.controlState.expanded,
             controlsVisible: this.controlState.controlsVisible,
+            windowSwipe: this.controlState.windowSwipe,
             touchpadMode: enabled
           });
         },

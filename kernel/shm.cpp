@@ -4,8 +4,10 @@
 
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <signal.h>
 
@@ -33,12 +35,20 @@ struct Block {  // header in front of every allocation
   Block* next;    // free list link
 };
 
+struct DeadHost {
+  std::atomic<uint32_t> seq{0};
+  std::atomic<uint32_t> pid{0};
+};
+
 struct Header {
+  static constexpr uint32_t kDeadRing = 256;
   Lock lock;
   uint64_t bump;  // offset of the first unused byte
   Block* free_class[kClasses];
   Block* free_large;
   Block* cold[kClasses];  // already processed, reused after the warm list
+  std::atomic<uint32_t> death_seq{1};
+  DeadHost dead[kDeadRing];
 };
 
 Header* g_hdr;
@@ -61,45 +71,299 @@ constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
 
 inline uint64_t ticks() {
+#if defined(__aarch64__)
   uint64_t t;
   asm volatile("mrs %0, cntvct_el0" : "=r"(t));
   return t;
+#else
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+#endif
 }
 inline uint64_t tick_rate() {
+#if defined(__aarch64__)
   uint64_t f;
   asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
   return f;
+#else
+  return 1000000000ull;
+#endif
+}
+inline void cpu_yield() {
+#if defined(__aarch64__)
+  asm volatile("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+  asm volatile("pause");
+#else
+  sched_yield();
+#endif
 }
 
-// Does thread `tid` (of any process) still run? /proc/<tid>/stat: "pid (comm) state ...";
-// a zombie (a main thread that ended, a process nobody has reaped yet) holds nothing.
-bool thread_alive(uint32_t tid) {
-  char path[40], buf[256];
-  snprintf(path, sizeof path, "/proc/%u/stat", tid);
+// Process-private, TLS-free tracking of threads currently inside a shm::Lock
+// critical section so SIGTERM can defer process death until the microsecond
+// critical section finishes and releases the lock cleanly.
+struct LockHolder {
+  std::atomic<uint32_t> tid{0};
+  std::atomic<uint32_t> depth{0};
+};
+constexpr int kMaxLockHolders = 64;
+LockHolder g_lock_holders[kMaxLockHolders];
+std::atomic<uint32_t> g_active_shm_locks{0};
+std::atomic<int> g_pending_term{0};
+
+[[noreturn]] void terminate_now() {
+  struct sigaction dfl{};
+  dfl.sa_handler = SIG_DFL;
+  sigemptyset(&dfl.sa_mask);
+  sigaction(SIGTERM, &dfl, nullptr);
+  sigset_t unblock;
+  sigemptyset(&unblock);
+  sigaddset(&unblock, SIGTERM);
+  sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
+  syscall(SYS_tgkill, getpid(), static_cast<pid_t>(syscall(SYS_gettid)), SIGTERM);
+  kill(getpid(), SIGTERM);
+  _exit(128 + SIGTERM);
+}
+
+void shm_term_handler(int) {
+  g_pending_term.store(SIGTERM, std::memory_order_seq_cst);
+  const uint32_t me = static_cast<uint32_t>(syscall(SYS_gettid));
+  for (int i = 0; i < kMaxLockHolders; ++i) {
+    if (g_lock_holders[i].tid.load(std::memory_order_seq_cst) == me) {
+      // This thread holds a shared lock (or is in the acquire CAS window);
+      // return so it unlocks and calls terminate_now() immediately after.
+      return;
+    }
+  }
+  // Wait briefly for any sibling thread holding a shared lock to finish.
+  for (int i = 0; i < 50 && g_active_shm_locks.load(std::memory_order_seq_cst) > 0; ++i) {
+    struct timespec ts{0, 1000000};
+    nanosleep(&ts, nullptr);
+  }
+  terminate_now();
+}
+
+int term_guard_enter(uint32_t tid) {
+  int slot = -1;
+  uint32_t new_depth = 1;
+  for (int i = 0; i < kMaxLockHolders; ++i) {
+    if (g_lock_holders[i].tid.load(std::memory_order_relaxed) == tid) {
+      new_depth = g_lock_holders[i].depth.fetch_add(1, std::memory_order_seq_cst) + 1;
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    for (int i = 0; i < kMaxLockHolders; ++i) {
+      uint32_t zero = 0;
+      if (g_lock_holders[i].tid.compare_exchange_strong(zero, tid, std::memory_order_seq_cst)) {
+        g_lock_holders[i].depth.store(1, std::memory_order_seq_cst);
+        slot = i;
+        break;
+      }
+    }
+  }
+  g_active_shm_locks.fetch_add(1, std::memory_order_seq_cst);
+  if (g_pending_term.load(std::memory_order_seq_cst) != 0 && new_depth == 1) {
+    const uint32_t prev = g_active_shm_locks.fetch_sub(1, std::memory_order_seq_cst);
+    if (slot >= 0) {
+      g_lock_holders[slot].depth.store(0, std::memory_order_seq_cst);
+      g_lock_holders[slot].tid.store(0, std::memory_order_seq_cst);
+    }
+    if (prev == 1) terminate_now();
+    for (;;) pause();
+  }
+  return slot;
+}
+
+void term_guard_leave_slot(int slot) {
+  const uint32_t prev = g_active_shm_locks.fetch_sub(1, std::memory_order_seq_cst);
+  if (slot >= 0) {
+    if (g_lock_holders[slot].depth.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+      g_lock_holders[slot].tid.store(0, std::memory_order_seq_cst);
+    }
+  }
+  if (prev == 1 && g_pending_term.load(std::memory_order_seq_cst) != 0) {
+    terminate_now();
+  }
+}
+
+void term_guard_leave_tid(uint32_t tid) {
+  int slot = -1;
+  for (int i = 0; i < kMaxLockHolders; ++i) {
+    if (g_lock_holders[i].tid.load(std::memory_order_relaxed) == tid) {
+      slot = i;
+      break;
+    }
+  }
+  term_guard_leave_slot(slot);
+}
+
+uint32_t current_death_seq() {
+  if (!g_hdr) return 0;
+  uint32_t s = g_hdr->death_seq.load(std::memory_order_acquire);
+  return s ? s : 1;
+}
+
+bool is_host_marked_dead(uint32_t pid, uint32_t lock_seq) {
+  if (!g_hdr || pid <= 1 || lock_seq == 0) return false;
+  for (uint32_t i = 0; i < Header::kDeadRing; ++i) {
+    const auto& slot = g_hdr->dead[i];
+    const uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+    if (!s1 || static_cast<int32_t>(s1 - lock_seq) <= 0) continue;
+    const uint32_t spid = slot.pid.load(std::memory_order_acquire);
+    const uint32_t s2 = slot.seq.load(std::memory_order_acquire);
+    if (s1 == s2 && spid == pid) return true;
+  }
+  return false;
+}
+
+int proc_stat_state(const char* path) {
+  // Returns: 1 = alive, 0 = confirmed zombie/dead, -1 = unreadable/missing.
+  char buf[256];
   int fd = open(path, O_RDONLY | O_CLOEXEC);
-  // Hidden procfs entries can return ENOENT for a live owner. Never
-  // steal a live thread's lock. Signal zero is only an existence check.
-  if (fd < 0) return kill(static_cast<pid_t>(tid), 0) == 0 || errno != ESRCH;
+  if (fd < 0) return -1;
   ssize_t n = read(fd, buf, sizeof buf - 1);
   close(fd);
-  if (n <= 0) return kill(static_cast<pid_t>(tid), 0) == 0 || errno != ESRCH;
+  if (n <= 0) return -1;
   buf[n] = 0;
   const char* paren = strrchr(buf, ')');
-  return !(paren && paren[1] == ' ' && (paren[2] == 'Z' || paren[2] == 'X'));
+  if (paren && paren[1] == ' ' && (paren[2] == 'Z' || paren[2] == 'X')) return 0;
+  return 1;
+}
+
+// Does lock owner (thread `tid` in host process `pid`) still run?
+// Production HarmonyOS NEXT can hide /proc/<other_pid>/stat and reject
+// cross-process kill(0) with EPERM, while unreaped zombies return 0 from
+// kill(0). Check in order:
+//   1. Same host process: tgkill + /proc/self/task/<tid>/stat.
+//   2. Shared dead-host ring recorded by parent waitid/waitpid.
+//   3. pidfd_open(pid) + poll(POLLIN): detects both reaped (ESRCH) and
+//      unreaped zombie (POLLIN) processes without needing /proc.
+//   4. Non-consuming waitid(P_PID, ..., WNOWAIT) for our own zombie children.
+//   5. /proc/<tid>/stat and kill(0) == -1/ESRCH fallback.
+// Never steal a live thread's lock when liveness cannot be disproved.
+bool owner_alive(uint32_t tid, uint32_t pid, uint32_t death_seq) {
+  const uint32_t self_pid = static_cast<uint32_t>(getpid());
+
+  if (pid == self_pid) {
+    if (syscall(SYS_tgkill, static_cast<pid_t>(self_pid), static_cast<pid_t>(tid), 0) < 0 &&
+        errno == ESRCH) {
+      return false;
+    }
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/task/%u/stat", tid);
+    if (proc_stat_state(path) == 0) return false;
+    return true;
+  }
+
+  if (pid > 1 && is_host_marked_dead(pid, death_seq)) return false;
+
+  const uint32_t check_pid = pid > 1 ? pid : tid;
+  if (check_pid > 1) {
+    int pfd = static_cast<int>(syscall(SYS_pidfd_open, static_cast<pid_t>(check_pid), 0));
+    if (pfd >= 0) {
+      struct pollfd pf{pfd, POLLIN, 0};
+      int pr;
+      do { pr = poll(&pf, 1, 0); } while (pr < 0 && errno == EINTR);
+      close(pfd);
+      if (pr > 0 && (pf.revents & (POLLIN | POLLHUP))) return false;
+      // Host process is alive. If procfs is visible for this process and the
+      // specific worker thread is gone or zombie, treat the owner as dead.
+      if (pid > 1 && tid != pid) {
+        char ppath[48], tpath[64];
+        snprintf(ppath, sizeof ppath, "/proc/%u/stat", pid);
+        if (proc_stat_state(ppath) == 1) {
+          snprintf(tpath, sizeof tpath, "/proc/%u/task/%u/stat", pid, tid);
+          const int tst = proc_stat_state(tpath);
+          if (tst == 0 || (tst < 0 && errno == ENOENT)) return false;
+        }
+      }
+      return true;
+    }
+    if (errno == ESRCH) return false;
+    siginfo_t si{};
+    if (waitid(P_PID, static_cast<id_t>(check_pid), &si, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+        si.si_pid == static_cast<pid_t>(check_pid)) {
+      if (pid > 1) note_host_dead(static_cast<pid_t>(pid));
+      return false;
+    }
+  }
+
+  char path[48];
+  snprintf(path, sizeof path, "/proc/%u/stat", tid);
+  if (int st = proc_stat_state(path); st >= 0) return st == 1;
+  if (pid > 1 && pid != tid) {
+    snprintf(path, sizeof path, "/proc/%u/stat", pid);
+    if (int st = proc_stat_state(path); st >= 0) return st == 1;
+  }
+  if (check_pid > 1 && kill(static_cast<pid_t>(check_pid), 0) < 0 && errno == ESRCH) return false;
+  if (check_pid != tid && kill(static_cast<pid_t>(tid), 0) < 0 && errno == ESRCH) return false;
+  return true;
 }
 
 }  // namespace
 
+void install_term_guard() {
+  struct sigaction sa{};
+  sa.sa_handler = shm_term_handler;
+  sa.sa_flags = SA_RESTART | SA_ONSTACK;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGTERM, &sa, nullptr);
+}
+
+void reset_after_fork() {
+  for (int i = 0; i < kMaxLockHolders; ++i) {
+    g_lock_holders[i].depth.store(0, std::memory_order_relaxed);
+    g_lock_holders[i].tid.store(0, std::memory_order_relaxed);
+  }
+  g_active_shm_locks.store(0, std::memory_order_relaxed);
+  g_pending_term.store(0, std::memory_order_relaxed);
+  note_host_alive(getpid());
+}
+
+void note_host_dead(pid_t pid) {
+  if (!g_hdr || pid <= 1) return;
+  uint32_t seq = g_hdr->death_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+  if (seq == 0) seq = g_hdr->death_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+  auto& slot = g_hdr->dead[(seq - 2) % Header::kDeadRing];
+  slot.seq.store(0, std::memory_order_release);
+  slot.pid.store(static_cast<uint32_t>(pid), std::memory_order_relaxed);
+  slot.seq.store(seq, std::memory_order_release);
+}
+
+void note_host_alive(pid_t pid) {
+  if (!g_hdr || pid <= 1) return;
+  const uint32_t target = static_cast<uint32_t>(pid);
+  for (uint32_t i = 0; i < Header::kDeadRing; ++i) {
+    auto& slot = g_hdr->dead[i];
+    if (slot.pid.load(std::memory_order_relaxed) == target) {
+      slot.seq.store(0, std::memory_order_release);
+      slot.pid.store(0, std::memory_order_relaxed);
+    }
+  }
+  g_hdr->death_seq.fetch_add(1, std::memory_order_acq_rel);
+}
+
 void Lock::lock(const std::atomic<uint32_t>* site) {
-  uint32_t tid = static_cast<uint32_t>(gettid());
+  const uint32_t tid = static_cast<uint32_t>(gettid());
+  const uint32_t self_pid = static_cast<uint32_t>(getpid());
   bool waited = false, looked = false;
   uint32_t last_owner = 0, consecutive_timeouts = 0;
   while (true) {
     uint32_t v = s_.load(std::memory_order_relaxed);
     if ((v & kTid) == 0) {
       // Free: take it. After a wait keep the waiters bit, others may still sleep on it.
-      uint32_t nv = tid | (waited || (v & kWaiters) ? kWaiters : 0);
-      if (s_.compare_exchange_weak(v, nv, std::memory_order_acquire)) return;
+      const uint32_t my_dseq = current_death_seq();
+      const uint32_t nv = tid | (waited || (v & kWaiters) ? kWaiters : 0);
+      const int slot = term_guard_enter(tid);
+      if (s_.compare_exchange_weak(v, nv, std::memory_order_acquire)) {
+        owner_death_seq_.store(my_dseq, std::memory_order_relaxed);
+        owner_pid_.store(self_pid, std::memory_order_release);
+        return;
+      }
+      term_guard_leave_slot(slot);
       continue;
     }
     if (!looked) {
@@ -112,7 +376,7 @@ void Lock::lock(const std::atomic<uint32_t>* site) {
       }();
       uint64_t t0 = ticks();
       do {
-        asm volatile("yield");
+        cpu_yield();
         v = s_.load(std::memory_order_relaxed);
       } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
       continue;
@@ -130,27 +394,44 @@ void Lock::lock(const std::atomic<uint32_t>* site) {
         last_owner = owner;
         consecutive_timeouts = 0;
       }
+      // Snapshot (owner, owner_pid, owner_death_seq) consistently.
+      const uint32_t cur1 = s_.load(std::memory_order_acquire);
+      if ((cur1 & kTid) != owner) continue;
+      const uint32_t opid = owner_pid_.load(std::memory_order_acquire);
+      const uint32_t oseq = owner_death_seq_.load(std::memory_order_relaxed);
+      const uint32_t cur2 = s_.load(std::memory_order_acquire);
+      if ((cur2 & kTid) != owner) continue;
       if (++consecutive_timeouts == 50 && (log_on(Log::kFrames) || log_on(Log::kLoad))) {
         const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
         const auto anchor = reinterpret_cast<uintptr_t>(&wake_all);
-        logf("ikernel: shared lock wait tid=%u owner=%u lock=%p owner_site=%u caller_delta=%lld",
-             tid, owner, static_cast<void*>(this), site ? site->load(std::memory_order_relaxed) : 0,
+        logf("ikernel: shared lock wait tid=%u owner=%u owner_pid=%u lock=%p owner_site=%u caller_delta=%lld",
+             tid, owner, opid, static_cast<void*>(this), site ? site->load(std::memory_order_relaxed) : 0,
              static_cast<long long>(caller - anchor));
       }
-      if (thread_alive(owner)) continue;
+      if (owner_alive(owner, opid, oseq)) continue;
       // The owner died holding it (SIGKILL from launchd, a crash inside the kernel):
       // whoever replaces the dead owner's word has the lock.
-      if (s_.compare_exchange_strong(v, tid | kWaiters, std::memory_order_acquire)) {
-        logf("ikernel: recovered a lock whose owner (thread %u) died", v & kTid);
+      const uint32_t my_dseq = current_death_seq();
+      const int slot = term_guard_enter(tid);
+      uint32_t expected = cur2;
+      if (s_.compare_exchange_strong(expected, tid | kWaiters, std::memory_order_acquire)) {
+        owner_death_seq_.store(my_dseq, std::memory_order_relaxed);
+        owner_pid_.store(self_pid, std::memory_order_release);
+        logf("ikernel: recovered a lock whose owner (thread %u, pid %u) died", owner, opid);
         return;
       }
+      term_guard_leave_slot(slot);
     }
   }
 }
 
 void Lock::unlock() {
+  const uint32_t tid = static_cast<uint32_t>(gettid());
+  owner_pid_.store(0, std::memory_order_relaxed);
+  owner_death_seq_.store(0, std::memory_order_relaxed);
   uint32_t v = s_.exchange(0, std::memory_order_release);
   if (v & kWaiters) syscall(SYS_futex, &s_, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+  term_guard_leave_tid(tid);
 }
 
 void futex_wake_one(std::atomic<uint32_t>* w) {

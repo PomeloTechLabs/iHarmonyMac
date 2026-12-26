@@ -835,9 +835,55 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(KERN_SUCCESS);
       return 0;
     case gen::MIG_mach_vm_inherit:
-    case gen::MIG_mach_vm_behavior_set:
       n = r.simple(KERN_SUCCESS);
       return 0;
+    case gen::MIG_mach_vm_behavior_set:
+    case gen::MIG_vm_behavior_set: {
+      // address, size, new_behavior (XNU mach_vm.defs / 64-bit vm_map.defs).
+      if (!loader::macos_profile()) {
+        n = r.simple(KERN_SUCCESS);
+        return 0;
+      }
+      if (kind != Kobj::kTask ||
+          rq.kobj_data != static_cast<uint64_t>(ipc::current_task()) ||
+          (rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 52) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const uint64_t addr = arg<uint64_t>(rq, 0);
+      const uint64_t size = arg<uint64_t>(rq, 8);
+      const int32_t behavior = arg<int32_t>(rq, 16);
+      if (behavior < 0 || behavior > 12) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      if (!size) {
+        n = r.simple(KERN_SUCCESS);
+        return 0;
+      }
+      if (size > UINT64_MAX - addr) {
+        n = r.simple(1);  // KERN_INVALID_ADDRESS
+        return 0;
+      }
+      // Match XNU vm_user.c: trunc_page(address) .. round_page(address + size).
+      const uint64_t lo = vm::round_down(addr);
+      const uint64_t hi = vm::round_up(addr + size);
+      if (hi < lo || !vm::range_in_guest(lo, hi - lo)) {
+        n = r.simple(1);  // KERN_INVALID_ADDRESS
+        return 0;
+      }
+      if (behavior == 6 /* VM_BEHAVIOR_FREE */ || behavior == 8 /* VM_BEHAVIOR_REUSABLE */) {
+        vm::discard_reusable(lo, hi - lo);
+        n = r.simple(KERN_SUCCESS);
+        return 0;
+      }
+      if (behavior == 12 /* VM_BEHAVIOR_ZERO */) {
+        n = r.simple(vm::zero_range(lo, hi - lo));
+        return 0;
+      }
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    }
     case gen::MIG_mach_vm_map: {
       // [object port] address, size, mask, flags, offset, copy, cur, max, inheritance
       uint64_t addr = arg<uint64_t>(rq, 0);

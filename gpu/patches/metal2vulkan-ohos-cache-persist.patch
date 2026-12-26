@@ -1,0 +1,463 @@
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 2bc8620..e6284b5 100755
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -1071,6 +1071,10 @@ pub(crate) struct Caches {
+     #[cfg(target_env = "ohos")]
+     checkpoints: AtomicUsize,
+     #[cfg(target_env = "ohos")]
++    last_saved_at: AtomicU64,
++    #[cfg(target_env = "ohos")]
++    defer_until: AtomicU64,
++    #[cfg(target_env = "ohos")]
+     large: Mutex<Option<LargeCache>>,
+     /// [`PIPELINE_CACHE_BOUND`], lower in a test.
+     bound: AtomicU64,
+@@ -1182,6 +1186,9 @@ struct Pipelines {
+     /// The size of the current cache's data when the blob was last written from it, or its write
+     /// skipped past the bound, or when it was made: what the next write must grow past.
+     written: u64,
++    /// Framed length+checksum of the last blob written or seeded, to skip identical writes.
++    #[cfg(target_env = "ohos")]
++    written_frame: Option<[u8; 24]>,
+ }
+ 
+ /// A `VkPipelineCache` of the device's, held by each creation through it.
+@@ -1298,16 +1305,39 @@ fn large_blob<'a>(file: &'a [u8], header: &[u8; 32]) -> Option<&'a [u8]> {
+     unframe(file).filter(|data| data.len() > header.len() && data.starts_with(header))
+ }
+ 
++#[cfg(any(target_env = "ohos", test))]
++const OHOS_COMMON_STEP_BYTES: u64 = 64 << 10;
++#[cfg(any(target_env = "ohos", test))]
++const OHOS_COMMON_MAX_BYTES: u64 = 16 << 20;
++#[cfg(any(target_env = "ohos", test))]
++const OHOS_COMMON_CHECKPOINTS: usize = 16;
++#[cfg(target_env = "ohos")]
++const OHOS_SAVE_DEBOUNCE_NANOS: u64 = 3_000_000_000;
++
++#[cfg(any(target_env = "ohos", test))]
++fn common_needs_ohos_save(
++    size: u64,
++    written: u64,
++    costly: bool,
++    checkpoints: usize,
++) -> bool {
++    if !(33..=OHOS_COMMON_MAX_BYTES).contains(&size) {
++        return false;
++    }
++    let grew_step = size > written && size.saturating_sub(written) >= OHOS_COMMON_STEP_BYTES;
++    (grew_step || costly) && checkpoints < OHOS_COMMON_CHECKPOINTS
++}
++
+ #[cfg(any(target_env = "ohos", test))]
+ fn large_static(dynamic: bool, fragment_words: usize) -> bool {
+-    !dynamic && fragment_words >= 64 * 1024
++    !dynamic && fragment_words >= 8 * 1024
+ }
+ 
+ // Drivers may reorder entries on a cheap hit. Preserve the write budget
+ // for growth or for a slow compile that displaced another entry.
+ #[cfg(any(target_env = "ohos", test))]
+ fn large_needs_snapshot(size: u64, previous: Option<u64>, slow: bool, attempts: u8) -> bool {
+-    (33..=LARGE_LIMIT).contains(&size) && attempts < 6
++    (33..=LARGE_LIMIT).contains(&size) && attempts < 12
+         && (slow || size > previous.unwrap_or(0))
+ }
+ 
+@@ -1354,8 +1384,8 @@ fn static_blob_is_bounded_and_device_specific() {
+     data.resize(LARGE_LIMIT as usize + 1, 0);
+     assert!(large_blob(&[frame(&data).as_slice(), data.as_slice()].concat(), &header).is_none());
+     assert!(large_static(false, 199382));
+-    assert!(large_static(false, 64 * 1024));
+-    assert!(!large_static(false, 64 * 1024 - 1));
++    assert!(large_static(false, 8 * 1024));
++    assert!(!large_static(false, 8 * 1024 - 1));
+     assert!(!large_static(true, 199382));
+ }
+ 
+@@ -1366,10 +1396,15 @@ fn static_snapshot_skips_warm_lookups_but_keeps_slow_replacements() {
+     assert!(large_needs_snapshot(200, Some(100), false, 1));
+     assert!(!large_needs_snapshot(200, Some(200), false, 0));
+     assert!(!large_needs_snapshot(100, Some(200), false, 0));
+-    assert!(large_needs_snapshot(200, Some(200), true, 5));
+-    assert!(!large_needs_snapshot(200, Some(200), true, 6));
++    assert!(large_needs_snapshot(200, Some(200), true, 11));
++    assert!(!large_needs_snapshot(200, Some(200), true, 12));
+     assert!(!large_needs_snapshot(32, None, true, 0));
+     assert!(!large_needs_snapshot(LARGE_LIMIT + 1, None, true, 0));
++    assert!(common_needs_ohos_save(720_000, 653_956, false, 0));
++    assert!(!common_needs_ohos_save(680_000, 653_956, false, 0));
++    assert!(common_needs_ohos_save(653_956, 653_956, true, 15));
++    assert!(!common_needs_ohos_save(653_956, 653_956, true, 16));
++    assert!(!common_needs_ohos_save(32, 0, true, 0));
+ }
+ 
+ impl Creation<'_> {
+@@ -1391,7 +1426,7 @@ impl Creation<'_> {
+     pub(crate) fn large_created(&self, elapsed_ns: u64) {
+         if let Some(large) = lock(&self.core.caches.large).as_mut() {
+             large.dirty = true;
+-            large.slow |= elapsed_ns >= 1_000_000_000;
++            large.slow |= elapsed_ns >= 40_000_000;
+         }
+     }
+ 
+@@ -1500,6 +1535,8 @@ impl Caches {
+                 current: None,
+                 retired: Vec::new(),
+                 written: 0,
++                #[cfg(target_env = "ohos")]
++                written_frame: None,
+             }),
+             made: Condvar::new(),
+             creations: RwLock::new(()),
+@@ -1511,6 +1548,10 @@ impl Caches {
+             #[cfg(target_env = "ohos")]
+             checkpoints: AtomicUsize::new(0),
+             #[cfg(target_env = "ohos")]
++            last_saved_at: AtomicU64::new(0),
++            #[cfg(target_env = "ohos")]
++            defer_until: AtomicU64::new(0),
++            #[cfg(target_env = "ohos")]
+             large: Mutex::new(None),
+             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
+             pending: Mutex::new(Pending::new(PENDING_BYTES)),
+@@ -1808,7 +1849,15 @@ impl Caches {
+             let seeded = data.and_then(|data| unsafe { make_cache(device, data) });
+             match seeded {
+                 // SAFETY: the cache is the device's, and this thread's alone.
+-                Some(seeded) => unsafe { self.take_seeded(device, seeded, counters) },
++                Some(seeded) => {
++                    #[cfg(target_env = "ohos")]
++                    let seeded_frame = data.map(frame);
++                    unsafe { self.take_seeded(device, seeded, counters) };
++                    #[cfg(target_env = "ohos")]
++                    {
++                        lock(&self.pipelines).written_frame = seeded_frame;
++                    }
++                }
+                 None if file.is_some() => {
+                     let _ = fs::remove_file(&path);
+                 }
+@@ -1862,6 +1911,16 @@ impl Caches {
+     /// been quiet, no creation running and none ending, for [`QUIET_NANOS`], zero once it has.
+     pub(crate) fn look_in(&self, now: u64) -> Option<Duration> {
+         if !self.grown.load(SeqCst) {
++            #[cfg(target_env = "ohos")]
++            {
++                let defer = self.defer_until.load(Relaxed);
++                if defer != 0 {
++                    if self.creating.load(SeqCst) > 0 {
++                        return Some(Duration::from_nanos(QUIET_NANOS));
++                    }
++                    return Some(Duration::from_nanos(defer.saturating_sub(now)));
++                }
++            }
+             return None;
+         }
+         if self.creating.load(SeqCst) > 0 {
+@@ -2004,36 +2063,53 @@ impl Caches {
+             return None;
+         }
+         let written = lock(&self.pipelines).written;
+-        let doubled = size >= written.saturating_mul(2);
++        let doubled = size > written && size >= written.saturating_mul(2);
+         #[cfg(target_env = "ohos")]
+         let checkpoint = {
++            self.defer_until.store(0, Relaxed);
+             let costly = self.expensive.swap(false, Relaxed);
+-            // A driver may evict older entries or compact its opaque cache
+-            // while compiling a new pipeline. Size alone cannot tell whether
+-            // the new pipeline made it into the last snapshot.
+-            let extra = costly && !doubled && size > 32 && size <= 16 << 20
+-                && self.checkpoints.load(Relaxed) < 2 && self.blob_to_write().is_some();
+-            if costly {
+-                log::info!(target: "reims_vgpu::pipeline",
+-                    "cache bytes={size} previous={written} extra={}", u8::from(extra));
++            let count = self.checkpoints.load(Relaxed);
++            let wants = !doubled
++                && self.blob_to_write().is_some()
++                && common_needs_ohos_save(size, written, costly, count);
++            let now = host_time();
++            let prev_at = self.last_saved_at.load(Relaxed);
++            let debounced = wants && prev_at != 0
++                && now.saturating_sub(prev_at) < OHOS_SAVE_DEBOUNCE_NANOS;
++            if debounced {
++                if costly {
++                    self.expensive.store(true, Relaxed);
++                }
++                self.defer_until.store(prev_at.saturating_add(OHOS_SAVE_DEBOUNCE_NANOS), Relaxed);
++                false
++            } else {
++                if costly || wants {
++                    log::info!(target: "reims_vgpu::pipeline",
++                        "cache bytes={size} previous={written} extra={}", u8::from(wants));
++                }
++                wants
+             }
+-            if extra { self.checkpoints.fetch_add(1, Relaxed); }
+-            extra
+         };
+         #[cfg(not(target_env = "ohos"))]
+         let checkpoint = false;
+         let path = self
+             .blob_to_write()
+-            .filter(|_| (size > written && doubled) || checkpoint)?;
++            .filter(|_| doubled || checkpoint)?;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         counters.read_cache_data();
+         // SAFETY: the cache is the device's.
+         let data = unsafe { device.get_pipeline_cache_data(current.0) }.ok()?;
+         // Retain the known-good file on a short read or header mismatch.
+-        // The reaper still holds exclusive access to the same live cache.
++        // Skip identical snapshots so checkpoints are only spent on real updates.
+         #[cfg(target_env = "ohos")]
+-        if checkpoint && (data.len() as u64 != size || !data.starts_with(self.header.get()?)) {
+-            return None;
++        if checkpoint {
++            if data.len() as u64 != size || !data.starts_with(self.header.get()?) {
++                return None;
++            }
++            if lock(&self.pipelines).written_frame == Some(frame(&data)) {
++                return None;
++            }
++            self.checkpoints.fetch_add(1, Relaxed);
+         }
+         Some((path, data, size))
+     }
+@@ -2073,17 +2149,86 @@ impl Caches {
+             lock(&self.pipelines).written = size;
+             return;
+         }
+-        if write_whole(path, &[&frame(data), data]).is_ok() {
++        let head = frame(data);
++        if write_whole(path, &[&head, data]).is_ok() {
+             #[cfg(target_env = "ohos")]
+-            log::info!(target: "reims_vgpu::pipeline", "cache saved bytes={len}");
++            {
++                self.last_saved_at.store(host_time(), Relaxed);
++                log::info!(target: "reims_vgpu::pipeline", "cache saved bytes={len}");
++            }
+             counters.cache_written(24 + len);
+-            lock(&self.pipelines).written = size;
++            let mut pipelines = lock(&self.pipelines);
++            pipelines.written = size;
++            #[cfg(target_env = "ohos")]
++            {
++                pipelines.written_frame = Some(head);
++            }
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             self.writes
+                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+         }
+     }
+ 
++    /// Persists pending common and large pipeline cache updates when a HarmonyOS guest session stops.
++    ///
++    /// # Safety
++    ///
++    /// `device` is the device of the caches.
++    #[cfg(target_env = "ohos")]
++    pub(crate) unsafe fn flush_ohos(&self, device: &ash::Device, counters: &Counters) {
++        let mut alone = None;
++        for _ in 0..20 {
++            if let Some(guard) = self.alone() {
++                alone = Some(guard);
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(25));
++        }
++        let Some(alone) = alone else {
++            return;
++        };
++        self.defer_until.store(0, Relaxed);
++        self.expensive.store(false, Relaxed);
++        let common = (|| {
++            let path = self.blob_to_write()?;
++            let header = self.header.get()?;
++            let (current, prev_frame) = {
++                let pipelines = lock(&self.pipelines);
++                (pipelines.current.clone()?, pipelines.written_frame)
++            };
++            // SAFETY: exclusive creation guard is held.
++            let size = unsafe { data_size(device, current.0) };
++            if !(33..=OHOS_COMMON_MAX_BYTES).contains(&size) {
++                return None;
++            }
++            // SAFETY: exclusive creation guard is held.
++            let data = unsafe { device.get_pipeline_cache_data(current.0) }.ok()?;
++            if data.len() as u64 != size || !data.starts_with(header) {
++                return None;
++            }
++            if prev_frame == Some(frame(&data)) {
++                return None;
++            }
++            Some((path, data, size))
++        })();
++        // SAFETY: exclusive creation guard also covers the large cache.
++        let large = unsafe { self.large_snapshot(device) };
++        drop(alone);
++        if let Some((path, data)) = large {
++            let head = frame(&data);
++            if write_whole(&path, &[&head, &data]).is_ok() {
++                counters.cache_written(24 + data.len() as u64);
++                if let Some(slot) = lock(&self.large).as_mut() {
++                    slot.previous = Some((data.len() as u64, head));
++                }
++                log::info!(target: "reims_vgpu::pipeline", "large saved bytes={}", data.len());
++            }
++        }
++        if let Some((path, data, size)) = common {
++            self.write(path, &data, size, counters);
++        }
++    }
++
+     /// At the device's teardown, once nothing writes to the store: waits for its removal thread.
+     pub(crate) fn join_removal(&self) {
+         if let Some(store) = &self.store {
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 9fc336d..c6bc250 100755
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1563,6 +1563,20 @@ impl Device {
+         Ok(())
+     }
+ 
++    /// Flushes persistent pipeline caches and drops idle compiled pipelines, render passes and
++    /// command pools once a HarmonyOS guest session has stopped.
++    #[cfg(target_env = "ohos")]
++    pub fn trim_idle_ohos(&self) {
++        let _ = self.wait_idle(Duration::from_millis(500));
++        let core = &self.shared.core;
++        // SAFETY: the core owns its live device and caches.
++        unsafe { core.caches.flush_ohos(&core.device, &core.counters) };
++        core.kernels.clear(&core.counters);
++        core.render_passes.clear_kept();
++        core.recorders.trim_idle(core);
++        core.reaper.poke();
++    }
++
+     /// The core, for the objects made from the device.
+     pub(crate) fn core(&self) -> &Arc<Core> {
+         &self.shared.core
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index cec9f39..c984292 100755
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -168,7 +168,7 @@ pub use pass::{
+     RenderPassStencilAttachmentDescriptor, StoreAction, VisibilityResultType,
+     MAX_COLOR_ATTACHMENTS,
+ };
+-pub use pipeline::{ComputePipelineState, DispatchVariant};
++pub use pipeline::{active_pipeline_compiles, ComputePipelineState, DispatchVariant};
+ pub use pixel_format_info::{PixelFormatInfo, TextureLevelInfo, TextureLevelQuery};
+ pub use positions::SamplePosition;
+ pub use queue::CommandQueue;
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index afd25be..75efcd7 100755
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -92,7 +92,7 @@ use metal2vulkan::pipeline::{
+ use metal2vulkan::Budget;
+ use std::collections::BTreeSet;
+ use std::ffi::CString;
+-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+ 
+ /// The stages of the layout's one push range, which every `vkCmdPushConstants` names: a
+@@ -188,6 +188,29 @@ pub(crate) const VOTE_BYTES: u32 = 4;
+ /// process, which a [`DispatchVariant`] names it by.
+ static CONTENTS: AtomicU64 = AtomicU64::new(0);
+ 
++/// Active Vulkan driver pipeline creation calls currently in flight across the process.
++static ACTIVE_COMPILES: AtomicU32 = AtomicU32::new(0);
++
++/// Returns the number of Vulkan driver `vkCreate*Pipelines` calls currently executing.
++pub fn active_pipeline_compiles() -> u32 {
++    ACTIVE_COMPILES.load(Relaxed)
++}
++
++struct ActiveCompile;
++
++impl ActiveCompile {
++    fn enter() -> Self {
++        ACTIVE_COMPILES.fetch_add(1, Relaxed);
++        Self
++    }
++}
++
++impl Drop for ActiveCompile {
++    fn drop(&mut self) {
++        ACTIVE_COMPILES.fetch_sub(1, Relaxed);
++    }
++}
++
+ pub(crate) struct PipelineInner {
+     /// What the state's content compiles to, shared with every state of that content.
+     pub(crate) compiled: Arc<Compiled>,
+@@ -1849,14 +1872,16 @@ pub(crate) fn made_through_cache(
+     let handle = creation.handle();
+     #[cfg(target_env = "ohos")]
+     let handle = large.unwrap_or(handle);
++    let active = ActiveCompile::enter();
+     let made = crate::driver_guard::guarded(|| create(handle));
++    drop(active);
+     let elapsed = host_time().saturating_sub(began);
+     core.counters.pipeline_creation(elapsed);
+     #[cfg(target_env = "ohos")]
+     if matches!(&made, Ok(Ok(_))) {
+         if large.is_some() {
+             creation.large_created(elapsed);
+-        } else if elapsed >= 1_000_000_000 {
++        } else if elapsed >= 40_000_000 {
+             creation.mark_expensive();
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index 7bb265b..3b8443e 100755
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -269,6 +269,23 @@ impl Recorders {
+         [tables(&idle.warm), tables(&idle.cold)]
+     }
+ 
++    /// Releases every idle command pool through the reaper when a session becomes idle.
++    #[cfg(target_env = "ohos")]
++    pub(crate) fn trim_idle(&self, core: &Core) {
++        let pools: Vec<vk::CommandPool> = {
++            let mut guard = lock(&self.idle);
++            let idle = &mut *guard;
++            idle.warm
++                .drain(..)
++                .chain(idle.cold.drain(..))
++                .map(|r| r.pool)
++                .collect()
++        };
++        for pool in pools {
++            core.reaper.give(Job::Free(Free::CommandPool(pool)));
++        }
++    }
++
+     /// At teardown: destroys every idle recorder.
+     pub(crate) fn destroy_all(&mut self, device: &ash::Device) {
+         let idle = self
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 6ffe24c..6df18b4 100755
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -518,6 +518,13 @@ impl RenderPasses {
+         Ok(made)
+     }
+ 
++    /// Releases cached render pass objects while pruning dead compatibility weak entries.
++    #[cfg(target_env = "ohos")]
++    pub(crate) fn clear_kept(&self) {
++        lock(&self.kept).passes.clear();
++        lock(&self.compat).retain(|c| c.object.strong_count() > 0);
++    }
++
+     /// Forgets every render pass object the device keeps: at its teardown, as each holds the
+     /// core.
+     pub(crate) fn clear(&self) {

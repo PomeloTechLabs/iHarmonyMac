@@ -13,6 +13,8 @@ export interface EnvironmentStatus {
   testProfileReady: boolean;
   noWirelessHardware: boolean;
   setupRamdisk: boolean;
+  applePush: boolean;
+  appServices: boolean;
   panelSmall: boolean;
   desktopBalanceAvailable: boolean;
   desktopBalance: boolean;
@@ -38,6 +40,8 @@ export function emptyEnvironmentStatus(): EnvironmentStatus {
     testProfileReady: false,
     noWirelessHardware: false,
     setupRamdisk: false,
+    applePush: false,
+    appServices: false,
     panelSmall: false,
     desktopBalanceAvailable: false,
     desktopBalance: false,
@@ -159,6 +163,7 @@ export interface SessionControlState {
   expanded: boolean;
   controlsVisible: boolean;
   touchpadMode: boolean;
+  windowSwipe: number; // 0 off, 1 Spaces, 2 applications, 3 windows in this application
 }
 
 export function defaultSessionControlState(): SessionControlState {
@@ -168,7 +173,8 @@ export function defaultSessionControlState(): SessionControlState {
     y: 0.0,
     expanded: false,
     controlsVisible: false,
-    touchpadMode: !TECH_PREVIEW
+    touchpadMode: !TECH_PREVIEW,
+    windowSwipe: 1
   };
 }
 

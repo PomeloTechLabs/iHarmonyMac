@@ -1,0 +1,397 @@
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index 85151c6..488b8a9 100755
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -969,6 +969,17 @@ pub extern "C" fn rvg_ohos_control_submit_offset() -> u64 {
+         + RGFX_CONTROL_RING_DATA_SIZE as u64 <= RGFX_CONTROL_COMPLETE_OFFSET);
+     RGFX_CONTROL_SUBMIT_OFFSET
+ }
++/// Flushes persistent pipeline caches and trims idle GPU caches after session stop.
++#[cfg(target_env = "ohos")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_ohos_session_idle(device: *const RvgGraphicsDevice) {
++    ffi::export(|| {
++        // SAFETY: the caller provides a live graphics device.
++        let d = unsafe { live(device, "rvg_ohos_session_idle") };
++        d.device.ohos_session_idle();
++    });
++}
++
+ /// Duplicates the region descriptor for the OHOS host. The caller owns the returned fd.
+ #[cfg(target_env = "ohos")]
+ #[unsafe(no_mangle)]
+diff --git a/crates/reims-vgpu-c/src/lib.rs b/crates/reims-vgpu-c/src/lib.rs
+index 9846186..764adc8 100755
+--- a/crates/reims-vgpu-c/src/lib.rs
++++ b/crates/reims-vgpu-c/src/lib.rs
+@@ -57,6 +57,13 @@ pub extern "C" fn rvg_ohos_draw_progress() -> u64 {
+     reims_vgpu::ohos_draw::sample()
+ }
+ 
++/// Number of Vulkan driver pipeline compilations currently executing.
++#[cfg(target_env = "ohos")]
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_ohos_compiling() -> u32 {
++    reims_vgpu::ohos_compiling()
++}
++
+ mod table;
+ 
+ pub use status::RvgStatus;
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/device.rs b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+index 7f9d6d0..c33fae6 100755
+--- a/crates/reims-vgpu-vulkan/src/core/platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+@@ -344,6 +344,9 @@ pub trait GpuDevice<P: Platform>: Handle {
+     /// No Metal counterpart: a reset [`Self::reset_begins`] began has ended: once each begun has,
+     /// a compile outside the process starts again where a call asks for one. Nothing by default.
+     fn reset_ends(&self) {}
++    /// Flushes persistent pipeline caches and drops idle cached Vulkan state on HarmonyOS.
++    #[cfg(target_env = "ohos")]
++    fn trim_idle_ohos(&self) {}
+     /// No Metal counterpart: waits until every command buffer committed on the device before the
+     /// call has completed and run all its completed handlers, or had its commit refused: so no
+     /// work of theirs, on the GPU or in a handler (a copy of host pages merged back into its pages
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 33a13c7..dc7ae13 100755
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -545,6 +545,13 @@ pub struct RtCommandBuffer {
+     /// Whether its commit is a cut's (`split`, `commit_part`), its part not its command buffer's
+     /// last.
+     cut: AtomicBool,
++    /// Shared across parts cut from one Metal command buffer to avoid redundant escaped-copy scans.
++    #[cfg(target_env = "ohos")]
++    part_sync: Arc<super::copied::PartSync>,
++    /// Whether this part encoded an event signal whose waiter may observe GPU writes before the
++    /// final part completes.
++    #[cfg(target_env = "ohos")]
++    signaled_event: AtomicBool,
+ }
+ 
+ /// A command buffer's error as Metal's (the module's docs, "What a completed handler learns"):
+@@ -840,6 +847,10 @@ impl RtCommandBuffer {
+             resets,
+             parts: Arc::default(),
+             cut: AtomicBool::new(false),
++            #[cfg(target_env = "ohos")]
++            part_sync: Arc::default(),
++            #[cfg(target_env = "ohos")]
++            signaled_event: AtomicBool::new(false),
+         }
+     }
+ 
+@@ -938,6 +949,10 @@ impl RtCommandBuffer {
+                     RtCommandBuffer::new(made, self.queue.clone(), self.device.clone_ref());
+                 part.resets = self.resets;
+                 part.parts = Arc::clone(&self.parts);
++                #[cfg(target_env = "ohos")]
++                {
++                    part.part_sync = Arc::clone(&self.part_sync);
++                }
+                 if let Some(escapes) = self.escapes.get() {
+                     let _ = part.escapes.set(escapes.clone());
+                 }
+@@ -1361,9 +1376,23 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                 None => Vec::new(),
+             };
+             let copies = self.kept.copies().take();
+-            let merges = super::copied::writes(&copies);
++            #[cfg(target_env = "ohos")]
++            let (copies_in, copies_merge) = {
++                let defer = self.cut.load(Ordering::Relaxed)
++                    && !self.signaled_event.load(Ordering::Relaxed);
++                let (to_in, to_merge, keep) = self.part_sync.filter(copies, defer);
++                if !keep.is_empty() {
++                    seen.push(Box::new(move |_made: &rt::CommandBuffer| drop(keep)));
++                }
++                (to_in, to_merge)
++            };
++            #[cfg(not(target_env = "ohos"))]
++            let copies_merge = copies;
++            #[cfg(not(target_env = "ohos"))]
++            let copies_in = &copies_merge;
++            let merges = super::copied::writes(&copies_merge);
+             let flights = Arc::clone(&self.failure.loss.flights);
+-            if let Some(merge) = super::copied::merging(&copies, flights, self.resets) {
++            if let Some(merge) = super::copied::merging(&copies_merge, flights, self.resets) {
+                 seen.insert(0, Box::new(merge));
+             }
+             self.kept.uses().submitted();
+@@ -1394,7 +1423,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                     settles,
+                 ))?;
+                 super::copied::declare(&self.rt, &escaped)?;
+-                super::copied::copy_in(&copies);
++                super::copied::copy_in(&copies_in);
+                 self.kept.takes().take(&self.device);
+                 // Not complete until its first completed handler runs, which a refusal never runs.
+                 let loss = &self.failure.loss;
+@@ -1485,7 +1514,11 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+             let sel = "encodeSignalEvent:value:";
+             if let Some(event) = rt_event(sel, event) {
+                 match self.rt.encode_signal_event(event, value) {
+-                    Ok(()) => trace_event_op("evsignal", &self.rt, event, value),
++                    Ok(()) => {
++                        #[cfg(target_env = "ohos")]
++                        self.signaled_event.store(true, Ordering::Relaxed);
++                        trace_event_op("evsignal", &self.rt, event, value);
++                    }
+                     Err(error) => {
+                         rt_refused(sel, &error);
+                     }
+@@ -1520,6 +1553,8 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+             let event = rt::SharedEvent::clone(event);
+             let signal = move |_made: &rt::CommandBuffer| event.set_signaled_value(value);
+             if self.hold(sel, |h| &mut h.scheduled, Box::new(signal)) {
++                #[cfg(target_env = "ohos")]
++                self.signaled_event.store(true, Ordering::Relaxed);
+                 self.held.lock().scheduled_signal = true;
+                 // evsched: command buffer, event, value (as evsignal's, [`trace_event_op`])
+                 trace::event("evsched", &[address(&self.rt), traced, value]);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index d553048..560b234 100755
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -875,6 +875,111 @@ pub(super) fn copy_in(copies: &[CopyUse]) {
+     synced(IN_BYTES_CODE, tally.written, &clock, began);
+ }
+ 
++#[cfg(any(target_env = "ohos", test))]
++fn merge_ranges(dst: &mut Ranges, src: &Ranges) {
++    match src {
++        Ranges::All => *dst = Ranges::All,
++        Ranges::Known(ranges) => {
++            for r in ranges {
++                dst.add(r.clone());
++            }
++        }
++    }
++}
++
++/// Deduplicates full-buffer `Kind::Merges` copy-in and write-back scans across ordered parts cut
++/// from one Metal command buffer on HarmonyOS.
++///
++/// Metal commits a command buffer atomically: guest CPU writes precede commit, and completion
++/// handlers wait for the final part. Running `copy_in` at most once per `Kind::Merges` copy across
++/// a command buffer's parts and deferring `merge_back` from non-final cut parts (without event
++/// signals) to the final part eliminates O(parts) redundant page scans while keeping every
++/// `Arc<Copied>` alive until each part finishes on the GPU.
++#[cfg(any(target_env = "ohos", test))]
++#[derive(Default)]
++pub(super) struct PartSync(Mutex<PartSyncState>);
++
++#[cfg(any(target_env = "ohos", test))]
++#[derive(Default)]
++struct PartSyncState {
++    copied_in: Vec<usize>,
++    deferred_merges: Vec<CopyUse>,
++}
++
++#[cfg(any(target_env = "ohos", test))]
++impl PartSync {
++    pub(super) fn filter(
++        &self,
++        copies: Vec<CopyUse>,
++        defer_merge: bool,
++    ) -> (Vec<CopyUse>, Vec<CopyUse>, Vec<Arc<Copied>>) {
++        #[cfg(target_env = "ohos")]
++        {
++            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++            if !*ENABLED.get_or_init(|| {
++                std::env::var_os("MINE_PANEL_PART_SYNC").as_deref()
++                    != Some(std::ffi::OsStr::new("0"))
++            }) {
++                return (copies.clone(), copies, Vec::new());
++            }
++        }
++        let mut state = self.0.lock();
++        let mut to_copy_in = Vec::with_capacity(copies.len());
++        let mut to_merge = Vec::with_capacity(copies.len());
++        let mut keep_alive = Vec::new();
++
++        for u in copies {
++            let id = Arc::as_ptr(&u.copied) as usize;
++            let full_merges = u.copied.kind == Kind::Merges
++                && (u.reads == Ranges::All || u.writes == Ranges::All);
++            if full_merges {
++                if !state.copied_in.contains(&id) {
++                    state.copied_in.push(id);
++                    to_copy_in.push(u.clone());
++                }
++            } else if u.copied.kind == Kind::Merges && state.copied_in.contains(&id) {
++                // Earlier part of this same Metal command buffer already synced all bytes.
++            } else {
++                to_copy_in.push(u.clone());
++            }
++
++            if defer_merge && u.copied.kind == Kind::Merges {
++                keep_alive.push(Arc::clone(&u.copied));
++                if !u.writes.is_empty() {
++                    if let Some(existing) = state
++                        .deferred_merges
++                        .iter_mut()
++                        .find(|d| Arc::ptr_eq(&d.copied, &u.copied))
++                    {
++                        merge_ranges(&mut existing.writes, &u.writes);
++                        merge_ranges(&mut existing.reads, &u.reads);
++                    } else {
++                        state.deferred_merges.push(u);
++                    }
++                }
++            } else {
++                to_merge.push(u);
++            }
++        }
++
++        if !defer_merge && !state.deferred_merges.is_empty() {
++            for deferred in state.deferred_merges.drain(..) {
++                if let Some(existing) = to_merge
++                    .iter_mut()
++                    .find(|m| Arc::ptr_eq(&m.copied, &deferred.copied))
++                {
++                    merge_ranges(&mut existing.writes, &deferred.writes);
++                    merge_ranges(&mut existing.reads, &deferred.reads);
++                } else {
++                    to_merge.push(deferred);
++                }
++            }
++        }
++
++        (to_copy_in, to_merge, keep_alive)
++    }
++}
++
+ /// Tracks writing commits in flight over [`Kind::Drops`] copies so their `writers_in_flight` count
+ /// is always released when the command buffer completes or is dropped on a refused commit.
+ struct InFlightDrops(Vec<Arc<Copied>>);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 5855b78..c21e467 100755
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2465,6 +2465,11 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+         self.stage_fills.resume();
+     }
+ 
++    #[cfg(target_env = "ohos")]
++    fn trim_idle_ohos(&self) {
++        self.rt().trim_idle_ohos();
++    }
++
+     /// Waits on its command buffers committed and not settled (`super::fault`'s `Flights`): each
+     /// of the platform's commits is numbered as it is listed, before rt has it, and settles once
+     /// the last of its completed handlers has run, on rt's completion thread or on the queue of
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 7157c6f..5221412 100755
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -467,9 +467,9 @@ fn cache_budget(own_memory: u64, unified: bool) -> u64 {
+     if unified {
+         #[cfg(target_env = "ohos")]
+         {
+-            const MIN_BUDGET: u64 = 512 << 20;
++            const MIN_BUDGET: u64 = 384 << 20;
+             const MAX_BUDGET: u64 = 1536 << 20;
+-            (own_memory / 16).clamp(MIN_BUDGET, MAX_BUDGET).min(own_memory / 2)
++            (own_memory / 20).clamp(MIN_BUDGET, MAX_BUDGET).min(own_memory / 2)
+         }
+         #[cfg(not(target_env = "ohos"))]
+         {
+@@ -1878,6 +1878,34 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+         entry::run(|_| self.device.reset());
+     }
+ 
++    /// Flushes persistent pipeline caches and trims idle decoder/Vulkan caches once a HarmonyOS
++    /// guest session stops and every context has closed.
++    #[cfg(target_env = "ohos")]
++    pub fn ohos_session_idle(&self) {
++        entry::run(|_| {
++            crate::panel_video::clear();
++            if let Some(control) = self.ending.upgrade() {
++                control.pool.wait_idle();
++                let decoder = control.decoder();
++                if decoder.trim_idle_ohos() {
++                    control.device.trim_idle_ohos();
++                }
++            }
++            unsafe extern "C" {
++                fn mallopt(param: i32, value: i32) -> i32;
++            }
++            const M_FLUSH_THREAD_CACHE: i32 = -1002;
++            const M_PURGE: i32 = -101;
++            const M_PURGE_ALL: i32 = -104;
++            // SAFETY: HarmonyOS musl/jemalloc ignores unknown params cleanly and purges dirty pages.
++            unsafe {
++                let _ = mallopt(M_FLUSH_THREAD_CACHE, 0);
++                let _ = mallopt(M_PURGE, 0);
++                let _ = mallopt(M_PURGE_ALL, 0);
++            }
++        });
++    }
++
+     /// Where the guest last put its cursor's hot spot, in the display's pixels, each axis kept
+     /// to 0 to 65535: (0, 0) before it moved it and after a reset. The host reads it at its
+     /// `cursor_move` ([`GraphicsCallbacks`]).
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 61942a7..d67c1c7 100755
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4961,12 +4961,14 @@ fn ohos_target(bytes: usize, most: usize, balanced: bool) -> usize {
+     }
+ }
+ 
+-// Each extra part can scan the same writable pages at submission
+-// and completion. Never increase the queue's allowance.
++// PartSync deduplicates full-buffer escaped-copy page scans across parts of one
++// Metal command buffer, so 40-65 KiB desktop composite buffers can split into
++// ~8 KiB parallel chunks to overlap CPU recording with GPU execution without
++// multiplying CPU memory scans. Never increase the queue's allowance.
+ #[cfg(target_env = "ohos")]
+ #[inline]
+ fn ohos_part_limit(bytes: usize, most: usize) -> usize {
+-    let parts = bytes.div_ceil(32 * 1024).max(DEALT_BEHIND_WORK);
++    let parts = bytes.div_ceil(8 * 1024).clamp(DEALT_BEHIND_WORK, 8);
+     most.min(parts)
+ }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 58afba6..681d31a 100755
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -4924,6 +4924,23 @@ impl<P: Platform> GraphicsDecoder<P> {
+     /// It is made with no message of the guest's being carried out on the decoder, as the
+     /// device's reset waits for those that began before it (`GraphicsControl::reset`), so no
+     /// view of a table is open and every object goes here.
++    /// Releases cached Metal libraries and idle surface caches once every guest context has closed.
++    #[cfg(target_env = "ohos")]
++    pub(crate) fn trim_idle_ohos(&self) -> bool {
++        let shared = &self.shared;
++        if !shared.contexts.lock().is_empty() {
++            return false;
++        }
++        let cache = shared.libraries.lock().take_cache();
++        if let Err(refusal) = refusals::refusing(move || drop(cache)) {
++            log::warn!(target: "reims_vgpu::graphics", kind:% = refusal;
++                "OHOS idle library cache release refused: {refusal}");
++        }
++        shared.surface_views.lock().reset();
++        self.surface_caches.reset();
++        true
++    }
++
+     pub(crate) fn reset(&self, device: &P::Device) -> (Vec<u32>, usize) {
+         let shared = &self.shared;
+         let mut contexts: Vec<u32> = shared.contexts.lock().keys().copied().collect();
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 628d49f..7106c1b 100755
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -31,6 +31,8 @@ mod faults;
+ mod graphics;
+ #[cfg(target_env = "ohos")]
+ pub use reims_vgpu_window::ohos_draw;
++#[cfg(target_env = "ohos")]
++pub use metal2vulkan_runtime::active_pipeline_compiles as ohos_compiling;
+ mod memory;
+ pub mod platform;
+ mod pool;

@@ -4,6 +4,7 @@ import { common } from '@kit.AbilityKit';
 import { EnvironmentStatus, LaunchPreferences } from '../model/MacModels';
 import { MacPreferences } from '../runtime/MacPreferences';
 import { MacRuntimeManager } from '../runtime/MacRuntimeManager';
+import { HostInputStatus } from './HostInputStatus';
 
 interface ProbeEntry {
   label: string;
@@ -32,6 +33,11 @@ export struct RuntimeConfigPanel {
   onNotice: (text: string, isError: boolean) => void = () => {};
 
   @State private diagnosticsExpanded: boolean = false;
+  @StorageLink('macHostNetwork') private network: string = '检测中';
+  @StorageLink('macHostWifi') private wifi: string = '检测中';
+  @StorageLink('macHostBluetooth') private bluetooth: string = '检测中';
+  @StorageLink('macHostPower') private power: string = '检测中';
+  @StorageLink('macHostAudio') private audioOutput: string = '检测中';
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -82,6 +88,14 @@ export struct RuntimeConfigPanel {
     }.width('100%').padding({ top: 4, bottom: 4 })
   }
 
+  @Builder
+  private deviceRow(title: string, value: string) {
+    Row({ space: 12 }) {
+      Text(title).fontSize(14).fontColor($r('app.color.mac_text')).layoutWeight(1)
+      Text(value).fontSize(13).fontColor($r('app.color.mac_muted'))
+    }.width('100%')
+  }
+
   build() {
     Column({ space: 16 }) {
       // Kernel & Compatibility Settings
@@ -129,12 +143,26 @@ export struct RuntimeConfigPanel {
           this.env.panelSmall,
           (val: boolean) => { this.toggleNativeFlag('panel-small', val, '性能分辨率'); }
         )
+        Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
+        this.toggleRow(
+          'Apple 推送服务（实验性）',
+          '允许 macOS 启动 apsd 并连接 Apple 推送服务。若启动变慢或反复退出，请关闭此项。下次启动桌面时生效。',
+          this.env.applePush,
+          (val: boolean) => { this.toggleNativeFlag('apple-push', val, 'Apple 推送服务'); }
+        )
+        Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
+        this.toggleRow(
+          '扩展应用服务（实验性）',
+          '允许 macOS 启动后台任务调度、文稿版本、媒体控制和通知中心。可能增加内存占用或延长启动时间。下次启动桌面时生效。',
+          this.env.appServices,
+          (val: boolean) => { this.toggleNativeFlag('app-services', val, '扩展应用服务'); }
+        )
         if (!TECH_PREVIEW) {
         if (this.env.desktopBalanceAvailable) {
           Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
           this.toggleRow(
             '优先保障前台应用（实验性）',
-            '在 ，内存紧张时会提醒应用释放网页缓存，并推迟部分后台服务启动。完全退出应用再启动生效。',
+            '内存紧张时会提醒应用释放网页缓存，并推迟部分后台服务启动。完全退出应用再启动生效。',
             this.env.desktopBalance,
             (val: boolean) => { this.toggleNativeFlag('desktop-balance', val, '优先保障前台应用'); }
           )
@@ -142,7 +170,7 @@ export struct RuntimeConfigPanel {
             Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
             this.toggleRow(
               '精简后台服务（实验性）',
-              '为多窗口操作预留内存。暂停容器内的 App Store、局域网内容缓存、网络共享发现与自动挂载、查找配件、部分电源提示和统计服务。完全退出应用再启动生效。',
+              '为多窗口操作预留内存。暂停容器内的局域网内容缓存、网络共享发现与自动挂载、查找配件、部分电源提示和统计服务。完全退出应用再启动生效。',
               this.env.desktopLocal,
               (val: boolean) => { this.toggleNativeFlag('desktop-local', val, '精简后台服务'); }
             )
@@ -163,6 +191,23 @@ export struct RuntimeConfigPanel {
           (val: boolean) => { this.toggleNativeFlag('setup-ramdisk', val, '首次设置临时盘'); }
         )
         }
+      }
+      .width('100%').padding(20).borderRadius(18)
+      .backgroundColor($r('app.color.mac_surface'))
+      .border({ width: 0.6, color: $r('app.color.mac_border') })
+      .alignItems(HorizontalAlign.Start)
+
+      Column({ space: 12 }) {
+        Text('鸿蒙宿主硬件').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.mac_text'))
+        this.deviceRow('默认网络', this.network)
+        this.deviceRow('Wi-Fi', this.wifi)
+        this.deviceRow('蓝牙', this.bluetooth)
+        this.deviceRow('首选媒体输出', this.audioOutput)
+        this.deviceRow('电池', this.power)
+        HostInputStatus()
+        Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
+        Text('macOS 共享鸿蒙的网络和音频输出。请在鸿蒙控制中心切换网络、配对蓝牙设备或选择耳机。')
+          .fontSize(12).fontColor($r('app.color.mac_muted')).lineHeight(18)
       }
       .width('100%').padding(20).borderRadius(18)
       .backgroundColor($r('app.color.mac_surface'))

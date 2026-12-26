@@ -758,7 +758,7 @@ static int command_decoder_slot(const Process* procs, int limit, int parent, con
 // that launchd keeps trying to start every second. Never retain argv.
 // Test the system allocator's small-footprint policy on launchd helpers.
 // Leave the login environment, user apps and existing allocator choices alone.
-#if defined(__OHOS__) && !defined(NDEBUG)
+#if defined(__OHOS__)
 static bool compact_service_heap(const char* path, const char* const* env, int parent, bool tty) {
   if (parent!=1 || tty || !path || strstr(path,"/../") || strstr(path,".app/")) return false;
   if (strncmp(path,"/usr/libexec/",13) && strncmp(path,"/usr/sbin/",10) &&
@@ -3750,6 +3750,7 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
   vm::trace_reservations(measure_launch);
   const auto start_exec = launch_us();
   reclaim::reset();
+  trap::net_exec();
   if (loader::macos_profile() || trap::has_terminal()) {
     int sockets=0;
     const int closed=macpipe::on_exec(trap::reserved_endpoint,&sockets);
@@ -3792,17 +3793,24 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
   // See compact_service_heap: the variable only goes into the guest's
   // initial stack, never into the HarmonyOS process environment.
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
-#if defined(__OHOS__) && !defined(NDEBUG)
-  if (loader::macos_profile() && getenv("MINE_TEST_SERVICE_HEAP") &&
-      compact_service_heap(path_buf,envp_in,self().ppid,trap::has_terminal())) {
-    char* option = strdup("MallocSpaceEfficient=1");
-    char** extra = option ? static_cast<char**>(realloc(envp,(nenv+2)*sizeof(char*))) : nullptr;
-    if (extra) {
-      envp = extra;
-      envp[nenv] = option;
-      envp[nenv+1] = nullptr;
-      ILOG(kLoad,"macOS service heap request pid=%d",self().pid);
-    } else free(option);
+#if defined(__OHOS__)
+  {
+    const char* service_heap = getenv("MINE_TEST_SERVICE_HEAP");
+    const bool enable_service_heap = !service_heap || strcmp(service_heap, "0") != 0;
+    if (loader::macos_profile() && enable_service_heap &&
+        compact_service_heap(path_buf,envp_in,self().ppid,trap::has_terminal())) {
+      char* option = strdup("MallocSpaceEfficient=1");
+      char** extra = option ? static_cast<char**>(realloc(envp,(nenv+2)*sizeof(char*))) : nullptr;
+      if (extra) {
+        envp = extra;
+        envp[nenv] = option;
+        envp[nenv+1] = nullptr;
+        ++nenv;
+#ifndef NDEBUG
+        ILOG(kLoad,"macOS service heap request pid=%d",self().pid);
+#endif
+      } else free(option);
+    }
   }
 #endif
 
@@ -4147,6 +4155,7 @@ bool poll_children() {
       running = true;
       continue;
     }
+    shm::note_host_dead(kids[i].host);
     int task = -1;
     bool collected = false;
     {
@@ -4180,6 +4189,10 @@ bool poll_children() {
     if (!loader::macos_profile()) shm::wake_all(&g->events);
   }
   return running;
+}
+
+static pid_t fork_guest_with_monitors() {
+  return trap::fork_with_monitors(reclaim::fork_guest);
 }
 
 // The first fork already failed with EAGAIN. Pro S can still reject
@@ -5485,7 +5498,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
          pid, login, login_proxy, self().pid, slot, setexec, !!(flags & 0x80));
   if (!setexec) measure_fork_layout();
   const auto before_fork = launch_us();
-  pid_t host = setexec ? 0 : iokit::fork_clients(reclaim::fork_guest);
+  pid_t host = setexec ? 0 : iokit::fork_clients(fork_guest_with_monitors);
 #if defined(__OHOS__)
   // A short burst of process creation can fail even before the first boot
   // task. Retry only a failed host fork, never a started or exec'd child.
@@ -5495,7 +5508,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       shm::Hold h(g->lock);
       bootstrap = self().forks == 0;
     }
-    host = retry_launch_fork([] { return iokit::fork_clients(reclaim::fork_guest); }, [](int delay) {
+    host = retry_launch_fork([] { return iokit::fork_clients(fork_guest_with_monitors); }, [](int delay) {
       timespec wait{delay / 1000, (delay % 1000) * 1000000L};
       while (nanosleep(&wait, &wait) < 0 && errno == EINTR) {}
     }, bootstrap);
@@ -5581,6 +5594,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // Child (or exec in place).
   if (!setexec) {
     exit_owner.store(0, std::memory_order_relaxed);
+    shm::reset_after_fork();
     inherited_text::slot.after_fork();
     const auto after_fork = launch_us();
     if (app_request) desktop_application = true;
@@ -5640,14 +5654,20 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp) == 0) {
             int nfd = open(hp, d::open_flags_to_linux(oflag), mode);
             if (nfd >= 0 && nfd != fd) {
-              dup2(nfd, fd);
-              close(nfd);
+              trap::net_duplicate_fd(nfd, fd, -1);
+              trap::net_close_fd(nfd);
             }
           }
           break;
         }
-        case 1: close(fd); break;                                      // CLOSE
-        case 2: { int nfd; memcpy(&nfd, act + 8, 4); macpipe::spawn_dup(fd,nfd); break; }  // DUP2
+        case 1: trap::net_close_fd(fd); break;  // CLOSE
+        case 2: {  // DUP2, or explicit inheritance of the same descriptor.
+          int nfd;
+          memcpy(&nfd, act + 8, 4);
+          if (fd == nfd) macpipe::inherit(fd);
+          else trap::net_duplicate_fd(fd, nfd, -1);
+          break;
+        }
         case 3: macpipe::inherit(fd); break;                            // INHERIT
         case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
@@ -5656,7 +5676,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd && !system_jobs::is_backing_fd(fd) && !setup_disk::reserved(fd)) close(fd);
+      if (!keep[fd] && fd != kLogFd && !system_jobs::is_backing_fd(fd) && !setup_disk::reserved(fd))
+        trap::net_close_fd(fd);
   }
   if (flags & 0x400) setsid();  // SETSID
   if (login)
@@ -5765,7 +5786,7 @@ trap::Sys fork() {
 #if defined(__OHOS__) && !defined(NDEBUG)
   if (mask) ILOG(kLoad,"macOS port fork pid=%d child=%d inherited=%u",self().pid,pid,inherited);
 #endif
-  pid_t host = iosurface::fork_clients(slot, [] { return iokit::fork_clients(reclaim::fork_guest); });
+  pid_t host = iosurface::fork_clients(slot, [] { return iokit::fork_clients(fork_guest_with_monitors); });
   if (host < 0) {
     int e = errno;
     SpawnFailureReport report;
@@ -5792,6 +5813,7 @@ trap::Sys fork() {
   }
   const auto after_fork = launch_us();
   exit_owner.store(0, std::memory_order_relaxed);
+  shm::reset_after_fork();
   inherited_text::slot.after_fork();
   loader::application_images_after_fork();
   g_self = pslot;
@@ -6602,6 +6624,14 @@ int host_pids(int32_t* out, int cap) {
   return n;
 }
 
+int32_t guest_pid_of(int32_t host) {
+  if (host <= 0) return -1;
+  shm::Hold h(g->lock);
+  for (auto& p : g->procs)
+    if (p.used && !p.exited && p.host_pid == host && p.pid > 0) return p.pid;
+  return -1;
+}
+
 int32_t host_pid_of(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
@@ -6897,6 +6927,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   } while (r < 0 && errno == EINTR);
   if (r < 0) return trap::Sys::fail(d::err(errno));
   if (r == 0) return trap::Sys::ok(0);
+  if (WIFEXITED(st) || WIFSIGNALED(st)) shm::note_host_dead(r);
   int32_t out_pid = 0;
   int reap_task = -1;
   {

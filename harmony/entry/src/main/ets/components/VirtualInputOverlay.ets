@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { ControlElement, ControlElementKind, InputProfile } from '../model/MacModels';
 
+import { MacWindowSwipe } from '../input/MacWindowSwipe';
 import { keyName } from '../input/MacInputPresets';
 
 const LONG_PRESS_LOCK_MS: number = 400;
@@ -40,6 +41,9 @@ export struct VirtualInputOverlay {
   @Prop profile: InputProfile;
   @Prop controlsVisible: boolean = false;
   @Prop touchpadMode: boolean = true;
+  @Prop @Watch('resetWindowSwipe') swipeEnabled: boolean = false;
+  private windowSwipe: MacWindowSwipe = new MacWindowSwipe();
+  onWindowSwitch: (next: boolean) => void = () => {};
   @Prop editMode: boolean = false;
   @Prop selectedElementId: string = '';
   @Prop controlBarX: number = 0.5;
@@ -108,6 +112,11 @@ export struct VirtualInputOverlay {
   private tpTwoFingerActive: boolean = false;
   private tpTwoFingerStartAt: number = 0;
   private tpTwoFingerMoved: boolean = false;
+  private tpTapDrag: boolean = false;
+  private tpScrolling: boolean = false;
+  private tpSecondaryId: number = -1;
+  private tpSecondDownX: number = 0;
+  private tpSecondDownY: number = 0;
   private tpActiveTouchIds: Set<number> = new Set<number>();
 
   private combinedButtons(): number {
@@ -153,12 +162,20 @@ export struct VirtualInputOverlay {
     });
     this.lockedIds = [];
     this.pressedIds = [];
-    this.touchpadButtons = 0;
     this.virtualButtons = 0;
     this.physicalButtons = 0;
     this.directTouchId = -1;
+    this.resetTouchpad();
+  }
+
+  private resetTouchpad(): void {
+    this.touchpadButtons = 0;
     this.tpPrimaryId = -1;
+    this.tpSecondaryId = -1;
+    this.tpLastTapAt = 0;
     this.tpDragging = false;
+    this.tpTapDrag = false;
+    this.tpTwoFingerActive = false;
     this.tpActiveTouchIds.clear();
   }
 
@@ -185,10 +202,15 @@ export struct VirtualInputOverlay {
   aboutToDisappear(): void {
     if (this.hideTimer >= 0) { clearTimeout(this.hideTimer); this.hideTimer = -1; }
     this.releaseLockedKeys();
+    this.windowSwipe.reset();
+  }
+
+  private resetWindowSwipe(): void {
+    this.windowSwipe.reset();
   }
 
   private barTravelX(): number {
-    return Math.max(0, this.overlayW - (this.controlBarExpanded ? 286 : 44) - 16);
+    return Math.max(0, this.overlayW - (this.controlBarExpanded ? (this.swipeEnabled ? 366 : 286) : 44) - 16);
   }
 
   private barTravelY(): number {
@@ -247,6 +269,80 @@ export struct VirtualInputOverlay {
     return this.clamp01((overlayY - this.panelOffsetY) / this.panelHeight);
   }
 
+  private checkTwoFingerTap(touch: TouchObject): void {
+    if (this.tpTwoFingerMoved) { return; }
+    const primary = touch.id === this.tpPrimaryId;
+    const dx = touch.x - (primary ? this.tpDownX : this.tpSecondDownX);
+    const dy = touch.y - (primary ? this.tpDownY : this.tpSecondDownY);
+    if (Math.hypot(dx, dy) > TAP_MOVE_THRESHOLD) { this.tpTwoFingerMoved = true; }
+  }
+
+  // As in iDroid #3238, use the midpoint of both contacts. ArkUI gives
+  // the complete sample in touches, even when only one contact changed.
+  private scrollTouchpad(event: TouchEvent): void {
+    if (this.tpSecondaryId < 0) { return; }
+    if (this.tpActiveTouchIds.size !== 2) {
+      // The remaining finger can cancel a tap, but should never move the pointer.
+      for (const touch of event.changedTouches) { this.checkTwoFingerTap(touch); }
+      return;
+    }
+    const first = event.touches.find((p: TouchObject) => p.id === this.tpPrimaryId);
+    const second = event.touches.find((p: TouchObject) => p.id === this.tpSecondaryId);
+    if (!first || !second) {
+      this.tpTwoFingerMoved = true;
+      return;
+    }
+    // Opposing movements can be a pinch with a stationary midpoint.
+    this.checkTwoFingerTap(first);
+    this.checkTwoFingerTap(second);
+    const x = (first.x + second.x) / 2;
+    const y = (first.y + second.y) / 2;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      this.tpTwoFingerMoved = true;
+      return;
+    }
+    const dx = x - this.tpLastX;
+    const dy = y - this.tpLastY;
+    if (Math.hypot(dx, dy) < (this.tpScrolling ? 0.5 : 4)) { return; }
+    this.tpScrolling = true;
+    this.tpTwoFingerMoved = true;
+    this.tpLastX = x;
+    this.tpLastY = y;
+    // PanelConnection sends one wheel unit per 15 axis units. Follow the
+    // fingers at 40 vp per wheel unit and leave the guest cursor in place.
+    const scale = -15 / 40;
+    this.onWheel(this.combinedButtons(), this.cursorNormX, this.cursorNormY, dx * scale, dy * scale);
+  }
+
+  private routeTouch(event: TouchEvent): void {
+    if (!this.swipeEnabled || this.editMode || (event.source === SourceType.Mouse &&
+      event.sourceTool !== SourceTool.TOUCHPAD)) {
+      this.handleCanvasTouch(event);
+      return;
+    }
+    if (!this.windowSwipe.active()) {
+      if (event.type !== TouchType.Down || event.touches.length < 3) {
+        this.handleCanvasTouch(event);
+        return;
+      }
+      // A direct-touch press can precede the third finger. Release it
+      // without moving the guest pointer or generating a secondary tap.
+      const pressed = this.touchpadButtons !== 0;
+      this.directTouchId = -1;
+      this.resetTouchpad();
+      if (pressed) { this.emitPointer(); }
+    }
+    event.stopPropagation();
+    const direction = this.windowSwipe.touch(event);
+    if (direction && !this.combinedButtons()) { this.onWindowSwitch(direction > 0); }
+  }
+
+  private toolbarScroll(event: AxisEvent): void {
+    if (!this.swipeEnabled || this.editMode || this.movingBar || this.combinedButtons()) { return; }
+    const direction = this.windowSwipe.toolbarAxis(event);
+    if (direction) { this.onWindowSwitch(direction > 0); }
+  }
+
   private handleCanvasTouch(event: TouchEvent): void {
     if (this.editMode) { return; }
     if (event.source === SourceType.Mouse) { return; }
@@ -258,6 +354,11 @@ export struct VirtualInputOverlay {
     if (!this.touchpadMode) {
       // Direct touch: 1st finger owns primary pointer; extra fingers do not steal or cancel drag.
       this.virtualCursorVisible = false;
+      if (event.type === TouchType.Cancel) {
+        this.directTouchId = -1;
+        if (this.touchpadButtons) { this.touchpadButtons = 0; this.emitPointer(); }
+        return;
+      }
       for (const touch of event.changedTouches) {
         if (event.type === TouchType.Down && this.directTouchId < 0) {
           this.directTouchId = touch.id;
@@ -282,11 +383,21 @@ export struct VirtualInputOverlay {
       return;
     }
 
-    // Touchpad mode (HSL semantics): relative cursor movement, tap=LMB, double-tap+hold=drag, 2-finger tap=RMB.
+    // A second contact can turn a pending tap-and-drag into a scroll.
     const now = Date.now();
     this.virtualCursorVisible = true;
+    if (event.type === TouchType.Cancel) {
+      this.resetTouchpad();
+      this.emitPointer();
+      return;
+    }
+    if (this.tpTwoFingerActive && event.type === TouchType.Move) {
+      this.scrollTouchpad(event);
+      return;
+    }
     for (const touch of event.changedTouches) {
       if (event.type === TouchType.Down) {
+        if (this.tpActiveTouchIds.has(touch.id)) { continue; }
         this.tpActiveTouchIds.add(touch.id);
         if (this.tpActiveTouchIds.size === 1) {
           this.tpPrimaryId = touch.id;
@@ -296,17 +407,25 @@ export struct VirtualInputOverlay {
           this.tpLastX = touch.x;
           this.tpLastY = touch.y;
           this.tpMoved = false;
-          this.tpTwoFingerActive = false;
-          this.tpTwoFingerMoved = false;
-          if (now - this.tpLastTapAt <= DOUBLE_TAP_MS) {
-            this.tpDragging = true;
-            this.touchpadButtons = 1;
-            this.emitPointer();
-          }
-        } else if (this.tpActiveTouchIds.size === 2) {
+          this.tpTapDrag = this.tpLastTapAt > 0 && now >= this.tpLastTapAt && now - this.tpLastTapAt <= DOUBLE_TAP_MS;
+          this.tpLastTapAt = 0;
+        } else if (this.tpTwoFingerActive) {
+          // Ignore extra or replacement contacts until every finger lifts.
+          this.tpSecondaryId = -1;
+          this.tpTwoFingerMoved = true;
+        } else {
           this.tpTwoFingerActive = true;
           this.tpTwoFingerStartAt = now;
-          this.tpTwoFingerMoved = false;
+          this.tpTwoFingerMoved = this.tpMoved;
+          this.tpTapDrag = false;
+          this.tpScrolling = false;
+          this.tpSecondaryId = touch.id;
+          this.tpSecondDownX = touch.x;
+          this.tpSecondDownY = touch.y;
+          this.tpDownX = this.tpLastX;
+          this.tpDownY = this.tpLastY;
+          this.tpLastX = (this.tpDownX + touch.x) / 2;
+          this.tpLastY = (this.tpDownY + touch.y) / 2;
           if (this.tpDragging) {
             this.tpDragging = false;
             this.touchpadButtons = 0;
@@ -315,31 +434,29 @@ export struct VirtualInputOverlay {
         }
       } else if (event.type === TouchType.Move) {
         if (touch.id === this.tpPrimaryId) {
+          if (Math.hypot(touch.x - this.tpDownX, touch.y - this.tpDownY) > TAP_MOVE_THRESHOLD) {
+            this.tpMoved = true;
+          }
+          if (this.tpTapDrag) {
+            if (!this.tpMoved) { continue; }
+            this.tpTapDrag = false;
+            this.tpDragging = true;
+            this.touchpadButtons = 1;
+            this.emitPointer();
+          }
           const dx = touch.x - this.tpLastX;
           const dy = touch.y - this.tpLastY;
           this.tpLastX = touch.x;
           this.tpLastY = touch.y;
-          if (Math.hypot(touch.x - this.tpDownX, touch.y - this.tpDownY) > TAP_MOVE_THRESHOLD) {
-            this.tpMoved = true;
-            if (this.tpTwoFingerActive) { this.tpTwoFingerMoved = true; }
-          }
-          if (!this.tpTwoFingerActive && this.panelWidth > 0 && this.panelHeight > 0) {
+          if (this.panelWidth > 0 && this.panelHeight > 0) {
             this.cursorNormX = this.clamp01(this.cursorNormX + (dx * 1.15) / this.panelWidth);
             this.cursorNormY = this.clamp01(this.cursorNormY + (dy * 1.15) / this.panelHeight);
             this.emitPointer();
           }
         }
-      } else {
-        this.tpActiveTouchIds.delete(touch.id);
-        if (event.type === TouchType.Cancel) {
-          this.tpActiveTouchIds.clear();
-          this.tpPrimaryId = -1;
-          this.tpDragging = false;
-          this.tpTwoFingerActive = false;
-          this.touchpadButtons = 0;
-          this.emitPointer();
-          return;
-        }
+      } else if (event.type === TouchType.Up) {
+        if (!this.tpActiveTouchIds.delete(touch.id)) { continue; }
+        if (this.tpTwoFingerActive) { this.checkTwoFingerTap(touch); }
         if (this.tpActiveTouchIds.size === 0) {
           if (this.tpTwoFingerActive) {
             if (!this.tpTwoFingerMoved && now - this.tpTwoFingerStartAt <= TWO_FINGER_TAP_MS) {
@@ -353,7 +470,7 @@ export struct VirtualInputOverlay {
             this.tpDragging = false;
             this.touchpadButtons = 0;
             this.emitPointer();
-          } else if (!this.tpMoved && now - this.tpDownAt <= 260) {
+          } else if (!this.tpMoved && (this.tpTapDrag || now - this.tpDownAt <= 260)) {
             // Single-finger tap -> left click.
             this.touchpadButtons = 1;
             this.emitPointer();
@@ -379,6 +496,11 @@ export struct VirtualInputOverlay {
   }
 
   private handleCanvasMouse(event: MouseEvent): void {
+    if (event.action === MouseAction.CANCEL) {
+      this.windowSwipe.reset();
+      if (this.physicalButtons) { this.physicalButtons = 0; this.emitPointer(); }
+      return;
+    }
     if (this.editMode) { return; }
     this.virtualCursorVisible = false;
     this.cursorNormX = this.toGuestNormX(event.x);
@@ -608,11 +730,8 @@ export struct VirtualInputOverlay {
           symbol: $r('sys.symbol.hand_tap'), highlighted: this.touchpadMode,
           label: this.touchpadMode ? '切换为坐标直触' : '切换为触控板模式',
           onTap: () => {
-            this.touchpadButtons = 0;
+            this.resetTouchpad();
             this.directTouchId = -1;
-            this.tpPrimaryId = -1;
-            this.tpActiveTouchIds.clear();
-            this.tpDragging = false;
             this.virtualCursorVisible = false;
             this.emitPointer();
             this.onTouchpadModeChange(!this.touchpadMode);
@@ -622,6 +741,16 @@ export struct VirtualInputOverlay {
           symbol: $r('sys.symbol.keyboard'), highlighted: this.keyboardBarVisible,
           label: '系统键盘与快捷修饰条', onTap: () => { this.onToggleKeyboard(); }
         })
+        if (this.swipeEnabled) {
+          SessionToolbarButton({
+            symbol: $r('sys.symbol.arrow_left'), label: '切换到上一个 macOS 窗口或空间',
+            onTap: () => { this.onWindowSwitch(false); }
+          })
+          SessionToolbarButton({
+            symbol: $r('sys.symbol.arrow_right'), label: '切换到下一个 macOS 窗口或空间',
+            onTap: () => { this.onWindowSwitch(true); }
+          })
+        }
         SessionToolbarButton({
           symbol: this.windowExpanded ? $r('sys.symbol.arrow_down_right_and_arrow_up_left') :
             $r('sys.symbol.arrow_up_left_and_arrow_down_right'),
@@ -639,8 +768,10 @@ export struct VirtualInputOverlay {
     .position({ x: this.barPosX(), y: this.barPosY() })
     .opacity(this.controlBarOpacity / 100)
     .hitTestBehavior(HitTestMode.Default)
+    .onAxisEvent((event: AxisEvent) => { this.toolbarScroll(event); })
     .priorityGesture(PanGesture({ fingers: 1, distance: 5 })
       .onActionStart((event: GestureEvent) => {
+        if (event.sourceTool === SourceTool.TOUCHPAD) { return; }
         if (this.hideTimer >= 0) { clearTimeout(this.hideTimer); this.hideTimer = -1; }
         this.barDragStartX = this.controlBarX;
         this.barDragStartY = this.controlBarY;
@@ -648,6 +779,7 @@ export struct VirtualInputOverlay {
         this.movingBar = true;
       })
       .onActionUpdate((event: GestureEvent) => {
+        if (!this.movingBar) { return; }
         this.moveBar(event.offsetX, event.offsetY);
       })
       .onActionEnd(() => {
@@ -669,7 +801,7 @@ export struct VirtualInputOverlay {
       Stack() {}
         .width('100%').height('100%')
         .hitTestBehavior(HitTestMode.Block)
-        .onTouch((event: TouchEvent) => { this.handleCanvasTouch(event); })
+        .onTouch((event: TouchEvent) => { this.routeTouch(event); })
         .onMouse((event: MouseEvent) => { this.handleCanvasMouse(event); })
         .onAxisEvent((event: AxisEvent) => { this.handleCanvasAxis(event); })
 

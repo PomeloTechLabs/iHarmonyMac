@@ -33,7 +33,6 @@
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
-namespace idroid::trap { void net_fd_closed(int); }
 namespace idroid::kevent {
 namespace {
 
@@ -1147,11 +1146,14 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       int fd = static_cast<int>(k.kev.ident);
       int avail = 0;
       if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
-        // A listening socket: the data is its queue's length in XNU, which Linux does not
-        // tell. One at least, or it would not be readable.
-        int listening = 0;
-        socklen_t len = sizeof listening;
-        avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+        // A registered NECP monitor uses a one-shot timer, without a byte count.
+        // Ordinary timerfds and listening sockets follow the existing path.
+        if (trap::net_monitor_fd(fd)) avail = 1;
+        else {
+          int listening = 0;
+          socklen_t len = sizeof listening;
+          avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+        }
       }
       out->data = avail;
       k.active = false;  // re-armed below; level-triggered through EPOLLONESHOT
@@ -1750,7 +1752,6 @@ void socket_listening(int fd) { start_socket(fd, false); }
 // serialized. Only the final queue drain may release the lock. By then
 // another thread can reuse the number without losing its new watches.
 static void forget_descriptor(int fd) {
-  trap::net_fd_closed(fd);
   set_sock_connecting(fd, false);
   g_fresh_tcp.forget(fd);
   for (int i = 0; i < g_knote_end; ++i) {
@@ -1828,7 +1829,7 @@ int close_fd(int fd) {
     KevHold h;
     const int q=kq_from_fd(fd);
     unwatch(fd);
-    result=close(fd);
+    result=trap::net_close_fd(fd);
     saved=errno;
     // Linux removes the descriptor even for deferred I/O and EINTR errors.
     if (!result || saved!=EBADF || q>=0) {
@@ -1850,7 +1851,7 @@ static int duplicate_locked(int from, int arg, int command) {
     return -1;
   }
   const bool removed=replace && unwatch(arg);
-  const int fd=replace ? dup2(from,arg) : fcntl(from,command,arg);
+  const int fd=trap::net_duplicate_fd(from,arg,command);
   if (fd<0) {
     const int saved=errno;
     if (removed) update_epoll(arg);

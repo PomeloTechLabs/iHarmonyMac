@@ -1,0 +1,370 @@
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 08a0f0a..7b73445 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -409,7 +409,7 @@ pub(crate) struct Draws {
+     /// [`BitDraws`](crate::depth_stencil::BitDraws), each pushing its bit there.
+     pub(crate) stencil_bit: Option<u32>,
+     /// Whether the fragment shader reads `BuiltIn::FrontFacing`: when false, `FrontFace` is
+-    /// inert whenever `cull == NONE` and stencil faces are identical or disabled.
++    /// inert whenever `cull == NONE` and stencil testing is disabled.
+     pub(crate) reads_front_facing: bool,
+ }
+ 
+@@ -792,9 +792,11 @@ impl BakedState {
+         }
+         if self.cull == vk::CullModeFlags::NONE
+             && !reads_front_facing
+-            && (!self.tests.stencil || self.tests.faces[0] == self.tests.faces[1])
++            && !self.tests.stencil
+         {
+-            // Without culling, asymmetric stencil faces, or gl_FrontFacing, winding is inert.
++            // Without culling, gl_FrontFacing, or active stencil testing, winding is inert.
++            // Dynamic stencil masks and front/back references still depend on winding even
++            // when both faces share identical static stencil ops.
+             self.front = vk::FrontFace::CLOCKWISE;
+         }
+         self
+@@ -3808,7 +3810,7 @@ fn baked_state_normalizes_inert_depth_and_stencil_and_matches_encoder_default()
+     off_depth.tests.faces[1].write_mask = 0x0f;
+     assert_eq!(off_depth.normalized(false), default);
+ 
+-    // Unculled CCW without FrontFacing or asymmetric stencil collapses to default CW.
++    // Unculled CCW without FrontFacing or active stencil collapses to default CW.
+     let ccw_unculled = BakedState {
+         front: vk::FrontFace::COUNTER_CLOCKWISE,
+         ..default
+@@ -3818,6 +3820,15 @@ fn baked_state_normalizes_inert_depth_and_stencil_and_matches_encoder_default()
+         ccw_unculled.normalized(true).front.as_raw(),
+         vk::FrontFace::COUNTER_CLOCKWISE.as_raw()
+     );
++    // Active stencil testing preserves winding even when both faces share identical static ops,
++    // because dynamic compare/write masks and front/back references still distinguish faces.
++    let mut ccw_stenciled = ccw_unculled;
++    ccw_stenciled.tests.stencil = true;
++    assert!(ccw_stenciled.tests.faces[0] == ccw_stenciled.tests.faces[1]);
++    assert_eq!(
++        ccw_stenciled.normalized(false).front.as_raw(),
++        vk::FrontFace::COUNTER_CLOCKWISE.as_raw()
++    );
+     let ccw_culled = BakedState {
+         cull: vk::CullModeFlags::BACK,
+         front: vk::FrontFace::COUNTER_CLOCKWISE,
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index bad4721..fb51d8a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -1892,6 +1892,313 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// Unculled two-sided stencil draws with identical static ops must still preserve winding so
++    /// asymmetric front/back write masks apply to the face selected by `setFrontFacingWinding`.
++    #[test]
++    fn every_device_keeps_front_back_stencil_write_masks_by_winding() {
++        let Some(library) = examples() else {
++            return;
++        };
++        let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        d.stencil_format = Some(PixelFormat::Stencil8);
++        each_device("draw_stencil_write_masks", |name, _, device| {
++            let stenciled = state(name, &device, &d);
++            let mut buffers = Buffers::new(&device);
++            let (positions, colors) = vertices(&device, &mut buffers);
++            let color = target(
++                &device,
++                PixelFormat::RGBA8Unorm,
++                TextureUsage::RENDER_TARGET,
++            );
++            let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
++            let queue = device.new_command_queue(4).expect("a queue");
++
++            // `vertices` triangles are counter-clockwise on screen: front-facing under CCW,
++            // back-facing under CW.
++            let cases = [
++                ("ccw_front_writes", crate::Winding::CounterClockwise, 0xff, 0x00, true),
++                ("ccw_back_writes", crate::Winding::CounterClockwise, 0x00, 0xff, false),
++                ("cw_front_writes", crate::Winding::Clockwise, 0xff, 0x00, false),
++                ("cw_back_writes", crate::Winding::Clockwise, 0x00, 0xff, true),
++            ];
++            for (label, winding, front_mask, back_mask, expect_blue) in cases {
++                let mut replace = DepthStencilDescriptor::default();
++                replace.front_face_stencil.depth_stencil_pass_operation = StencilOperation::Replace;
++                replace.back_face_stencil.depth_stencil_pass_operation = StencilOperation::Replace;
++                replace.front_face_stencil.write_mask = front_mask;
++                replace.back_face_stencil.write_mask = back_mask;
++                let mut equal = DepthStencilDescriptor::default();
++                equal.front_face_stencil.stencil_compare_function = CompareFunction::Equal;
++                equal.back_face_stencil.stencil_compare_function = CompareFunction::Equal;
++                let (replace, equal) = (
++                    device.new_depth_stencil_state(&replace),
++                    device.new_depth_stencil_state(&equal),
++                );
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut encoder = (command_buffer
++                    .render_command_encoder(&pass(&color, Some(&stencil))))
++                .unwrap_or_else(|error| panic!("{name}/{label}: {error}"));
++                let draw = |result: Result<(), Error>| {
++                    result.unwrap_or_else(|e| panic!("{name}/{label}: {e}"))
++                };
++                draw(encoder.set_render_pipeline_state(&stenciled));
++                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++                encoder.set_cull_mode(CullMode::None);
++                encoder.set_front_facing_winding(winding);
++                encoder.set_stencil_reference_value(255);
++                draw(encoder.set_depth_stencil_state(Some(&replace)));
++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                draw(encoder.set_depth_stencil_state(Some(&equal)));
++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++                encoder.end_encoding();
++                run(name, &command_buffer);
++
++                let top_color = if expect_blue { BLUE } else { GREEN };
++                let want_color = texels(|_, y| if y < SIDE / 2 { top_color } else { BLACK });
++                assert_eq!(read(&color, 4), want_color, "{name}/{label}: color");
++                if stencil.unit().is_some() {
++                    let top_stencil = if expect_blue { 255u8 } else { 0u8 };
++                    let want_stencil: Vec<u8> = (0..SIDE * SIDE)
++                        .map(|i| if i < SIDE * SIDE / 2 { top_stencil } else { 0 })
++                        .collect();
++                    assert_eq!(read(&stencil, 1), want_stencil, "{name}/{label}: stencil");
++                }
++            }
++        });
++    }
++
++    /// Unculled two-sided stencil draws with identical static ops must preserve winding so
++    /// asymmetric dynamic front/back stencil references resolve to the intended face.
++    #[test]
++    fn every_device_keeps_front_back_stencil_references_by_winding() {
++        let Some(library) = examples() else {
++            return;
++        };
++        let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        d.stencil_format = Some(PixelFormat::Stencil8);
++        each_device("draw_stencil_refs", |name, _, device| {
++            let stenciled = state(name, &device, &d);
++            let mut buffers = Buffers::new(&device);
++            let (positions, colors) = vertices(&device, &mut buffers);
++            let color = target(
++                &device,
++                PixelFormat::RGBA8Unorm,
++                TextureUsage::RENDER_TARGET,
++            );
++            let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
++            let mut replace = DepthStencilDescriptor::default();
++            for face in [
++                &mut replace.front_face_stencil,
++                &mut replace.back_face_stencil,
++            ] {
++                face.depth_stencil_pass_operation = StencilOperation::Replace;
++            }
++            let mut equal = DepthStencilDescriptor::default();
++            for face in [&mut equal.front_face_stencil, &mut equal.back_face_stencil] {
++                face.stencil_compare_function = CompareFunction::Equal;
++            }
++            let (replace, equal) = (
++                device.new_depth_stencil_state(&replace),
++                device.new_depth_stencil_state(&equal),
++            );
++            let queue = device.new_command_queue(4).expect("a queue");
++
++            let cases = [
++                ("ccw_255_2", crate::Winding::CounterClockwise, 255u32, 2u32, true, 255u8),
++                ("ccw_2_255", crate::Winding::CounterClockwise, 2u32, 255u32, false, 2u8),
++                ("cw_255_2", crate::Winding::Clockwise, 255u32, 2u32, false, 2u8),
++                ("cw_2_255", crate::Winding::Clockwise, 2u32, 255u32, true, 255u8),
++            ];
++            for (label, winding, front_ref, back_ref, expect_blue, expect_stencil) in cases {
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut encoder = (command_buffer
++                    .render_command_encoder(&pass(&color, Some(&stencil))))
++                .unwrap_or_else(|error| panic!("{name}/{label}: {error}"));
++                let draw = |result: Result<(), Error>| {
++                    result.unwrap_or_else(|e| panic!("{name}/{label}: {e}"))
++                };
++                draw(encoder.set_render_pipeline_state(&stenciled));
++                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++                encoder.set_cull_mode(CullMode::None);
++                encoder.set_front_facing_winding(winding);
++                encoder.set_stencil_front_back_reference_value(front_ref, back_ref);
++                draw(encoder.set_depth_stencil_state(Some(&replace)));
++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                encoder.set_stencil_reference_value(255);
++                draw(encoder.set_depth_stencil_state(Some(&equal)));
++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++                encoder.end_encoding();
++                run(name, &command_buffer);
++
++                let top_color = if expect_blue { BLUE } else { GREEN };
++                let want_color = texels(|_, y| if y < SIDE / 2 { top_color } else { BLACK });
++                assert_eq!(read(&color, 4), want_color, "{name}/{label}: color");
++                if stencil.unit().is_some() {
++                    let want_stencil: Vec<u8> = (0..SIDE * SIDE)
++                        .map(|i| if i < SIDE * SIDE / 2 { expect_stencil } else { 0 })
++                        .collect();
++                    assert_eq!(read(&stencil, 1), want_stencil, "{name}/{label}: stencil");
++                }
++            }
++        });
++    }
++
++    /// Asymmetric front/back compare masks (`read_mask`) with identical static ops must follow
++    /// winding on both static and dynamic pipeline paths.
++    #[test]
++    fn every_device_keeps_front_back_stencil_compare_masks_by_winding() {
++        let Some(library) = examples() else {
++            return;
++        };
++        let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        d.stencil_format = Some(PixelFormat::Stencil8);
++        each_device("draw_stencil_compare_masks", |name, _, device| {
++            let stenciled = state(name, &device, &d);
++            let mut buffers = Buffers::new(&device);
++            let (positions, colors) = vertices(&device, &mut buffers);
++            let color = target(
++                &device,
++                PixelFormat::RGBA8Unorm,
++                TextureUsage::RENDER_TARGET,
++            );
++            let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
++            let mut replace = DepthStencilDescriptor::default();
++            for face in [
++                &mut replace.front_face_stencil,
++                &mut replace.back_face_stencil,
++            ] {
++                face.depth_stencil_pass_operation = StencilOperation::Replace;
++            }
++            let mut equal = DepthStencilDescriptor::default();
++            equal.front_face_stencil.stencil_compare_function = CompareFunction::Equal;
++            equal.back_face_stencil.stencil_compare_function = CompareFunction::Equal;
++            // Against stored 0x0f and ref 0xff: front mask 0x0f passes (0x0f == 0x0f),
++            // back mask 0xf0 fails (0xf0 != 0x00).
++            equal.front_face_stencil.read_mask = 0x0f;
++            equal.back_face_stencil.read_mask = 0xf0;
++            let (replace, equal) = (
++                device.new_depth_stencil_state(&replace),
++                device.new_depth_stencil_state(&equal),
++            );
++            let queue = device.new_command_queue(4).expect("a queue");
++
++            for (label, winding, expect_blue) in [
++                ("ccw_front_compare", crate::Winding::CounterClockwise, true),
++                ("cw_back_compare", crate::Winding::Clockwise, false),
++            ] {
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut encoder = (command_buffer
++                    .render_command_encoder(&pass(&color, Some(&stencil))))
++                .unwrap_or_else(|error| panic!("{name}/{label}: {error}"));
++                let draw = |result: Result<(), Error>| {
++                    result.unwrap_or_else(|e| panic!("{name}/{label}: {e}"))
++                };
++                draw(encoder.set_render_pipeline_state(&stenciled));
++                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++                encoder.set_cull_mode(CullMode::None);
++                encoder.set_front_facing_winding(winding);
++                encoder.set_stencil_reference_value(0x0f);
++                draw(encoder.set_depth_stencil_state(Some(&replace)));
++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                encoder.set_stencil_reference_value(0xff);
++                draw(encoder.set_depth_stencil_state(Some(&equal)));
++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++                encoder.end_encoding();
++                run(name, &command_buffer);
++
++                let top_color = if expect_blue { BLUE } else { GREEN };
++                let want_color = texels(|_, y| if y < SIDE / 2 { top_color } else { BLACK });
++                assert_eq!(read(&color, 4), want_color, "{name}/{label}: color");
++                if stencil.unit().is_some() {
++                    let want_stencil: Vec<u8> = (0..SIDE * SIDE)
++                        .map(|i| if i < SIDE * SIDE / 2 { 0x0f } else { 0 })
++                        .collect();
++                    assert_eq!(read(&stencil, 1), want_stencil, "{name}/{label}: stencil");
++                }
++            }
++        });
++    }
++
++    /// Toggling stencil testing off and back on inside one encoder must flush deferred dynamic
++    /// references/masks and honor subsequent winding switches on static and dynamic paths.
++    #[test]
++    fn every_device_toggles_stencil_around_disabled_draw_and_winding() {
++        let Some(library) = examples() else {
++            return;
++        };
++        let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        d.stencil_format = Some(PixelFormat::Stencil8);
++        each_device("draw_stencil_toggle", |name, _, device| {
++            let stenciled = state(name, &device, &d);
++            let mut buffers = Buffers::new(&device);
++            let (positions, colors) = vertices(&device, &mut buffers);
++            let color = target(
++                &device,
++                PixelFormat::RGBA8Unorm,
++                TextureUsage::RENDER_TARGET,
++            );
++            let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
++            let mut replace = DepthStencilDescriptor::default();
++            replace.front_face_stencil.depth_stencil_pass_operation = StencilOperation::Replace;
++            replace.back_face_stencil.depth_stencil_pass_operation = StencilOperation::Replace;
++            replace.front_face_stencil.write_mask = 0xff;
++            replace.back_face_stencil.write_mask = 0x00;
++            let mut equal = DepthStencilDescriptor::default();
++            equal.front_face_stencil.stencil_compare_function = CompareFunction::Equal;
++            equal.back_face_stencil.stencil_compare_function = CompareFunction::Equal;
++            let (replace, equal) = (
++                device.new_depth_stencil_state(&replace),
++                device.new_depth_stencil_state(&equal),
++            );
++            let queue = device.new_command_queue(4).expect("a queue");
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            let mut encoder = (command_buffer
++                .render_command_encoder(&pass(&color, Some(&stencil))))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++            draw(encoder.set_render_pipeline_state(&stenciled));
++            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++            encoder.set_cull_mode(CullMode::None);
++
++            // 1. Stencil disabled first (defers initial dynamic stencil state on static paths).
++            draw(encoder.set_depth_stencil_state(None));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++
++            // 2. Enable stencil (CCW -> front-facing): marks top half with front ref 0x55.
++            encoder.set_front_facing_winding(crate::Winding::CounterClockwise);
++            encoder.set_stencil_front_back_reference_value(0x55, 0x02);
++            draw(encoder.set_depth_stencil_state(Some(&replace)));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++
++            // 3. Disable stencil, update reference while disabled, and paint whole target white.
++            draw(encoder.set_depth_stencil_state(None));
++            encoder.set_stencil_front_back_reference_value(0x02, 0x55);
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
++
++            // 4. Re-enable stencil without re-setting reference: CCW checks front ref 0x02 != 0x55
++            //    (fails everywhere), then CW checks back ref 0x55 == 0x55 (paints top half blue).
++            draw(encoder.set_depth_stencil_state(Some(&equal)));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++            encoder.set_front_facing_winding(crate::Winding::Clockwise);
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++            encoder.end_encoding();
++            run(name, &command_buffer);
++
++            let want_color = texels(|_, y| if y < SIDE / 2 { BLUE } else { WHITE });
++            assert_eq!(read(&color, 4), want_color, "{name}: toggled color");
++            if stencil.unit().is_some() {
++                let want_stencil: Vec<u8> = (0..SIDE * SIDE)
++                    .map(|i| if i < SIDE * SIDE / 2 { 0x55 } else { 0 })
++                    .collect();
++                assert_eq!(read(&stencil, 1), want_stencil, "{name}: toggled stencil");
++            }
++        });
++    }
++
+     /// A pass with a depth attachment (a shader-read `Depth32Float` texture, as a replay stream's)
+     /// clears, loads and stores it while its draws, under Metal's default depth-stencil state,
+     /// neither test nor write it: a pass is one submission, three barriers (the attachment moves

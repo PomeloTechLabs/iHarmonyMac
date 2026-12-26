@@ -31,8 +31,9 @@ def audit_zip(z):
 
 
 HELPERS = ("mine-desktop-backdrop", "mine-web-start")
+UPGRADE_FILES = HELPERS + ("mine-speaker", "mine-speaker.plist")
 STORE_BUNDLES = ("com.pomelotech.hsm", "com.pomelotech.iharmonymac")
-RELEASE_CODES = {"0.1.3": 103, "0.1.4": 104, "0.1.5": 105, "0.1.6": 106, "0.1.7": 107, "0.1.8": 108, "0.1.9": 109, "0.1.10": 110, "0.1.11": 111, "0.1.12": 112, "0.1.13": 113, "0.1.14": 114, "1.0.4": 115}
+RELEASE_CODES = {"0.1.3": 103, "0.1.4": 104, "0.1.5": 105, "0.1.6": 106, "0.1.7": 107, "0.1.8": 108, "0.1.9": 109, "0.1.10": 110, "0.1.11": 111, "0.1.12": 112, "0.1.13": 113, "0.1.14": 114, "1.0.4": 115, "1.0.5": 100000005}
 
 
 def audit_unsigned_preview(z):
@@ -53,7 +54,7 @@ def audit_unsigned_preview(z):
 
 def packaged_helpers(path):
     def read(module):
-        return {name: module.read("resources/resfile/" + name) for name in HELPERS}
+        return {name: module.read("resources/resfile/" + name) for name in UPGRADE_FILES}
 
     with ZipFile(path) as z:
         if path.suffix == ".app":
@@ -70,6 +71,24 @@ def check_helper_upgrade(runtime, new, prior):
             digest = hashlib.sha256(prior[name]).hexdigest()
             require(digest.encode("ascii") in runtime,
                     f"missing prior {name} in runtime: {len(prior[name])} bytes {digest}")
+
+    # mac_audio_install.h verifies the prior binary digest as raw bytes.
+    # The prior plist must match the current one byte-for-byte.
+    if new["mine-speaker"] != prior["mine-speaker"] or new["mine-speaker.plist"] != prior["mine-speaker.plist"]:
+        require(new["mine-speaker.plist"] == prior["mine-speaker.plist"], "incompatible mine-speaker.plist")
+        require(len(prior["mine-speaker"]) == 52400 and
+                hashlib.sha256(prior["mine-speaker"]).digest() in runtime, "missing prior mine-speaker in runtime")
+
+
+def check_device_bridge(host, runtime, bytecode, speaker):
+    # Older previews have no bridge. A partially rebuilt preview must not
+    # pair the new UI with old native libraries or the unmodified driver.
+    if b"reportHostDevices" in bytecode or b"mine_devices" in host or b"mine_devices" in runtime:
+        require(b"reportHostDevices" in host and b"reportHostDevices" in bytecode and
+                b"mine_devices" in host and b"mine_devices" in runtime and b"AppleSmartBattery" in runtime,
+                "incomplete host hardware bridge")
+        require(speaker.startswith(bytes.fromhex("cffaedfe0c0000010200008008000000")) and
+                b"_gGain" in speaker and b"_DoIOOperation" in speaker, "rebuild the arm64e speaker with controls")
 
 
 def compare_isolated(candidate, isolated):
@@ -178,6 +197,18 @@ def runtime_files():
     return files
 
 
+def check_permissions(module, bundle):
+    expected = {"ohos.permission.INTERNET", "ohos.permission.GET_NETWORK_INFO",
+                "ohos.permission.FILE_ACCESS_PERSIST"}
+    if bundle == "com.pomelotech.hsm":
+        expected.add("ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY")
+    names = [p["name"] for p in module.get("requestPermissions", [])]
+    actual = set(names)
+    require(len(actual) == len(names), "duplicate permission declaration")
+    require(actual == expected,
+            f"permissions missing={sorted(expected - actual)} unexpected={sorted(actual - expected)}")
+
+
 def audit_hap(z, store, upgrade_from=(), *, x90_trial=False):
     names = audit_zip(z)
     manifest = json.loads(z.read("module.json"))
@@ -200,9 +231,7 @@ def audit_hap(z, store, upgrade_from=(), *, x90_trial=False):
                     (b"preview-check", b"iharmonymac_preview_check", b"ihmac-diagnostics-check",
                      b"MacCleanQA", b".ihmac-pretest", b".ihmac-test-finished", b"/.discard")),
             "fixture or volume maintenance code in preview")
-    require({p["name"] for p in manifest["module"]["requestPermissions"]} == {
-        "ohos.permission." + key for key in ("INTERNET", "GET_NETWORK_INFO", "FILE_ACCESS_PERSIST")
-    }, "permission change")
+    check_permissions(manifest["module"], app["bundleName"])
     libs = {"lib" + key + ".so" for key in ("c++_shared", "iharmony", "iharmony_gpu",
             "iharmony_runtime", "iharmony_speaker", "mine_restore", "reims_vgpu")}
     prefix = "libs/arm64-v8a/"
@@ -250,7 +279,12 @@ def audit_hap(z, store, upgrade_from=(), *, x90_trial=False):
                     "missing service samples or guest fault reporting")
         require(b"guest resident samples fresh=" in host and b"installApplicationFd" in bytecode,
                 "missing service sample collector or application picker")
-    if code >= 113:
+    if code >= 100000005:
+        require(b"MineInstallApplicationDMG\0" in z.read(prefix + "libmine_restore.so") and
+                b"installApplicationFd" in host and b"mac-install-dmg" in bytecode, "missing generic DMG installer")
+        require(not any("wechat.app/" in n.lower() or n.lower().endswith(("wechat.tar.gz", "wechat.meta"))
+                        for n in names), "unexpected third-party application")
+    elif code >= 113:
         install = b"MineInstallApplicationDMG\0" if code >= 114 else b"MineInstallWeChatDMG\0"
         entry = b"installApplicationFd" if code >= 114 else b"installWeChatFd"
         require(install in z.read(prefix + "libmine_restore.so") and
@@ -290,7 +324,8 @@ def audit_hap(z, store, upgrade_from=(), *, x90_trial=False):
     check_lookup_isolation(host, runtime, z.read("resources/resfile/mine-tlv/minetlv_call.dylib"), store)
     check_callback_isolation(host, runtime, z.read("resources/resfile/mine-tlv/pathregister.dylib"),
                              z.read("resources/resfile/mine-tlv/noteregister.dylib"), store)
-    helpers = {name: z.read("resources/resfile/" + name) for name in HELPERS}
+    helpers = {name: z.read("resources/resfile/" + name) for name in UPGRADE_FILES}
+    check_device_bridge(host, runtime, bytecode, helpers["mine-speaker"])
     for previous in upgrade_from:
         check_helper_upgrade(runtime, helpers, packaged_helpers(previous))
     require(b"first login restarting" in host and b"/.first-desktop-login" in host and

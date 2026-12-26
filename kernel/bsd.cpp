@@ -23,6 +23,7 @@
 
 #include "hostlink.h"
 #include "mac_link.h"
+#include "mac_wifi.h"
 #include "mac_audio.h"
 #include "fsevents_device.h"
 #include "setup_disk.h"
@@ -54,6 +55,7 @@
 #include "mac_pty.h"
 #include "mac_dns.h"
 #include "mac_reclaim.h"
+#include "mac_openbyid.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
@@ -165,6 +167,59 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out, struct stat*
   char base[path::kMax];
   if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
   return path::resolve(gpth, follow, host_out, nullptr, base, final_stat);
+}
+
+// Keep the bounded path buffers out of the dispatcher stack on all other syscalls.
+[[gnu::noinline]] static Sys open_by_id(const uint64_t* a) {
+  // Darwin #479 passes two independent pointers. iDroid #985/#3239:
+  // revisiond may reopen object 2 before any listing of this volume.
+  if (!loader::macos_profile()) return Sys::fail(d::ENOSYS_);
+  int32_t fsid[2];
+  uint64_t object;
+  if (!vm::range_in_guest(a[0], sizeof fsid) || !vm::range_in_guest(a[1], sizeof object) ||
+      copy_local(fsid, gp<const void>(a[0]), sizeof fsid) != sizeof fsid ||
+      copy_local(&object, gp<const void>(a[1]), sizeof object) != sizeof object)
+    return Sys::fail(d::EFAULT_);
+  const int flags = static_cast<int>(a[2]);
+  if (const int error = mac_openbyid::flag_error(flags)) return Sys::fail(d::err(error));
+  const char* mount = mount_point(fsid[0]);
+  if (!mount || !strcmp(mount, "/dev") || !strcmp(mount, "/Volumes/Host") || object < 2)
+    return Sys::fail(d::ENOENT_);
+  int32_t ids[16][2];
+  const auto count = active_fsids(ids, 16);
+  bool active = false;
+  for (size_t i = 0; i < count && i < 16; ++i)
+    if (ids[i][0] == fsid[0] && ids[i][1] == fsid[1]) active = true;
+  if (!active) return Sys::fail(d::ENOENT_);
+  char recent[path::kMax], host_path[path::kMax], canonical[path::kMax];
+  const char* guest = mount;
+  if (object != 2) {
+    if (!recent_file_path(fsid[0], object, recent)) return Sys::fail(d::ENOENT_);
+    guest = recent;
+  }
+  if (int e = path::resolve(guest, false, host_path, canonical)) return Sys::fail(e);
+  if (strcmp(guest, canonical)) return Sys::fail(d::ENOENT_);
+  if (!strcmp(guest, "/") && strlen(host_path) == path::root_len() + 1 &&
+      host_path[path::root_len()] == '/')
+    host_path[path::root_len()] = 0;
+  const auto& cred = proc::cred();
+  const int fd = mac_openbyid::open_checked(path::root(), host_path, flags, fsid[0], object,
+    cred.euid, cred.egid,
+    [&](int fd, struct stat& st) {
+      if (S_ISREG(st.st_mode)) {
+        // Never return the backing bytes of a projected launchd or trust file.
+        auto visible = st;
+        system_jobs::project_stat(host_path, visible);
+        if (visible.st_ino != st.st_ino || visible.st_dev != st.st_dev || visible.st_size != st.st_size) {
+          st.st_mode = 0;
+          return;
+        }
+      }
+      d::apply_guest_mode(st, nullptr, fd);
+      path::link_stat(fd, &st);
+    },
+    [](const char* physical, uint64_t* ino) { return volume_dev(physical, 0, ino); });
+  return fd < 0 ? Sys::fail(d::err(-fd)) : Sys::ok(fd);
 }
 
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
@@ -1852,6 +1907,23 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       if (macpty::control(int(a[0]), uint32_t(a[1]), a[2], &result)) return result;
       if (loader::macos_profile() && uint32_t(a[1]) == 0xc0407398u)
         return net_connection_info(int(a[0]), a[2]);
+      if (loader::macos_profile() && uint32_t(a[1]) == mac_wifi::set)
+        return Sys::fail(d::ENOTSUP_);
+      if (loader::macos_profile() && uint32_t(a[1]) == mac_wifi::get) {
+        mac_wifi::Request req;
+        if (!a[2] || !vm::range_in_guest(a[2], sizeof req) ||
+            copy_local(&req, gp<const void>(a[2]), sizeof req) != sizeof req)
+          return Sys::fail(d::EFAULT_);
+        auto copy = [](uint64_t addr, const void* src, size_t size) {
+          return addr && vm::range_in_guest(addr, size) && copy_local(gp<void>(addr), src, size) == ssize_t(size);
+        };
+        const int error = mac_wifi::query(req, mac_hardware::read(),
+            [&](const char* name, unsigned& flags) { return mac_wifi::interface_flags(int(a[0]), name, flags); },
+            copy);
+        if (error) return Sys::fail(d::err(error));
+        if (req.type == 13 && !copy(a[2], &req, sizeof req)) return Sys::fail(d::EFAULT_);
+        return Sys::ok();
+      }
       if (loader::macos_profile() && maclink::media_query(uint32_t(a[1]))) {
         maclink::MediaRequest req;
         if (!a[2] || !vm::range_in_guest(a[2], sizeof req) ||
@@ -2038,101 +2110,63 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
     }
     case B_madvise: {
       // MADV_ZERO (11): exactly [addr, addr+len) reads as zeroes afterwards (xzm relies
-      // on it). Whole host pages inside the range are dropped (anonymous private memory
-      // comes back zero); the rest is cleared by hand.
+      // on it). Verify entire range before discarding or writing; refuse holes, read-only,
+      // executable, file-backed, shared or CoW-backed ranges.
       if (a[2] == 11 && a[1]) {
-        uint64_t lo = a[0], hi = a[0] + a[1];
-        if (!vm::range_in_guest(lo, a[1])) return Sys::fail(d::EINVAL_);
-        memobj::prepare_write(lo, a[1]);
-        uint64_t plo = (lo + 4095) & ~4095ull, phi = hi & ~4095ull;
-        // WebKit decommits protected allocations. DONTNEED can succeed
-        // without granting access to the page. Use fault-aware copies for
-        // the backing check, partial pages and explicit zero fallback.
-        auto clear = [](uint64_t start, uint64_t end) {
-          static constexpr uint8_t zero[4096]{};
-          while (start < end) {
-            const auto n = end - start < sizeof zero ? end - start : sizeof zero;
-            if (copy_local(reinterpret_cast<void*>(start), zero, n) != static_cast<ssize_t>(n))
-              return false;
-            start += n;
-          }
-          return true;
-        };
-        if (plo < phi) {
-          void* first = reinterpret_cast<void*>(plo);
-          bool dropped = madvise(first, phi - plo, MADV_DONTNEED) == 0;
-          uint8_t sample = 0;
-          if (dropped && copy_local(&sample, first, 1) != 1) {
-            // Private anonymous pages are already zero on next use. Never
-            // change permissions just to probe a discarded allocation.
-            int prot = 0;
-            bool backed = true;
-            if (memobj::protection_info(plo, phi - plo, &prot, &backed) || backed)
-              return Sys::fail(d::EFAULT_);
-          }
-          if (((!dropped || sample) && !clear(plo, phi)) ||
-              !clear(lo, plo) || !clear(phi, hi)) return Sys::fail(d::EFAULT_);
-        } else if (!clear(lo, hi)) {
+        if (a[1] > UINT64_MAX - a[0] || !vm::range_in_guest(a[0], a[1]))
+          return Sys::fail(d::EINVAL_);
+        const int zr = vm::zero_range(a[0], a[1]);
+        if (zr == 1 /* InvalidAddress */ || zr == 4 /* InvalidArgument */)
+          return Sys::fail(d::EINVAL_);
+        if (zr == 2 /* ProtectionFailure */)
           return Sys::fail(d::EFAULT_);
-        }
       }
       // MADV_FREE (5), MADV_FREE_REUSABLE (7): the contents are not needed any more (how
-      // malloc gives freed pages back). Linux's MADV_FREE is the same promise: the pages
-      // are dropped when memory is short, and a write before that keeps them. It takes
-      // private anonymous memory only, which is the only kind this is safe for.
+      // malloc gives freed pages back). Discard tracked private anonymous pages immediately
+      // on OHOS via MADV_DONTNEED, avoiding MADV_FREE failure / unbounded heap retention.
       if ((a[2] == 5 || a[2] == 7) && a[1] && vm::range_in_guest(a[0], a[1])) {
-        const long granule = sysconf(_SC_PAGESIZE);
-        if (granule < 4096 || (granule & (granule - 1))) return Sys::ok();
-        const uint64_t mask = granule - 1;
-        const uint64_t plo = (a[0] + mask) & ~mask, phi = (a[0] + a[1]) & ~mask;
-        if (plo < phi) {
-          auto* start=reinterpret_cast<void*>(plo);
-          const auto bytes=phi-plo;
-          // The allocator owns the range until the call returns. Never
-          // enqueue a later discard against an address it could have reused.
-          const auto version=vm::protection_version();
-          const bool accepted=!madvise(start,bytes,MADV_FREE);
 #ifndef NDEBUG
-          const int reason=accepted ? 0 : errno;
-          if (reuse::enabled && !accepted && a[2]==7 && bytes>=vm::kPage && bytes<=1024*1024 &&
-              (reason==EINVAL || reason==ENOSYS || reason==EOPNOTSUPP) && loader::macos_profile()) {
-            // Only completed anonymous allocations are eligible, even when
-            // the host reports EINVAL on every lazy-free request.
+        const long granule = sysconf(_SC_PAGESIZE);
+        if (granule >= 4096 && !(granule & (granule - 1))) {
+          const uint64_t mask = static_cast<uint64_t>(granule) - 1;
+          const uint64_t plo = (a[0] + mask) & ~mask, phi = (a[0] + a[1]) & ~mask;
+          const uint64_t bytes = phi > plo ? phi - plo : 0;
+          if (reuse::enabled && a[2] == 7 && bytes >= vm::kPage && bytes <= 1024 * 1024 &&
+              loader::macos_profile()) {
+            auto* start = reinterpret_cast<void*>(plo);
             static std::atomic<unsigned> calls[2]{};
-            const unsigned n=calls[bytes>=65536].fetch_add(1,std::memory_order_relaxed)+1;
-            const bool sample=n && !(n&(n-1)) && (n==1 || n>=64);
+            const unsigned n = calls[bytes >= 65536].fetch_add(1, std::memory_order_relaxed) + 1;
+            const bool sample = n && !(n & (n - 1)) && (n == 1 || n >= 64);
             timespec t0{};
-            if (sample) clock_gettime(CLOCK_MONOTONIC,&t0);
-            auto resident=[&]() -> int {
+            if (sample) clock_gettime(CLOCK_MONOTONIC, &t0);
+            auto resident = [&]() -> int {
               unsigned char pages[256];
-              if (::mincore(start,bytes,pages)) return -1;
-              int total=0;
-              for (size_t i=0;i<bytes/granule;++i) total+=pages[i]&1;
+              if (::mincore(start, bytes, pages)) return -1;
+              int total = 0;
+              for (size_t i = 0; i < bytes / granule; ++i) total += pages[i] & 1;
               return total;
             };
-            int before=-1,after=-1,error=0;
-            bool owned=false;
-            const bool dropped=reuse::discard(plo,bytes,[&]() {
-              owned=true;
-              if (sample) before=resident();
-              if (madvise(start,bytes,MADV_DONTNEED)) { error=errno; return false; }
-              if (sample) after=resident();
+            int before = -1, after = -1, error = 0;
+            bool owned = false;
+            const bool dropped = reuse::discard(plo, bytes, [&]() {
+              owned = true;
+              if (sample) before = resident();
+              if (madvise(start, bytes, MADV_DONTNEED)) { error = errno; return false; }
+              if (sample) after = resident();
               return true;
             });
             if (sample) {
               timespec t1{};
-              clock_gettime(CLOCK_MONOTONIC,&t1);
-              const auto us=(t1.tv_sec-t0.tv_sec)*1000000LL+(t1.tv_nsec-t0.tv_nsec)/1000;
-              logf("macOS tracked reusable pid=%d call=%u pages=%zu freeErr=%d owned=%d dropped=%d err=%d before=%d after=%d us=%lld",
-                   getpid(),n,static_cast<size_t>(bytes/granule),reason,owned,dropped,error,before,after,us);
+              clock_gettime(CLOCK_MONOTONIC, &t1);
+              const auto us = (t1.tv_sec - t0.tv_sec) * 1000000LL + (t1.tv_nsec - t0.tv_nsec) / 1000;
+              logf("macOS tracked reusable pid=%d call=%u pages=%zu owned=%d dropped=%d err=%d before=%d after=%d us=%lld",
+                   getpid(), n, static_cast<size_t>(bytes / granule), owned, dropped, error, before, after, us);
             }
-            return Sys::ok();
+            if (dropped) return Sys::ok();
           }
-#endif
-          if (accepted && bytes>=65536 && loader::macos_profile() &&
-              version==vm::protection_version())
-            madvise(start,bytes,MADV_DONTNEED);
         }
+#endif
+        vm::discard_reusable(a[0], a[1]);
       }
       return Sys::ok();
     }
@@ -2468,6 +2502,7 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       proc::on_exit(6);
       _exit(134);
     }
+    case B_openbyid_np: return open_by_id(a);
     case B_fsgetpath_ext:
     case B_fsgetpath: {
       // XNU fsgetpath_extended. Our mount table already uses the real

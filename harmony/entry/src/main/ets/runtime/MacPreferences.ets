@@ -77,6 +77,8 @@ export class MacPreferences {
         expanded: typeof parsed.expanded === 'boolean' ? parsed.expanded : defaults.expanded,
         controlsVisible: typeof parsed.controlsVisible === 'boolean' ?
           parsed.controlsVisible : defaults.controlsVisible,
+        windowSwipe: typeof parsed.windowSwipe === 'number' && Number.isInteger(parsed.windowSwipe) &&
+          parsed.windowSwipe >= 0 && parsed.windowSwipe <= 3 ? parsed.windowSwipe : defaults.windowSwipe,
         touchpadMode: typeof parsed.touchpadMode === 'boolean' ? parsed.touchpadMode : defaults.touchpadMode
       };
     } catch (_) {

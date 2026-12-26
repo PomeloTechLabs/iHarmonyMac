@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { taskpool } from '@kit.ArkTS';
+import { batteryInfo } from '@kit.BasicServicesKit';
+import { access, wifiManager } from '@kit.ConnectivityKit';
+import { audio } from '@kit.AudioKit';
+import { reportHostDevices } from 'libiharmony.so';
+
+// IPC queries stay off the ArkUI thread. Each provider can be unavailable
+// independently. No scan, names, addresses or changes to global settings.
+@Concurrent
+function sampleDevices(): number[] {
+  let percent = -1;
+  let power = 0;
+  let wifi = -1;
+  let bluetooth = -1;
+  let output = 0;
+  try {
+    if (batteryInfo.isBatteryPresent) {
+      const level = batteryInfo.batterySOC;
+      const plug = batteryInfo.pluggedType;
+      const charge = batteryInfo.chargingStatus;
+      if (Number.isInteger(level) && level >= 0 && level <= 100 &&
+        plug >= batteryInfo.BatteryPluggedType.NONE && plug <= batteryInfo.BatteryPluggedType.WIRELESS) {
+        percent = level;
+        if (plug !== batteryInfo.BatteryPluggedType.NONE) { power = 1; }
+        if (power === 1 && charge === batteryInfo.BatteryChargeState.ENABLE) { power |= 2; }
+        if (charge === batteryInfo.BatteryChargeState.FULL) { power |= 4; }
+      }
+    }
+  } catch (_) {}
+  try { wifi = wifiManager.isWifiActive() ? 1 : 0; } catch (_) {}
+  try {
+    const state = access.getState();
+    if (state === access.BluetoothState.STATE_ON) { bluetooth = 1; }
+    else if (state === access.BluetoothState.STATE_OFF) { bluetooth = 0; }
+    else if (state === access.BluetoothState.STATE_BLE_ON) { bluetooth = 2; }
+    else if (state === access.BluetoothState.STATE_TURNING_ON || state === access.BluetoothState.STATE_TURNING_OFF ||
+      state === access.BluetoothState.STATE_BLE_TURNING_ON || state === access.BluetoothState.STATE_BLE_TURNING_OFF) {
+      bluetooth = 3;
+    }
+  } catch (_) {}
+  try {
+    if (canIUse('SystemCapability.Multimedia.Audio.Core') && canIUse('SystemCapability.Multimedia.Audio.Device')) {
+      const route = audio.getAudioManager().getRoutingManager();
+      const info: audio.AudioRendererInfo = { usage: audio.StreamUsage.STREAM_USAGE_MOVIE, rendererFlags: 0 };
+      const outputs = route.getPreferredOutputDeviceForRendererInfoSync(info);
+      if (outputs.length > 0) {
+        switch (outputs[0].deviceType) {
+          case audio.DeviceType.SPEAKER: output = 1; break;
+          case audio.DeviceType.WIRED_HEADSET:
+          case audio.DeviceType.WIRED_HEADPHONES: output = 2; break;
+          case audio.DeviceType.BLUETOOTH_A2DP:
+          case audio.DeviceType.BLUETOOTH_SCO: output = 3; break;
+          case audio.DeviceType.USB_DEVICE:
+          case audio.DeviceType.USB_HEADSET: output = 4; break;
+          case audio.DeviceType.HDMI:
+          case audio.DeviceType.DISPLAY_PORT: output = 5; break;
+          case audio.DeviceType.EARPIECE: output = 6; break;
+          case audio.DeviceType.NEARLINK: output = 8; break;
+          case audio.DeviceType.HEARING_AID: output = 9; break;
+          case audio.DeviceType.REMOTE_DAUDIO:
+          case audio.DeviceType.REMOTE_CAST: output = 10; break;
+          case audio.DeviceType.LINE_DIGITAL: output = 11; break;
+          case audio.DeviceType.INVALID:
+          case audio.DeviceType.DEFAULT: break;
+          default: output = 7; break;
+        }
+      }
+    }
+  } catch (_) {}
+  return [percent, power, wifi, bluetooth, output];
+}
+
+export class MacHostDevices {
+  private static started: number = -1;
+  private static outstanding: number = 0;
+  private static revision: number = 0;
+  private static nextCheck: number = 0;
+  private static lastBearer: number = -1;
+  private static lastUnit: number = -1;
+
+  private static label(key: string, text: string): void {
+    if (AppStorage.get<string>(key) !== text) { AppStorage.setOrCreate(key, text); }
+  }
+
+  // Called by the existing session timer. Network handoffs invalidate an
+  // older sample. No separate per-frame callback or guest worker is needed.
+  static async refresh(force: boolean = false): Promise<void> {
+    const now = Date.now();
+    const bearer = AppStorage.get<number>('macHostBearer') ?? 0;
+    const unit = AppStorage.get<number>('macHostWifiUnit') ?? 0;
+    // Recover after one stalled worker without growing an unbounded queue.
+    if (MacHostDevices.started >= 0) {
+      const elapsed = now - MacHostDevices.started;
+      if (elapsed >= 0 && elapsed < 10000) { return; }
+      ++MacHostDevices.revision;
+      MacHostDevices.started = -1;
+      MacHostDevices.nextCheck = 0;
+      MacHostDevices.publish([-1, 0, -1, -1, 0], 0, 0);
+    }
+    if (MacHostDevices.outstanding >= 2 || (!force && now < MacHostDevices.nextCheck &&
+        now + 5000 >= MacHostDevices.nextCheck && bearer === MacHostDevices.lastBearer &&
+        unit === MacHostDevices.lastUnit)) { return; }
+    const revision = ++MacHostDevices.revision;
+    MacHostDevices.started = now;
+    ++MacHostDevices.outstanding;
+    let data: number[] = [-1, 0, -1, -1, 0];
+    try {
+      data = await taskpool.execute(sampleDevices) as number[];
+    } catch (_) {
+    } finally {
+      --MacHostDevices.outstanding;
+    }
+    if (revision !== MacHostDevices.revision) { return; }
+    MacHostDevices.started = -1;
+    if ((AppStorage.get<number>('macHostBearer') ?? 0) !== bearer ||
+        (AppStorage.get<number>('macHostWifiUnit') ?? 0) !== unit || Date.now() < now || Date.now() - now >= 10000) {
+      MacHostDevices.nextCheck = 0;
+      return;
+    }
+    MacHostDevices.nextCheck = Date.now() + 5000;
+    MacHostDevices.lastBearer = bearer;
+    MacHostDevices.lastUnit = unit;
+    MacHostDevices.publish(data, bearer, unit);
+  }
+
+  private static publish(data: number[], bearer: number, unit: number): void {
+    const unknown = '未获取';
+    // Only the host UI needs the specific type of the remaining outputs.
+    reportHostDevices(data[0], data[1], data[2], data[3], bearer, Math.min(data[4], 7), unit);
+    const mode = (data[1] & 4) ? '已充满' : (data[1] & 2) ? '充电中' :
+      (data[1] & 1) ? '已接电源' : '电池供电';
+    MacHostDevices.label('macHostPower', data[0] < 0 ? unknown : data[0].toString() + '% · ' + mode);
+    MacHostDevices.label('macHostWifi', data[2] < 0 ? unknown : data[2] === 1 ? '已开启' : '已关闭');
+    const bt: string[] = ['已关闭', '已开启', '仅低功耗蓝牙', '切换中'];
+    MacHostDevices.label('macHostBluetooth', data[3] < 0 ? unknown : bt[data[3]]);
+    const routes: string[] = [unknown, '扬声器', '有线耳机', '蓝牙音频', 'USB 音频', '显示器音频', '听筒', '其他设备',
+      '星闪音频', '助听器', '远程音频', '数字音频'];
+    MacHostDevices.label('macHostAudio', routes[data[4]]);
+  }
+}

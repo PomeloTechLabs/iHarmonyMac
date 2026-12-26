@@ -338,6 +338,67 @@ class PreviewLogTests(unittest.TestCase):
         self.assertNotIn("exit_one_after_entry_ms", stats["matched"][1])
         self.assertEqual(second["web_requests"], dict(observed=1, retried=0, matched=[]))
 
+    def test_push_policy_and_cloud_executions_are_distinct(self):
+        first, second, last = summarize("""0 launch requested
+1 mono=1 guest apple push enabled=1
+2 mono=2 guest exec component=cloudphotod
+3 mono=3 guest exec component=syncdefaultsd
+4 launch requested
+5 mono=5 guest apple push enabled=0
+6 launch requested
+7 mono=7 guest apple push enabled=1 private""".splitlines())
+        self.assertTrue(first["apple_push_job_enabled"])
+        self.assertEqual(first["account_execs"], {"cloudphotod": 1, "syncdefaultsd": 1})
+        self.assertFalse(second["apple_push_job_enabled"])
+        self.assertNotIn("apple_push_job_enabled", last)
+
+    def test_extended_services_are_independent_of_push(self):
+        first, second, last = summarize("""0 launch requested
+1 mono=1 guest extended app services enabled=1
+2 mono=2 guest apple push enabled=0
+3 launch requested
+4 mono=4 guest extended app services enabled=0
+5 launch requested
+6 mono=6 guest extended app services enabled=1 private""".splitlines())
+        self.assertTrue(first["extended_app_services_enabled"])
+        self.assertFalse(first["apple_push_job_enabled"])
+        self.assertFalse(second["extended_app_services_enabled"])
+        self.assertNotIn("extended_app_services_enabled", last)
+
+    def test_account_and_store_counts_are_scoped_to_the_launch(self):
+        events = """1 mono=1 guest exec component=akd
+2 mono=2 guest exec component=akd
+3 mono=3 guest exec component=App Store
+4 mono=4 guest fault component=AuthKitUIMacService pid=31 signal=11 code=1
+5 mono=5 guest lost pid=32 signal=9 component=akd
+6 mono=6 guest exit component=App Store pid=33 status=256
+7 mono=7 guest reaped pid=34 exit=0 component=bird""".splitlines()
+        first, second = summarize(["0 launch requested", *events, "20 launch requested"])
+        tail = rotated_session(["0 session running=1 pid=4183 exit=0 stage=4 gpu=ready direct=1 frame=1 "
+                                "elapsedSec=37 rssKiB=100 presents=2", *events, "20 mono=20 child exit pid=4183",
+                                *events])
+        for run in (first, tail):
+            self.assertEqual(run["account_execs"], {"akd": 2, "App Store": 1})
+            self.assertEqual(run["account_fault_reports"], {"AuthKitUIMacService": {"signal_11": 1}})
+            self.assertEqual(run["process_outcomes"], {"akd": {"host_signal_9": 1}, "bird": {"host_exit_0": 1},
+                                                       "App Store": {"guest_exit_1": 1}})
+            self.assertNotIn("guest_worker_events", run)
+        for field in ("account_execs", "account_fault_reports", "process_outcomes"):
+            self.assertNotIn(field, second)
+
+    def test_account_events_reject_unknown_names_and_invalid_fields(self):
+        events = ["exec component=akd.extra", "exec component=AppleIDSettings user@example.invalid",
+                  "lost pid=42 signal=9 component=appleaccountd /private/path",
+                  "exit component=App Store Helper pid=42 status=256",
+                  "fault component=cloudd pid=42 signal=11 code=1 /private/path",
+                  "fault component=cloudd pid=42 signal=65 code=1",
+                  "fault component=appleidsetupd pid=42 signal=11 code=256",
+                  "fault component=akd pid=2147483648 signal=11 code=1"]
+        run, = summarize(["0 launch requested", *["1 mono=1 guest " + e for e in events]])
+        for field in ("account_execs", "account_fault_reports", "process_outcomes"):
+            self.assertNotIn(field, run)
+        self.assertNotRegex(json.dumps(run), "example|private|extra")
+
     def test_reaper_and_guest_wait_have_distinct_encodings(self):
         events = """1 mono=1 guest exec component=coreaudiod
 2 mono=2 guest exec component=com.apple.audio.SandboxHelper
