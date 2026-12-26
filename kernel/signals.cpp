@@ -382,6 +382,40 @@ void retire_previous_image_threads() {
     g_tls_th->exec_epoch = image_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
+void discard_inherited_thread_stacks() {
+  // A real fork leaves one thread. An in-place guest exec can still have
+  // siblings inside traps, so this must stay separate from threads_retired_reset.
+  constexpr uintptr_t size = ThreadHost::kStackSize;
+  constexpr uintptr_t offset = ThreadHost::kAltStackOffset;
+  const auto self = reinterpret_cast<uintptr_t>(g_tls_th);
+  const auto frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  const auto tls = reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
+  if (!self || (self & (size - 1)) || frame - self >= size || frame - self < offset) return;
+  const int saved = errno;
+  stack_t ss{};
+  if (!sigaltstack(nullptr, &ss) && !(ss.ss_flags & SS_DISABLE) &&
+      reinterpret_cast<uintptr_t>(ss.ss_sp) == self + offset && ss.ss_size == size - offset &&
+      g_tls_th->magic == ThreadHost::kMagic && g_tls_th->host_tpidr == tls) {
+    // live_add publishes only initialized private mappings. live_remove precedes
+    // retirement, reuse and munmap. Linux serializes mapping changes with
+    // dup_mmap, so even a racing reuse can only be another private stack here.
+    // Never walk the non-atomic retired cache or wait for a parent's lock.
+    for (auto& slot : g_live) {
+      ThreadHost* th = slot.load(std::memory_order_acquire);
+      const auto base = reinterpret_cast<uintptr_t>(th);
+      if (!th || th == g_tls_th || (base & (size - 1)) || base > UINTPTR_MAX - size ||
+          tls - base < size || reinterpret_cast<uintptr_t>(&g_tls_th) - base < size ||
+          vm::in_guest(base) || vm::in_guest(base + size - 1)) continue;
+      uint64_t magic;
+      if (copy_local(&magic, th, sizeof magic) != sizeof magic || magic != ThreadHost::kMagic) continue;
+      slot.store(nullptr, std::memory_order_release);
+      // Discard only our copy. Preserve the address reservation and the parent.
+      madvise(th, size, MADV_DONTNEED);
+    }
+  }
+  errno = saved;
+}
+
 void threads_retired_reset() {
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.

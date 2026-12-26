@@ -32,6 +32,17 @@ constexpr unsigned unit(std::string_view name) {
   return n > 255 ? 0 : id + n;
 }
 
+// NetworkKit supplies a station unit only for a single Wi-Fi default.
+// VPNs, handovers and a second interface say nothing about association.
+constexpr unsigned station(const mac_hardware::Sample& s) {
+  return s.transport == 1 && s.wifi != 0 && s.wifi_unit <= 512 ? s.wifi_unit : 0;
+}
+
+enum : int32_t { state = 13, op_mode = 15, power = 19, associate_result = 21 };
+constexpr bool scalar(int32_t type) {
+  return type == state || type == op_mode || type == associate_result;
+}
+
 // Check the live interface too. A cached report may race with a handover.
 inline int interface_flags(int fd, const char* name, unsigned& flags) {
   int domain = 0;
@@ -51,20 +62,26 @@ template<class Flags, class Copy>
 int query(Request& req, mac_hardware::Sample sample, Flags flags_for, Copy copy) {
   const size_t len = strnlen(req.name, sizeof req.name);
   const auto current = unit({req.name, len});
-  if (!current || (req.type != 19 && req.type != 13)) return ENOTSUP;
+  if (!current || (req.type != power && !scalar(req.type))) return ENOTSUP;
   unsigned flags = 0;
   if (int error = flags_for(req.name, flags)) return error;
   if (flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) return ENOTSUP;
-  if (req.type == 19) { // POWER, one radio, no fabricated capability bits
+  if (req.type == power) { // POWER, one radio, no fabricated capability bits
     if (sample.wifi < 0) return ENOTSUP;
     const uint32_t power[6] = {1, 1, uint32_t(sample.wifi), 0, 0, 0};
     if (req.length < sizeof power) return EINVAL;
     return copy(req.data, power, sizeof power) ? 0 : EFAULT;
   }
-  // STATE: a different default route (e.g. VPN) does not prove that Wi-Fi
-  // has been disconnected. Only a confirmed active link establishes RUN.
-  if (sample.wifi != 0 && (sample.transport != 1 || sample.wifi_unit != current ||
-      (flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING))) return ENOTSUP;
+  const bool associated = station(sample) == current &&
+                          (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING);
+  if (req.type == op_mode || req.type == associate_result) {
+    // No guest join attempt took place. Only an actively powered, confirmed
+    // station can answer these scalar GETs. Never guess a failure code.
+    if (sample.wifi != 1 || !associated) return ENOTSUP;
+    req.value = 1; // APPLE80211_M_STA or APPLE80211_ASSOC_SUCCESS
+    return 0;
+  }
+  if (sample.wifi != 0 && !associated) return ENOTSUP;
   req.value = sample.wifi == 0 ? 0 : 4;
   if (!req.data && !req.length) return 0;
   const int32_t state[2] = {1, req.value};

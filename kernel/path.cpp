@@ -112,7 +112,10 @@ constexpr char kDecoderProfile[] =
 std::string g_decoder_profile;
 // Indexed once before launchd forks. Resolve only the final component so
 // every caller (exec, open, stat and file descriptor lookup) sees one inode.
-std::map<std::string, std::string, std::less<>> g_images, g_image_names;
+std::map<std::string, std::string, std::less<>> g_images;
+// Both views span entire, NUL-terminated strings owned by the forward map.
+// Its nodes are never erased or modified, including when adding aliases.
+std::map<std::string_view, std::string_view> g_image_names;
 // A directory batch can skip per-entry manifest and mount searches
 // if neither immutable index has any direct child in this directory.
 // Views refer to stable keys of g_images and are inherited across fork.
@@ -585,8 +588,10 @@ void configure_macos_images(const char* cache) {
     if (guest.size() >= kMax || host.size() >= kMax || !absolute_components(guest) ||
         on_macos_data(guest.c_str()) || within(guest, "/dev") || !size ||
         ::lstat(host.c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
-        uint64_t(info.st_size) != size || !g_images.emplace(guest, host).second ||
-        !g_image_names.emplace(host, guest).second)
+        uint64_t(info.st_size) != size)
+      fatal("invalid native image %s", guest.c_str());
+    const auto [entry, inserted] = g_images.emplace(guest, host);
+    if (!inserted || !g_image_names.emplace(entry->second, entry->first).second)
       fatal("invalid native image %s", guest.c_str());
     // HDC extraction creates ordinary 0660 files. Match the imported mode,
     // including executable bits, without modifying the System volume.
@@ -659,7 +664,7 @@ const char* image_host_path(const char* guest) {
 const char* image_guest_path(const char* host) {
   if (g_image_names.empty()) return nullptr;
   auto it = g_image_names.find(host);
-  return it == g_image_names.end() ? nullptr : it->second.c_str();
+  return it == g_image_names.end() ? nullptr : it->second.data();
 }
 
 bool protected_resource(const char* host) {

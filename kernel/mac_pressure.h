@@ -303,6 +303,24 @@ struct SessionTrim {
   unsigned hot{}, cool{};
   bool active{};
 
+  // Reducing launchd's inherited pages lowers the sum of RssAnon much
+  // more than the package PSS. Keep early cache relief during a burst
+  // of GUI helpers without treating it as a reason to reject a window.
+  static bool helper_burst(const DesktopUsage& u) {
+    return u.measured>=160 && u.measured_kib()>=3072*mib && u.pending_kib>=192*mib;
+  }
+
+  // On Pro S, 171 jobs at 3488 MiB left too little room to open another
+  // window and then switch back to Settings. The smaller inherited heap
+  // lowered the sum of private estimates much more than package PSS.
+  // Allow an extra worker's growth for existing windows on this tier.
+  static constexpr uint64_t window_limit(HostRamTier tier) {
+    return tier.floor_kib==3584*mib ? gui_limit-320*mib : gui_limit;
+  }
+  static bool exceeds_window_budget(uint64_t current,uint64_t pending,uint64_t limit) {
+    return current>=limit-192*mib && (current>limit || pending>limit-current);
+  }
+
   void update(const DesktopUsage& u,HostSample host,uint64_t now) {
     const auto current=u.measured_kib();
     if (!current || !u.newest_ns || now<u.newest_ns || now-u.newest_ns>=6*second ||
@@ -312,10 +330,12 @@ struct SessionTrim {
     const bool scarce=tier.floor_kib && host.available<tier.expand_avail_kib &&
                       host.valid_free && host.free<tier.expand_free_kib/2;
     const bool low=tier.floor_kib && host.available<tier.floor_kib+512*mib;
-    // A busy service pool can have little package headroom even if the
-    // host has just reclaimed file pages. Do not toggle on MemFree alone.
+    // File reclamation can replenish MemFree without leaving enough
+    // package headroom. Use the same budget at admission and on retry.
+    const auto limit=window_limit(tier);
     const bool limited=tier.floor_kib && host.available<tier.expand_avail_kib &&
-                       u.live>=176 && current>gui_limit;
+                       ((limit<gui_limit && exceeds_window_budget(current,u.pending_kib,limit)) ||
+                        (u.live>=176 && current>gui_limit));
     // A short run of growth or outstanding launch allocations can fill
     // the remaining headroom before the next round of self reports.
     if (!stamp || u.newest_ns-stamp>=6*second) *this={};
@@ -325,7 +345,8 @@ struct SessionTrim {
       baseline=current;
     }
     const bool burst=current-baseline>=192*mib || u.pending_kib>=192*mib;
-    const bool warm=limited || current>=4096*mib || (current>=3584*mib && (scarce || burst)) ||
+    const bool warm=limited || (scarce && helper_burst(u)) ||
+                    current>=4096*mib || (current>=3584*mib && (scarce || burst)) ||
                     (current>=3072*mib && low);
     if (warm) {
       cool=0;
@@ -341,7 +362,7 @@ struct SessionTrim {
     }
     // A launchd retry can arrive ten seconds later. Re-evaluate host
     // headroom from new samples only, never from the retry itself.
-    tight_until=active && (low || scarce || limited) && current>=3584*mib ? now+2*second : 0;
+    tight_until=active && (low || scarce || limited) && current>=limit-192*mib ? now+2*second : 0;
     // After at least two seconds of trimming, briefly pace only new
     // windows if the footprint is still rising into a tight host.
     // A flat high reading, reservations alone and stale samples cannot
@@ -360,15 +381,15 @@ struct SessionTrim {
   // Check only new GUI jobs. Existing windows, their XPC dependencies,
   // terminal commands and desktop services need to keep running.
   static bool reserve_window(const DesktopUsage& u,bool tight) {
-    const auto current=u.measured_kib();
-    return tight && current>=3584*mib && (current>gui_limit || u.pending_kib>gui_limit-current);
+    return tight && exceeds_window_budget(u.measured_kib(),u.pending_kib,window_limit(runtime_tier()));
   }
   // Settings can request several 96 MiB extension holds before the
   // first one has faulted in. Keep room for the next foreground app.
   static bool pace_discovery(const DesktopUsage& u,uint64_t now,bool trimming) {
     constexpr auto limit=gui_limit-96*mib;
-    return trimming && u.newest_ns && now>=u.newest_ns && now-u.newest_ns<2*second &&
-           u.measured_kib()>=3584*mib && (u.kib>limit || u.pending_kib>limit-u.kib);
+    if (!trimming || !u.newest_ns || now<u.newest_ns || now-u.newest_ns>=2*second) return false;
+    return helper_burst(u) ||
+           (u.measured_kib()>=3584*mib && (u.kib>limit || u.pending_kib>limit-u.kib));
   }
   // Only an outstanding launch may justify parking one application proxy.
   // Keep room for the proxy's initial unknown charge. A measured footprint
@@ -380,14 +401,15 @@ struct SessionTrim {
            u.live==u.measured && spare>=320 && spare<=640;
   }
   static bool queue_window(const DesktopUsage& u,uint64_t now,uint64_t checked,unsigned spare) {
-    return window_sample(u,now,checked,spare) && u.live<184 && u.kib<=gui_limit-20*mib &&
+    return window_sample(u,now,checked,spare) && u.live<184 && u.kib<=window_limit(runtime_tier())-20*mib &&
            u.pending_kib && reserve_window(u,true) && !u.defer_window(false,spare);
   }
   static bool resume_window(const DesktopUsage& u,uint64_t since,uint64_t now,
                             uint64_t checked,unsigned spare,bool held_back) {
+    const auto limit=window_limit(runtime_tier());
     return since && now>=since && now-since<window_timeout && u.newest_ns>since &&
            !held_back && window_sample(u,now,checked,spare) && u.live<=184 &&
-           u.kib<=gui_limit && u.pending_kib<=gui_limit-u.kib &&
+           u.kib<=limit && u.pending_kib<=limit-u.kib &&
            u.fits_launch(spare,320) && !u.defer_window(false,spare);
   }
   // A prewarm job may also become a foreground navigation. Permit one

@@ -80,6 +80,23 @@ int main() {
   auto empty = reading();
   assert(empty.get("BatteryInstalled")->b && empty.get("AtCriticalLevel")->b);
   assert(empty.get("CurrentCapacity")->num == 0 && empty.get("MaxCapacity")->num == 100);
+  // Adapter transitions can precede a change in the displayed percentage.
+  publisher.publish({1, false, false, false});
+  auto critical = reading();
+  assert(critical.get("AtCriticalLevel")->b && !critical.get("ExternalChargeCapable")->b);
+  publisher.publish({1, true, true, false});
+  auto recovering = reading();
+  assert(!recovering.get("AtCriticalLevel")->b && recovering.get("IsCharging")->b);
+  assert(recovering.get("ExternalChargeCapable")->t == Value::kBool &&
+         recovering.get("ExternalChargeCapable")->b);
+  publisher.publish({1, true, false, false});
+  auto paused = reading();
+  assert(paused.get("ExternalConnected")->b && !paused.get("IsCharging")->b);
+  assert(!paused.get("AtCriticalLevel")->b && !paused.get("ExternalChargeCapable"));
+  publisher.publish({1, false, false, false});
+  assert(reading().get("AtCriticalLevel")->b);
+  publisher.publish({2, false, false, false});
+  assert(!reading().get("AtCriticalLevel")->b);
   publisher.publish({38, true, true, false});
   auto charging = reading();
   assert(charging.get("CurrentCapacity")->t == Value::kNumber);
@@ -88,12 +105,13 @@ int main() {
   assert(charging.get("IsCharging")->t == Value::kBool && charging.get("IsCharging")->b);
   assert(charging.get("ExternalConnected")->b && charging.get("AppleRawExternalConnected")->b);
   assert(!charging.get("FullyCharged")->b && !charging.get("AtCriticalLevel")->b);
-  for (const char* key : {"Serial", "DesignCapacity", "CycleCount", "Temperature", "Voltage",
+  for (const char* key : {"Serial", "DesignCapacity", "NominalChargeCapacity", "CycleCount",
+                          "BatteryHealth", "BatteryHealthCondition", "Temperature", "Voltage",
                           "Amperage", "AppleRawCurrentCapacity", "AppleRawMaxCapacity", "TimeRemaining"})
     assert(!charging.get(key) && !charging.get("BatteryData")->get(key));
   publisher.publish({100, true, false, true});
   auto full = reading();
-  assert(full.get("FullyCharged")->b && !full.get("IsCharging")->b);
+  assert(full.get("FullyCharged")->b && !full.get("IsCharging")->b && !full.get("ExternalChargeCapable"));
   publisher.publish({87, false, false, false});
   auto unplugged = reading();
   assert(!unplugged.get("IsCharging")->b && !unplugged.get("ExternalConnected")->b);

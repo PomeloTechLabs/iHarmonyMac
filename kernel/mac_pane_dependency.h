@@ -10,6 +10,22 @@
 #include "mac_task_memory.h"
 
 namespace idroid::pane_dependency {
+// SetStoreUpdateService is a separate XPC job in every client's domain.
+// Do not consume the last ordinary positions with copies while the 24 GiB
+// desktop lacks expansion room. Existing instances and other jobs keep
+// running. A normal launchd retry rechecks both pressure and live owners.
+template<class Process, size_t N>
+bool defer_store_update(const Process (&table)[N], const pressure::DesktopUsage& u,
+                        uint64_t now, bool expand) {
+  if (expand || pressure::runtime_tier().floor_kib!=(3584ull<<10) ||
+      !u.newest_ns || now<u.newest_ns || now-u.newest_ns>=2000000000ull ||
+      u.measured<148 || u.measured_kib()<(2560ull<<10)) return false;
+  unsigned copies=0;
+  for (const auto& p:table)
+    if (p.used && !p.exited && p.store_update && p.execs.load()<=1 && ++copies==2) return true;
+  return false;
+}
+
 // On 26B131 the first use of an app data container can synchronously
 // require the per-user migration daemon before AppKit or WebKit starts.
 // Only pace an existing PID 1 request. The original job owns the migration.

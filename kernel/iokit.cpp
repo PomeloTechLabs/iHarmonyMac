@@ -1091,7 +1091,7 @@ const Value& properties(int i, Value& snapshot) {
     // IONetworkMedium.h: Valid=1, Active=2. The radio can be on without
     // an association. A VPN or a second adapter does not imply link down.
     const auto s=mac_hardware::read();
-    const bool active=s.transport==1 && s.wifi!=0 && s.wifi_unit==unit;
+    const bool active=mac_wifi::station(s)==unit;
     if (!active && s.wifi!=0) return g_nodes[i].props;
     snapshot=g_nodes[i].props;
     snapshot.dict.emplace_back("IOLinkStatus",Value{Value::kNumber,active ? 3u : 1u,32});

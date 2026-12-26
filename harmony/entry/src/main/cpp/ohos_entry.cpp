@@ -2119,9 +2119,13 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
         // Set defaults without overwriting explicit opt-out ("0") values.
         for (const char* flag : {"MINE_TEST_SERVICE_MEMORY", "MINE_TEST_WINDOW_RESERVE",
              "MINE_TEST_LOCAL_SERVICES", "MINE_TEST_SERVICE_BUDGET", "MINE_TEST_RESERVE_MEMORY",
-             "MINE_TEST_CACHE_SOURCE", "MINE_TEST_CACHE_COMPACT", "MINE_TEST_CACHE_LONG",
+             "MINE_TEST_CACHE_SOURCE", "MINE_TEST_CACHE_COMPACT",
              "MINE_TEST_TRACKED_REUSE"})
           setenv(flag, "1", 0);
+        // Keep validated read-only runs >=3 MiB file-backed, still bounded
+        // by the compact planner. Retain the 8 MiB layout as an opt-out.
+        setenv("MINE_TEST_CACHE_LONG",
+               access((dir + "/macos-cache-long").c_str(), F_OK) == 0 ? "1" : "0", 0);
         if (access((dir + "/macos-no-tracked-reuse").c_str(), F_OK) == 0)
           setenv("MINE_TEST_TRACKED_REUSE", "0", 1);
         if (access((dir + "/macos-no-service-heap").c_str(), F_OK) == 0)

@@ -14,6 +14,28 @@ struct MigrationDemand {
 };
 
 static void check_migration() {
+  {
+    using idroid::pane_dependency::defer_store_update;
+    using idroid::pressure::DesktopUsage;
+    struct Job {
+      bool used=true,exited=false,store_update=true;
+      std::atomic<unsigned> execs{1};
+    } jobs[2]{};
+    DesktopUsage usage{2560ull<<10,148,148,0,tick};
+    DesktopUsage::configure_for_ram(24ull<<20);
+    auto blocked=[&] { return defer_store_update(jobs,usage,tick,false); };
+    assert(blocked() && !defer_store_update(jobs,usage,tick,true));
+    assert(!defer_store_update(jobs,usage,tick+2000000000ull,false));
+    jobs[0].exited=true; assert(!blocked()); jobs[0].exited=false;
+    jobs[0].store_update=false; assert(!blocked()); jobs[0].store_update=true;
+    jobs[0].execs=2; assert(!blocked()); jobs[0].execs=0;
+    assert(blocked()); // one new xpcproxy and one running instance
+    --usage.measured; assert(!blocked()); ++usage.measured;
+    --usage.kib; assert(!blocked()); ++usage.kib;
+    DesktopUsage::configure_for_ram(32ull<<20);
+    assert(!blocked());
+    DesktopUsage::reset_runtime_limits();
+  }
   using idroid::pane_dependency::omit_container_idle_job;
   static_assert(omit_container_idle_job("com.apple.revisiond.plist",true));
   static_assert(!omit_container_idle_job("com.apple.revisiond.plist",false));

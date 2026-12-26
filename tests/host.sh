@@ -22,8 +22,10 @@ run_handler_test() {
 }
 run_handler_test mac_socket_handlers
 run_handler_test mac_port_events
+run_handler_test mac_image_paths
 run_handler_test mac_openbyid_handlers tests/integration/mac_volumes.cpp kernel/system_jobs.cpp
 # Clang with libstdc++ 16 rejects iokit.cpp's recursive vector<pair<string, Value>>.
 CXX="${IOKIT_CXX:-g++}" run_handler_test mac_device_registry
 python3 -B tests/check_preview_admission.py
 python3 -B tests/check_exit_threads.py
+python3 -B tests/check_fork_stacks.py

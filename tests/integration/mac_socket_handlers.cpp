@@ -45,6 +45,160 @@ int32_t guest_pid_of(int32_t host) {
 }
 }
 
+static void configd_events(uint64_t buffer, uint64_t bad) {
+  using namespace idroid;
+  using namespace idroid::trap;
+  using namespace idroid::mac_wifi;
+  auto open_event = [] {
+    auto fd = open_socket(32, SOCK_RAW, 1);
+    assert(!fd.err);
+    return int(fd.v0);
+  };
+  mac_hardware::Publisher host;
+  host.publish({-1,false,false,false,0});
+  assert(mac_hardware::attach(host.start()));
+  assert(!setenv("MINE_TEST_SERVICE_MEMORY", "1", 1));
+  auto inert = open_event();
+  assert(!link_events.live.load() && !net_close_fd(inert));
+  strcpy(g_exe_path, "/usr/libexec/configd");
+  const int network = open_event(), radio = open_event();
+  assert(link_events.lookup(network) && link_events.lookup(radio));
+  assert(net_event_filter(network, bad, false).err == darwin::EFAULT_);
+  assert(net_event_filter(network, bad, true).err == darwin::EFAULT_);
+  auto* filter = gp<Filter>(buffer);
+  *filter = {1,1,2};
+  assert(!net_event_filter(network, buffer, false).err);
+  *filter = {1,6,1};
+  assert(!net_event_filter(radio, buffer, false).err);
+  *filter = {};
+  assert(!net_event_filter(network, buffer, true).err);
+  assert(filter->vendor==1 && filter->group==1 && filter->subclass==2);
+  const unsigned running = IFF_UP | IFF_RUNNING;
+  unsigned flags = IFF_UP, queries = 0;
+  auto poll = [&] {
+    mac_hardware::drain();
+    link_events.poll(mac_hardware::read(), [&](const char* name, unsigned& f) {
+      assert(!strcmp(name, "wifi12"));
+      ++queries;
+      f = flags;
+      return true;
+    });
+  };
+  auto empty = [](int fd) {
+    char b;
+    assert(recv(fd, &b, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+  };
+  host.publish({-1,false,false,false,1,-1,1,0,269});
+  poll();
+  empty(network);
+  empty(radio);
+  flags = running;
+  poll();
+  PowerEvent p{};
+  LinkEvent l{};
+  assert(read(radio,&p,sizeof p) == sizeof p && p.header.size == 40 &&
+         p.header.group == 6 && p.header.code == 1 && !strcmp(p.name,"wifi12"));
+  assert(read(network,&l,sizeof l) == sizeof l && l.header.size == 48 &&
+         l.header.group == 1 && l.header.subclass == 2 && l.header.code == 13 &&
+         l.family == 2 && l.number == 12 && !strcmp(l.prefix,"wifi") && l.header.id > p.header.id);
+  poll();
+  host.publish({-1,false,false,false,1,-1,4}); // VPN hides association.
+  poll();
+  host.publish({});
+  poll();
+  assert(queries == 2);
+  empty(network);
+  empty(radio);
+
+  const auto alias = macpipe::remember(net_duplicate_fd(network, 0, F_DUPFD_CLOEXEC));
+  assert(alias >= 0 && !net_close_fd(network));
+  const int writer = link_events.lookup(alias)->writer;
+  assert(fcntl(writer,F_GETFD) & FD_CLOEXEC);
+  assert(net_close_fd(writer) < 0 && errno == EBADF);
+  assert(net_duplicate_fd(writer, 0, F_DUPFD) < 0 && errno == EBADF);
+  assert(net_duplicate_fd(writer, radio, -1) < 0 && errno == EBADF);
+  assert(net_duplicate_fd(radio, writer, -1) < 0 && errno == EBADF);
+  assert(net_duplicate_fd(alias, 1024, -1) < 0 && errno == EMFILE);
+  assert(net_duplicate_fd(alias, 1024, F_DUPFD) < 0 && errno == EMFILE);
+  host.publish({-1,false,false,false,0});
+  poll();
+  assert(read(alias,&l,sizeof l) == sizeof l && l.header.code == 12);
+  assert(read(radio,&p,sizeof p) == sizeof p && p.header.code == 1);
+  auto child = fork_with_monitors(fork);
+  assert(child >= 0);
+  if (!child) {
+    assert(!link_events.live.load() && fcntl(writer,F_GETFD) < 0 && errno == EBADF);
+    assert(macpipe::on_exec() == 2 && fcntl(radio,F_GETFD) < 0 && errno == EBADF);
+    assert(fcntl(alias,F_GETFD) < 0 && errno == EBADF);
+    _exit(0);
+  }
+  int status;
+  assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  assert(net_duplicate_fd(radio, alias, -1)==alias);
+  assert(fcntl(writer,F_GETFD) < 0 && errno == EBADF);
+  assert(!net_close_fd(alias));
+  net_exec();
+  assert(macpipe::on_exec() == 1);
+  assert(!link_events.live.load() && fcntl(radio,F_GETFD) < 0 && errno == EBADF);
+  for (unsigned i=0; i<32; ++i) {
+    auto fd = open_event();
+    assert(link_events.lookup(fd));
+    int peer = link_events.lookup(fd)->writer;
+    assert(!net_close_fd(fd) && fcntl(peer,F_GETFD) < 0 && errno == EBADF);
+  }
+  // A raw host replacement bypasses the guest's writer protections.
+  // Stale cleanup must never close the new owner.
+  auto fd = open_event();
+  int peer = link_events.lookup(fd)->writer;
+  assert(dup2(fd,peer)==peer && !net_close_fd(fd));
+  assert(!net_close_fd(peer) && !link_events.live.load());
+
+  // A changed default is not itself a disconnect. Only report the old
+  // station down if its native carrier is gone. A removed interface during
+  // radio-off must not suppress a later reconnect using the same unit.
+  const int changes = open_event();
+  *filter = {1,1,2};
+  assert(!net_event_filter(changes, buffer, false).err);
+  auto change = [&](unsigned unit, unsigned old_flags, bool exists = true) {
+    mac_hardware::Sample sample{};
+    sample.wifi = unit ? 1 : 0;
+    sample.transport = unit ? 1 : 0;
+    sample.wifi_unit = unit;
+    link_events.poll(sample, [&](const char* name, unsigned& f) {
+      f = mac_wifi::unit(name) == unit ? running : old_flags;
+      return exists;
+    });
+  };
+  change(1, running);
+  assert(read(changes,&l,sizeof l) == sizeof l && l.header.code == 13 && !l.number &&
+         !strcmp(l.prefix,"wlan"));
+  change(2, running);
+  assert(read(changes,&l,sizeof l) == sizeof l && l.header.code == 13 && l.number == 1);
+  change(258, IFF_UP);
+  assert(read(changes,&l,sizeof l) == sizeof l && l.header.code == 12 && l.number == 1 &&
+         !strcmp(l.prefix,"wlan"));
+  assert(read(changes,&l,sizeof l) == sizeof l && l.header.code == 13 && l.number == 1 &&
+         !strcmp(l.prefix,"wifi"));
+  change(0, 0, false);
+  empty(changes);
+  change(258, running);
+  assert(read(changes,&l,sizeof l) == sizeof l && l.header.code == 13 && l.number == 1);
+  empty(changes);
+  assert(!net_close_fd(changes) && !link_events.live.load());
+  maclink::MediaRequest req{};
+  strcpy(req.name, "wifi12");
+  assert(!maclink::describe_media(req, running, true) && req.status == 1 && req.active == 0x82);
+  assert(!maclink::describe_media(req, running, false) && req.status == 3 && req.active == 0x80);
+  strcpy(req.name, "eth0");
+  assert(!maclink::describe_media(req, running, true) && req.status == 3 && req.active == 0x20);
+  g_exe_path[0] = 0;
+  unsetenv("MINE_TEST_SERVICE_MEMORY");
+  host.disconnect();
+  mac_hardware::after_fork();
+  assert(!munmap(mac_hardware::source, sizeof(mac_hardware::Word)));
+  mac_hardware::source = nullptr;
+}
+
 int main() {
   using namespace idroid;
   using namespace idroid::gen;
@@ -66,6 +220,7 @@ int main() {
   assert(vm::range_in_guest(base, 8192));
   const uint64_t bad = base + 4096, value = base + 256, len = value + 16, name = base + 512;
   assert(!mprotect(gp<void>(bad), 4096, PROT_NONE));
+  configd_events(value, bad);
   auto call = [](int op, std::initializer_list<uint64_t> args) {
     uint64_t a[8]{};
     std::copy(args.begin(), args.end(), a);

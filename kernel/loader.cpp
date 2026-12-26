@@ -930,6 +930,10 @@ void patch_shared_cache_fast_svc() {
   if (images[1] > 20000) return;
 
   std::vector<std::pair<uint64_t, uint32_t>> word_patches;
+  // The native 26B131 cache has ~67k instruction sites. Avoid copying
+  // successively larger buffers through the launchd host heap. This is a
+  // capacity hint only. Unknown layouts can still grow the vector.
+  if (g_macos && !g_native_root.empty()) word_patches.reserve(72 * 1024);
   size_t total_svc = 0, total_tpidr = 0;
 
   for (uint32_t idx = 0; idx < images[1]; ++idx) {

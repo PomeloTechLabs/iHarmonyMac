@@ -2686,6 +2686,7 @@ void* watch_main(void*) {
             if (bytes) g->volatile_advised.fetch_add(bytes,std::memory_order_relaxed);
           }
           proc::publish_service_memory();
+          trap::net_poll_link();
           report_at=now+3500000000ull+(getpid()%1000)*1000000ull;
         }
         if (timeout<0 || uint64_t(timeout)>report_at-now) timeout=report_at-now;

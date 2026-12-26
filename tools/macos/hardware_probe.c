@@ -167,7 +167,7 @@ static void audio(void) {
     controls(device, 1);
 }
 
-// Mirror kernel/mac_wifi.h. Only POWER and STATE GETs on live guest interfaces.
+// Mirror kernel/mac_wifi.h. Only read-only GETs on live guest interfaces.
 // An unknown state (including ENOTSUP under a VPN) never implies disconnection.
 struct wifi_request {
     char name[16];
@@ -212,14 +212,22 @@ static void wifi(void) {
         int32_t state[2] = {0};
         struct wifi_request p = {.type = 19, .length = sizeof(power), .data = (uintptr_t)power};
         struct wifi_request s = {.type = 13, .length = sizeof(state), .data = (uintptr_t)state};
+        struct wifi_request m = {.type = 15, .value = -1};
+        struct wifi_request a = {.type = 21, .value = -1};
         strlcpy(p.name, it->ifa_name, sizeof(p.name));
         strlcpy(s.name, it->ifa_name, sizeof(s.name));
+        strlcpy(m.name, it->ifa_name, sizeof(m.name));
+        strlcpy(a.name, it->ifa_name, sizeof(a.name));
         int pe = ioctl(fd, 0xc02869c9UL, &p) ? errno : 0;
         int se = ioctl(fd, 0xc02869c9UL, &s) ? errno : 0;
+        int me = ioctl(fd, 0xc02869c9UL, &m) ? errno : 0;
+        int ae = ioctl(fd, 0xc02869c9UL, &a) ? errno : 0;
         int on = !pe && power[0] == 1 && power[1] == 1 && power[2] <= 1 ? (int)power[2] : -1;
         int link = !se && state[0] == 1 && state[1] == s.value &&
                    (s.value == 0 || s.value == 4) ? s.value : -1;
-        printf("wifi power=%d power_errno=%d state=%d state_errno=%d\n", on, pe, link, se);
+        printf("wifi power=%d power_errno=%d state=%d state_errno=%d mode=%d mode_errno=%d "
+               "association=%d association_errno=%d\n", on, pe, link, se, me ? -1 : m.value, me,
+               ae ? -1 : a.value, ae);
     }
     printf("wifi interfaces=%d\n", count);
     close(fd);

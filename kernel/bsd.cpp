@@ -1921,7 +1921,7 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
             [&](const char* name, unsigned& flags) { return mac_wifi::interface_flags(int(a[0]), name, flags); },
             copy);
         if (error) return Sys::fail(d::err(error));
-        if (req.type == 13 && !copy(a[2], &req, sizeof req)) return Sys::fail(d::EFAULT_);
+        if (mac_wifi::scalar(req.type) && !copy(a[2], &req, sizeof req)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
       if (loader::macos_profile() && maclink::media_query(uint32_t(a[1]))) {
@@ -1930,7 +1930,7 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
             copy_local(&req, gp<const void>(a[2]), sizeof req) != sizeof req)
           return Sys::fail(d::EFAULT_);
         const bool copy_list = req.count > 0 && req.list;
-        const int error = maclink::read_media(int(a[0]), req);
+        const int error = maclink::read_media(int(a[0]), req, mac_hardware::read().wifi == 0);
         if (error) return Sys::fail(d::err(error));
         if (copy_list) {
           const uint64_t list = req.list;
@@ -1975,7 +1975,8 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       }
       switch (static_cast<uint32_t>(a[1])) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
-          return Sys::ok();
+        case 0x400c6503u:  // SIOCGKEVFILT
+          return net_event_filter(int(a[0]), a[2], uint32_t(a[1]) == 0x400c6503u);
         case 0xc0644e03u: {  // CTLIOCGINFO (struct ctl_info: id, name[96])
           if (!a[2] || !vm::range_in_guest(a[2], 100)) return Sys::fail(d::EFAULT_);
           // The desktop has no source-address selection control provider.

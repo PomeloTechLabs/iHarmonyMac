@@ -57,6 +57,8 @@ ThreadHost* thread_prepare(bool disable_address_pac = true);
 // it is gone.
 void thread_retire();
 void retire_previous_image_threads();
+// Only in a real fork child, before reset or starting any new host threads.
+void discard_inherited_thread_stacks();
 void threads_retired_reset();  // in a forked child
 ThreadHost* current_thread();  // valid inside the signal handler
 

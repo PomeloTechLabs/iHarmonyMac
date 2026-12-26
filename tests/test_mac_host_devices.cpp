@@ -109,6 +109,31 @@ static void wifi_status() {
   assert(!run() && req.value == 0 && data[1] == 0);
   s.wifi = 1;
   assert(!run() && req.value == 4 && data[1] == 4 && size == 8);
+  for (auto type : {op_mode, associate_result}) {
+    assert(scalar(type));
+    req.type = type;
+    req.value = -1;
+    assert(!run() && req.value == 1 && !size);
+    req.value = -1;
+    s.wifi = -1;
+    assert(run() == ENOTSUP && req.value == -1);
+    s.wifi = 0;
+    assert(run() == ENOTSUP && req.value == -1);
+    s.wifi = 1;
+    s.transport = 4;
+    assert(run() == ENOTSUP);
+    s.transport = 1;
+    s.wifi_unit = 2;
+    assert(run() == ENOTSUP);
+    s.wifi_unit = 1;
+    flags = IFF_UP;
+    assert(run() == ENOTSUP);
+    flags |= IFF_RUNNING;
+    flags |= IFF_POINTOPOINT;
+    assert(run() == ENOTSUP);
+    flags &= ~IFF_POINTOPOINT;
+  }
+  req.type = state;
   flags = IFF_UP;
   assert(run() == ENOTSUP);
   flags |= IFF_RUNNING;

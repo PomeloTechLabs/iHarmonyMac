@@ -34,6 +34,7 @@
 #include "ipc.h"
 #include "proc.h"
 #include "mac_link.h"
+#include "mac_link_events.h"
 #include "host_memory.h"
 #include "path.h"
 #include "shm.h"
@@ -55,6 +56,8 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 
 constexpr uint32_t kLegacyIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
+Lock monitor_gate;
+mac_wifi::LinkEvents link_events;
 
 // Tracks inert PF_SYSTEM control socketpairs so blocking sends cannot hang if their
 // unread peer buffer fills.
@@ -452,9 +455,16 @@ Sys open_socket(int domain, int type, int protocol) {
     }
     return host(fd);
   }
-  // PF_SYSTEM: configd needs an event socket even when no events arrive.
+  // Only the desktop's configd gets a live PF_SYSTEM event subscription.
+  // Keep the inert socket when the existing service sampler is unavailable.
   if (domain == 32 && protocol == 1) {
-    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int fd = -1;
+    if (type == SOCK_RAW && mac_hardware::source && loader::macos_profile() &&
+        !strcmp(g_exe_path, "/usr/libexec/configd") && getenv("MINE_TEST_SERVICE_MEMORY")) {
+      Hold guard(monitor_gate);
+      fd = macpipe::remember(link_events.create());
+    }
+    if (fd < 0) fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
   }
@@ -782,8 +792,6 @@ maclink::PathInfo path_info(uint32_t index, uint32_t source) {
 using PathClients = maclink::PathClients;
 maclink::PathMonitors monitors;
 
-Lock monitor_gate;
-
 Sys open_monitor() {
   if (locals && loader::macos_profile() && !getenv("MINE_DISABLE_NECP_CLIENTS")) {
     Hold gate(monitor_gate);
@@ -995,6 +1003,44 @@ bool net_monitor_fd(int fd) {
   return monitors.get(fd) != nullptr;
 }
 
+Sys net_event_filter(int fd, uint64_t arg, bool get) {
+  if (!link_events.live.load()) return get ? Sys::fail(d::ENOTTY_) : Sys::ok();
+  mac_wifi::Filter filter{};
+  if (!arg || !vm::range_in_guest(arg, sizeof filter) ||
+      (!get && copy_local(&filter, gp<void>(arg), sizeof filter) != sizeof filter))
+    return Sys::fail(d::EFAULT_);
+  bool first = false;
+  {
+    Hold guard(monitor_gate);
+    auto* s = link_events.lookup(fd);
+    if (!s) return get ? Sys::fail(d::ENOTTY_) : Sys::ok();
+    if (get) filter = s->filter;
+    else {
+      first = !s->configured;
+      s->filter = filter;
+      s->configured = true;
+    }
+  }
+  if (first) ILOG(kLoad,"macOS configd events network=%d wifi=%d",
+                  filter.matches(1, 2), filter.matches(6, 1));
+  if (get && copy_local(gp<void>(arg), &filter, sizeof filter) != sizeof filter)
+    return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+void net_poll_link() {
+  if (!link_events.live.load()) return;
+  Hold guard(monitor_gate);
+  link_events.poll(mac_hardware::read(), [](const char* name, unsigned& flags) {
+    // No connect or route probe. Only a changed snapshot needs an ioctl.
+    const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    const bool ok = !mac_wifi::interface_flags(fd, name, flags);
+    close(fd);
+    return ok;
+  });
+}
+
 // Serialize registry mutations with the host fork. monitor_gate is private:
 // each process unlocks its own copy. Never fork holding a shared shm::Lock.
 pid_t fork_with_monitors(pid_t (*run)()) {
@@ -1004,7 +1050,10 @@ pid_t fork_with_monitors(pid_t (*run)()) {
     Hold guard(monitor_gate);
     pid = run();
     saved = errno;
-    if (!pid) monitors.reset(false);
+    if (!pid) {
+      monitors.reset(false);
+      link_events.reset();
+    }
   }
   errno = saved;
   return pid;
@@ -1013,18 +1062,34 @@ pid_t fork_with_monitors(pid_t (*run)()) {
 void net_exec() {
   Hold guard(monitor_gate);
   monitors.reset(true);
+  link_events.reset();
 }
 
 int net_close_fd(int fd) {
   set_inert_ctl(fd, false);
-  if (!monitors.get(fd)) return close(fd);
+  if (!monitors.get(fd) && !link_events.live.load()) return close(fd);
   Hold guard(monitor_gate);
+  if (link_events.internal(fd)) { errno = EBADF; return -1; }
+  if (link_events.lookup(fd)) link_events.replace(fd);
   return monitors.close_fd(fd);
 }
 
 int net_duplicate_fd(int from, int arg, int command) {
   Hold guard(monitor_gate);
+  const bool events = link_events.live.load();
+  if (events && (link_events.internal(from) || (command < 0 && link_events.internal(arg)))) {
+    errno = EBADF;
+    return -1;
+  }
+  const bool reader = events && link_events.lookup(from);
+  if (reader && arg >= int(mac_wifi::LinkEvents::limit)) { errno = EMFILE; return -1; }
   const int fd = monitors.duplicate(from, arg, command);
+  if (reader && fd >= int(mac_wifi::LinkEvents::limit)) {
+    close(fd); // F_DUPFD found a slot outside the guest alias table.
+    errno = EMFILE;
+    return -1;
+  }
+  if (fd >= 0 && fd != from && events) link_events.replace(fd, from);
   if (fd >= 0 && fd != from && command < 0) set_inert_ctl(fd, false);
   return fd;
 }

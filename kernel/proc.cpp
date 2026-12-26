@@ -11,6 +11,9 @@
 #include "iosurface.h"
 
 #include <fcntl.h>
+#if defined(__OHOS__)
+#include <malloc.h>
+#endif
 #include <signal.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -2901,7 +2904,7 @@ struct Proc {
   MemoryPriority memory;
   bool content_worker, guest_kill, gui_client, desktop_shell;
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
-  bool desktop_provider; // launchd classification, never inherited by fork
+  bool desktop_provider, store_update; // launchd classifications, never inherited by fork
   task_memory::LaunchReserve launch_reserve;
   task_memory::ServiceBudget<kMaxProcs>::Parent cow_parent;
   std::atomic<uint64_t> cow_text_kib;
@@ -4026,6 +4029,16 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
          self().pid,getpid(),anon(inherited),anon(reset),anon(entered),unsigned(entered.tables>>10));
   }
 #endif
+#if defined(__OHOS__) && defined(M_FLUSH_THREAD_CACHE)
+  // Only the original desktop boot thread owns the temporary native image
+  // and cache builder allocations. Drop its idle allocator pages before
+  // launchd creates any children. Never flush on a fork or in a guest trap.
+  if (!spawned && self().pid == 1 && !self().execs.load() && loader::macos_profile() &&
+      !strcmp(path_buf, "/sbin/launchd") && getenv("MINE_TEST_VIRTUAL_DISPLAY")) {
+    const int result = mallopt(M_FLUSH_THREAD_CACHE, 0);
+    ILOG(kLoad, "macOS bootstrap heap flush=%d", result);
+  }
+#endif
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", path_buf, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
   threads::GuestRegs r{};
@@ -4836,6 +4849,20 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         login_retries.request(argv[1],scope_now(),sample_time,
             preview_login::retry_fits(usage_now(),g->procs,kTrialStart-2,scope_now()!=0));
     const bool account_setup = login_burst || dependency || login_retry;
+    if (pane_job==pane_dependency::SetStoreUpdate && !account_setup && !initial_proxy &&
+        window_reserve && reserve_memory() && service_memory_ready.load(std::memory_order_acquire)) {
+      const auto usage=usage_now();
+      if (pane_dependency::defer_store_update(g->procs,
+          {usage.kib,usage.measured,usage.live,usage.pending_kib,usage.newest_ns},sample_time,growth)) {
+        static uint64_t reported=0;
+        if (!reported || sample_time-reported>=10000000000ull) {
+          reported=sample_time;
+          ILOG(kLoad,"macOS store update deferred live=%u measured=%u KiB=%llu bound=%d",
+               usage.live,usage.measured,(unsigned long long)usage.kib,int(sender.pid>1));
+        }
+        return trap::Sys::fail(d::EAGAIN_);
+      }
+    }
     const bool defer = background_budget() && !initial_proxy && !provider && !account_setup
                        && !login_dependency(window_reserve,limit,self().pid,gpath,argv);
     bool throttle=false;
@@ -5479,6 +5506,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.content_birth = content_request ? sample_time : 0;
 #if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
     p.desktop_provider = provider_root;
+    p.store_update = pane_job==pane_dependency::SetStoreUpdate;
 #if defined(MINE_TECH_PREVIEW)
     if (queue_window) {
       p.launch_reserve=task_memory::LaunchReserve::queued_window(sample_time);
@@ -5650,6 +5678,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (!setexec) {
     exit_owner.store(0, std::memory_order_relaxed);
     shm::reset_after_fork();
+    if (loader::macos_profile()) discard_inherited_thread_stacks();
     inherited_text::slot.after_fork();
     const auto after_fork = launch_us();
     if (app_request) desktop_application = true;
@@ -5869,6 +5898,7 @@ trap::Sys fork() {
   const auto after_fork = launch_us();
   exit_owner.store(0, std::memory_order_relaxed);
   shm::reset_after_fork();
+  if (loader::macos_profile()) discard_inherited_thread_stacks();
   inherited_text::slot.after_fork();
   loader::application_images_after_fork();
   g_self = pslot;

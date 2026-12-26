@@ -68,11 +68,13 @@ inline bool media_query(uint32_t op) {
 
 // Only automatic media selection is available on the shared adapter.
 // A running link implies neither DNS nor public Internet connectivity.
-inline int describe_media(MediaRequest& req, unsigned flags) {
+inline int describe_media(MediaRequest& req, unsigned flags, bool wifi_off = false) {
   if (flags & (IFF_LOOPBACK|IFF_POINTOPOINT)) return ENOTSUP;
   const auto type=functional_type(req.name,flags);
   if (type!=2 && type!=3) return ENOTSUP;
-  const bool up=(flags & (IFF_UP|IFF_RUNNING))==(IFF_UP|IFF_RUNNING);
+  // A disabled radio can leave the host adapter registered and running.
+  // Keep the native flags for other links, including Ethernet during handover.
+  const bool up=!(type==3 && wifi_off) && (flags & (IFF_UP|IFF_RUNNING))==(IFF_UP|IFF_RUNNING);
   req.current=type==3 ? 0x80 : 0x20;  // IFM_IEEE80211 or IFM_ETHER, IFM_AUTO
   req.mask=0;
   req.status=up ? 3 : 1; // IFM_AVALID, IFM_ACTIVE
@@ -81,12 +83,12 @@ inline int describe_media(MediaRequest& req, unsigned flags) {
   return 0;
 }
 
-inline int read_media(int fd, MediaRequest& req) {
+inline int read_media(int fd, MediaRequest& req, bool wifi_off) {
   if (!req.name[0] || !memchr(req.name,0,sizeof req.name) || req.count<0) return EINVAL;
   struct ifreq native{};
   memcpy(native.ifr_name,req.name,sizeof req.name);
   if (::ioctl(fd,SIOCGIFFLAGS,&native)<0) return errno;
-  return describe_media(req,static_cast<unsigned short>(native.ifr_flags));
+  return describe_media(req,static_cast<unsigned short>(native.ifr_flags),wifi_off);
 }
 
 // Linux ifreq can be larger than the Darwin argument. Never pass the guest

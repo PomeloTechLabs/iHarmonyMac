@@ -420,6 +420,19 @@ static void settings_discovery() {
   assert(SessionTrim::pace_discovery(u,second,true));
   u.measured=150;
   assert(!SessionTrim::pace_discovery(u,second,true));
+  DesktopUsage helpers{3072*mib,160,160,192*mib,second};
+  assert(SessionTrim::pace_discovery(helpers,second,true));
+  assert(!SessionTrim::pace_discovery(helpers,second,false));
+  assert(!SessionTrim::pace_discovery(helpers,3*second,true));
+  assert(!SessionTrim::reserve_window(helpers,true));
+  helpers.measured=159;
+  assert(!SessionTrim::pace_discovery(helpers,second,true));
+  helpers.measured=160;
+  ++helpers.live;  // unknown-task charge cannot cross the threshold
+  assert(!SessionTrim::pace_discovery(helpers,second,true));
+  --helpers.live;
+  --helpers.pending_kib;
+  assert(!SessionTrim::pace_discovery(helpers,second,true));
   u.measured=171;
   SettingsPanes catalog{};
   assert(catalog.add(R"(<plist version="1.0"><dict>
@@ -510,10 +523,19 @@ static void session_trim() {
   DesktopUsage::configure_for_ram(pros.total);
   state={};
   u={3702280,169,169,0,second};
-  poll(missing); poll(missing); assert(!state.active);
+  poll(missing); assert(!state.active);
+  poll(missing); assert(state.active && state.tight_until); // valid available memory, independent of MemFree
   poll(pros); poll(pros); assert(state.active && !state.hold_until);
   state.update(u,pros,u.newest_ns+6*second);
   assert(!state.active && !state.hold_until);
+  u={3072*mib,160,160,192*mib,second};
+  poll(x90); poll(x90); assert(!state.active);
+  poll(pros); assert(!state.active);
+  poll(pros); assert(state.active && !state.hold_until && !state.tight_until);
+  u.pending_kib=0;
+  for (int i=0;i<4;++i) poll(pros);
+  assert(!state.active);
+  state={};
   // Small process sets and outstanding launch holds may request
   // reclaim, never reject an app based on reservations alone.
   u={3584*mib,5,5,192*mib,second};
@@ -598,7 +620,7 @@ static void session_trim() {
   using Reserve=task_memory::LaunchReserve;
   Process jobs[2]{};
   const uint64_t since=30*second;
-  DesktopUsage burst{3789788,170,170,618092,since};
+  DesktopUsage burst{3508636,169,169,618092,since};
   assert(state.queue_window(burst,since,since,640));
   assert(!state.queue_window(burst,since,since,319));
   assert(!state.queue_window(burst,since,since-second/2,640));
@@ -625,7 +647,7 @@ static void session_trim() {
   now=since+12*second;
   burst.newest_ns=now;
   assert(resume());
-  for (auto value:{3882,3931}) {
+  for (auto value:{3488,3882,3931}) {
     auto high=burst;
     high.kib=value*mib;
     high.pending_kib=1024;
@@ -645,6 +667,42 @@ static void session_trim() {
   reclaimed.available=8000*mib;
   poll(reclaimed);
   assert(!state.tight_until);
+  state={};
+  u={3508636,169,169,0,second}; // Pro S, four applications
+  poll(pros); poll(pros);
+  assert(!state.tight_until && !state.reserve_window(u,true));
+  u.pending_kib=96*mib;
+  poll(pros); poll(pros);
+  assert(state.tight_until && state.queue_window(u,u.newest_ns,u.newest_ns,640));
+  state={};
+  u={3571872,171,171,0,second}; // five applications, below the former task threshold
+  poll(pros); assert(!state.tight_until);
+  poll(pros);
+  assert(state.active && state.held(state.tight_until,u.newest_ns));
+  assert(state.reserve_window(u,true) && !state.reserve_window(u,false));
+  assert(!state.resume_window(u,second,u.newest_ns,u.newest_ns,640,false));
+  u.pending_kib=1;
+  assert(!state.queue_window(u,u.newest_ns,u.newest_ns,640));
+  u.pending_kib=0;
+  u.kib=3456*mib;
+  assert(!state.reserve_window(u,true));
+  ++u.kib;
+  assert(state.reserve_window(u,true));
+  --u.measured; // the 20 MiB placeholder alone must not trip the guard
+  assert(!state.reserve_window(u,true));
+  ++u.measured;
+  u.kib=3264*mib-1;
+  u.pending_kib=320*mib;
+  assert(!state.reserve_window(u,true));
+  ++u.kib;
+  assert(state.reserve_window(u,true));
+  u={3481*mib,174,174,0,second};
+  assert(state.reserve_window(u,true));
+  DesktopUsage::configure_for_ram(x90.total);
+  assert(!state.reserve_window(u,true));
+  const DesktopUsage original{3789788,170,170,618092,since};
+  assert(state.queue_window(original,since,since,640));
+  u.measured=u.live=173;
   u.kib=3776*mib;
   assert(!state.reserve_window(u,true));
   u.pending_kib=1;
@@ -653,7 +711,7 @@ static void session_trim() {
   u.pending_kib=320*mib;
   assert(!state.reserve_window(u,true));
   u.kib=4100*mib;
-  u.measured=140;
+  u.live=181; u.measured=140;
   assert(!state.reserve_window(u,true));
   DesktopUsage::reset_runtime_limits();
 }

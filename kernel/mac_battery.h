@@ -72,16 +72,23 @@ Value properties(const Sample& s) {
   Value data;
   data.t = Value::kDict;
   data.dict.emplace_back("StateOfCharge", number(s.percent));
-  result.dict.reserve(12);
+  result.dict.reserve(13);
   result.dict.emplace_back("IOClass", text(service));
   result.dict.emplace_back("IOProviderClass", text("IOResources"));
   result.dict.emplace_back("IOMatchCategory", text(service));
   result.dict.emplace_back("BatteryInstalled", flag(true));
   result.dict.emplace_back("ExternalConnected", flag(s.external));
   result.dict.emplace_back("AppleRawExternalConnected", flag(s.external));
-  result.dict.emplace_back("IsCharging", flag(s.external && s.charging && !s.full));
+  const bool charging = s.external && s.charging && !s.full;
+  // IOPMPowerSource distinguishes a connected adapter from one capable of
+  // charging. A paused or full battery alone cannot establish that capability.
+  if (!s.external || charging)
+    result.dict.emplace_back("ExternalChargeCapable", flag(charging));
+  result.dict.emplace_back("IsCharging", flag(charging));
   result.dict.emplace_back("FullyCharged", flag(s.full));
-  result.dict.emplace_back("AtCriticalLevel", flag(s.percent <= 1));
+  // The critical-level bit is a discharge warning. Clear it on AC even
+  // when the first charging sample still reports the old low percentage.
+  result.dict.emplace_back("AtCriticalLevel", flag(!s.external && s.percent <= 1));
   result.dict.emplace_back("CurrentCapacity", number(s.percent));
   result.dict.emplace_back("MaxCapacity", number(100));
   result.dict.emplace_back("BatteryData", std::move(data));
