@@ -35,7 +35,8 @@ constexpr unsigned endpoint(std::string_view name) {
     {"com.apple.cloudd",29}, {"com.apple.trustd",30}, {"com.apple.ViewBridgeAuxiliary",31},
     {"com.apple.pluginkit.pkd",32}, {"com.apple.linkd.registry",33},
     {"com.apple.cfprefsd.agent",34}, {"com.apple.distributed_notifications@Uv3",35},
-    {"com.apple.trustd.agent",36}, {"com.apple.nsurlsessiond",37},
+    // nsurlsessiond and nsurlsessiond_privileged share their Mach name.
+    {"com.apple.trustd.agent",36},
     {"com.apple.PlatformSSO.daemon-xpc",38}, {"com.apple.family.ageRange.xpc",39},
     {"com.apple.family.notifier",39}, {"com.apple.family.sharing-client.com.apple.FamilyCircle",39},
     {"com.apple.familycircle.agent",39}, {"com.apple.familycircled.settings",39},

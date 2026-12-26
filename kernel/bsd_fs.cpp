@@ -1860,7 +1860,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool apple_daemons = desktop_test &&
           (!strcmp(dir_guest, "/Library/Apple/System/Library/LaunchDaemons") ||
            !strcmp(dir_guest, "/System/Volumes/Data/Library/Apple/System/Library/LaunchDaemons"));
-      const bool apple_push = virtual_daemons && getenv("MINE_MAC_APPLE_PUSH");
+      const bool apple_push = (compact_agents || virtual_daemons) && getenv("MINE_MAC_APPLE_PUSH");
       const bool extended = (compact_agents || virtual_daemons) && getenv("MINE_MAC_APP_SERVICES");
       const bool local_services = (compact_agents || virtual_daemons) && getenv("MINE_TEST_LOCAL_SERVICES");
       const bool static_backdrop = compact_agents && local_services && getenv("MINE_TEST_STATIC_BACKDROP");

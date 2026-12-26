@@ -21,6 +21,12 @@ inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
                              file == "com.apple.mediaremoted.plist")
                           : file == "com.apple.notificationcenterui.plist")) return false;
   if (local) {
+    // 26B131 on Pro S: IDS exits with status 1 during startup. launchd
+    // retains the advertised endpoints and pending client handshakes even
+    // on repeated startup failures. In the compact desktop, let clients
+    // handle the absent service normally. The opt-in Apple services
+    // profile retains the stock job for testing, with no synthetic replies.
+    if (!daemon && !apple_push && file=="com.apple.identityservicesd.plist") return true;
     if ((daemon && firmware_updater(file)) || omit_container_idle_job(file, daemon)) return true;
     if (!daemon && discover(file)) return false;
   }

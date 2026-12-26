@@ -108,11 +108,13 @@ class BuiltinAuditTests(unittest.TestCase):
         self.assertEqual(len(report["other_plists"]), 1)
 
     def test_apple_push_is_opt_in(self):
-        apsd, unrelated = visibility([
+        apsd, ids, unrelated = visibility([
             ("LaunchDaemons", "com.apple.apsd.plist"),
+            ("LaunchAgents", "com.apple.identityservicesd.plist"),
             ("LaunchDaemons", "com.apple.backupd.plist"),
         ])
         self.assertEqual(apsd, {p: p == "local_push" for p in PROFILES})
+        self.assertEqual(ids, {p: p in ("standard", "local_push") for p in PROFILES})
         self.assertFalse(any(unrelated.values()))
 
     def test_extended_services_use_real_labels_and_profile(self):

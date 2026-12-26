@@ -36,7 +36,7 @@ int main() {
                         "com.apple.appleidsetupd.plist", "com.apple.ak.auth.authKitUIMacService.plist",
                         "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent.plist", "com.apple.swcd.plist",
                         "com.apple.bird.plist", "com.apple.syncdefaultsd.plist",
-                        "com.apple.identityservicesd.plist", "com.apple.imagent.plist",
+                        "com.apple.imagent.plist",
                         "com.apple.photolibraryd.plist", "com.apple.cloudphotod.plist",
                         "com.apple.amsaccountsd.plist", "com.apple.amsengagementd.plist",
                         "com.apple.appstoreagent.plist", "com.apple.appstorecomponentsd.plist"})
@@ -82,6 +82,12 @@ int main() {
           assert(omitted("com.apple.routined.plist"));
           assert(omitted("com.apple.sociallayerd.plist"));
           assert(omitted("com.apple.apsd.plist", true) == !push);
+          assert(omitted("com.apple.identityservicesd.plist") == (local && !push));
+          assert(!omitted("com.apple.identityservicesd.plist", true));
+          assert(!omitted("com.apple.identityservicesd.extra.plist"));
+          assert(!omitted("com.apple.identityservicesd.plist.disabled"));
+          assert(!omitted("com.apple.imagent.plist"));
+          assert(!omitted("com.apple.appleaccountd.plist"));
         }
         auto extended = [=](std::string_view file, bool daemon) {
           return omit_desktop_job(file, daemon, local, backdrop, push, true);

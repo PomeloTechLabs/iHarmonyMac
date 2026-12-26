@@ -481,6 +481,9 @@ uint32_t registered_service(int launchd) {
 
 void account_waits() {
   using namespace ipc;
+  static_assert(!account_wait::endpoint("com.apple.nsurlsessiond"));
+  static_assert(account_wait::endpoint("com.apple.identityservicesd.nsxpc.auth")==
+                system_jobs::account_probe("com.apple.identityservicesd"));
   static_assert(account_wait::role(system_jobs::account_app)==12);
   static_assert(account_wait::role("/tmp/AppleIDSettings")==0);
   static_assert(account_wait::role("/usr/libexec/biometrickitd")==10);

@@ -151,7 +151,7 @@ export struct RuntimeConfigPanel {
         Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
         this.toggleRow(
           'Apple 推送服务（实验性）',
-          '允许 macOS 启动 apsd 并连接 Apple 推送服务。若启动变慢或反复退出，请关闭此项。下次启动桌面时生效。',
+          '允许 macOS 连接 Apple 推送服务，并启用“信息”的身份服务。若 Apple 账户页卡住，请关闭此项并重启桌面。',
           this.env.applePush,
           (val: boolean) => { this.toggleNativeFlag('apple-push', val, 'Apple 推送服务'); }
         )
