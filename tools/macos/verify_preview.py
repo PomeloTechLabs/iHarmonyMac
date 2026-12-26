@@ -36,7 +36,7 @@ STORE_BUNDLES = ("com.pomelotech.hsm", "com.pomelotech.iharmonymac")
 RELEASE_CODES = {
     "0.1.3": 103, "0.1.4": 104, "0.1.5": 105, "0.1.6": 106, "0.1.7": 107, "0.1.8": 108,
     "0.1.9": 109, "0.1.10": 110, "0.1.11": 111, "0.1.12": 112, "0.1.13": 113, "0.1.14": 114,
-    "1.0.4": 115, "1.0.5": 100000005, "1.0.6": 100000006,
+    "1.0.4": 115, "1.0.5": 100000005, "1.0.6": 100000006, "1.0.7": 100000007,
 }
 
 
@@ -316,7 +316,19 @@ def audit_hap(z, store, upgrade_from=(), *, x90_trial=False):
                     b"macOS container migration slot=" in binary, "missing container startup admission")
         require(b"/var/run/systemkeychaincheck.socket" in runtime and
                 b"com.apple.spotlight.IndexAgent" in runtime, "missing local service dependencies")
-    check_network_bridge(host, runtime, z.read("resources/resfile/mine-tlv/mine-desktop-network"))
+    network = z.read("resources/resfile/mine-tlv/mine-desktop-network")
+    check_network_bridge(host, runtime, network)
+    if code >= 100000007:
+        require(b"dev.mine.desktop.wifi" in network and
+                b"_SCDynamicStoreKeyCreateNetworkServiceEntity" in network and
+                all(b"IO80211InterfaceRole" in lib and b"macOS account gate kind=" in lib
+                    for lib in (host, runtime)), "rebuild network helper and account-aware desktop")
+        require(b"macShareWifiName" in bytecode and b"macHostWifiNetId" in bytecode,
+                "missing per-connection Wi-Fi consent")
+        probes = (b"macOS bridge service published=", b"macOS settings store focus=", b"macOS host health type=",
+                  b"macOS account gate usage=", b"macOS curl page", b"macOS curl map")
+        require(not any(marker in lib for marker in probes for lib in (host, runtime)),
+                "unexpected development probes")
     if code >= 104:
         require(b"macOS subreaper errno=" in runtime and b"macOS desktop WebKit warmup suppressed=" in runtime and
                 b"gpu display requested=" in host and b"native crash frame " in bytecode,

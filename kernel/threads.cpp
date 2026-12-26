@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "threads.h"
+#include "mac_thread_exit.h"
 #include "loader.h"
 #include "proc.h"
 
@@ -76,7 +77,21 @@ void* host_thread_main(void* arg) {
   auto* slot = static_cast<StartSlot*>(arg);
   Start s = slot->value;
   if (!s.publish_port) slot->owner.store(0, std::memory_order_release);
+#if defined(__OHOS__)
+  mac_thread_exit::ReturnPoint point;
+  ThreadHost* th = thread_prepare(true, &point.previous);
+  if (loader::macos_profile()) {
+    // Save the original pthread frame before entering the guest. On exit
+    // keep the signal mask set by thread_retire, including blocked dumps.
+    if (sigsetjmp(point.target, 0)) {
+      if (!point.restore()) fatal("restore host signal stack");
+      return nullptr;
+    }
+    th->host_return = &point;
+  }
+#else
   ThreadHost* th = thread_prepare();
+#endif
   if (s.suspended) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   // An immediate thread_info must see both the port and its guest TSD.
   if (s.publish_port) th->tsd = s.regs.x18;
@@ -703,8 +718,7 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
     // a zombie in /proc while its threads run on. Park it instead.
     while (true) pause();
   }
-  thread_retire();
-  pthread_exit(nullptr);
+  finish_host_thread();
 }
 
 // workq_kernreturn(options, item, affinity, prio)

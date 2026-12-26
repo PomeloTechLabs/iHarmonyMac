@@ -194,6 +194,16 @@ class Events {
   void guest(std::string_view line) {
     if (line == "macOS Apple push job enabled=0" || line == "macOS Apple push job enabled=1") {
       record("guest apple push enabled=%d", int(line.back() == '1'));
+    } else if (line.starts_with("macOS account gate ")) {
+      const int kind=field(line," kind="), ok=field(line," slotOk=");
+      const int focused=field(line," focused="), live=field(line," live=");
+      if (kind<1 || kind>5 || unsigned(ok)>1 || unsigned(focused)>1 || live<1 || live>desktop_slots) return;
+      // Reject partial numbers, duplicate fields and any appended account data.
+      char event[80];
+      const int n=std::snprintf(event,sizeof event,"account gate kind=%d slotOk=%d focused=%d live=%d",
+                                kind,ok,focused,live);
+      if (n>0 && size_t(n)<sizeof event && line.substr(sizeof("macOS ")-1)==event)
+        record("guest %s",event);
     } else if (line == "macOS extended app services enabled=0" || line == "macOS extended app services enabled=1") {
       record("guest extended app services enabled=%d", int(line.back() == '1'));
     } else if (line.starts_with("ikernel: guest ")) {

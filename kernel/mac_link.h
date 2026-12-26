@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Map a socket's selected source to the same link exported by NET_RT_IFLIST.
 #pragma once
+#include "mac_wifi.h"
 #include <atomic>
 #include <errno.h>
 #include <fcntl.h>
@@ -24,9 +25,11 @@ struct Link {
 
 inline uint32_t functional_type(const char* name, unsigned flags) {
   if (flags & IFF_LOOPBACK) return 1;
-  if (!strncmp(name, "wlan", 4) || !strncmp(name, "wifi", 4)) return 3;
-  if (!strncmp(name, "eth", 3)) return 2;
-  if (!strncmp(name, "rmnet", 5)) return 5;
+  const std::string_view id(name, strnlen(name, IFNAMSIZ));
+  if (id.starts_with("rmnet")) return 5;
+  if (flags & IFF_POINTOPOINT) return 0;
+  if (mac_wifi::unit(id)) return 3;
+  if (id.starts_with("eth") && id.size()>3 && id.find_first_not_of("0123456789",3)==id.npos) return 2;
   return 0;
 }
 
@@ -45,11 +48,24 @@ struct InterfaceRequest {
 };
 static_assert(sizeof(InterfaceRequest) == 32 && IFNAMSIZ == 16);
 enum : uint32_t {
-  kFlags = 0xc0206911, kMtu = 0xc0206933, kLinkQuality = 0xc020698a,
-  kFunctionalType = 0xc02069ad
+  kFlags = 0xc0206911, kAddress = 0xc0206921, kBroadcast = 0xc0206923, kNetmask = 0xc0206925,
+  kMtu = 0xc0206933, kLinkQuality = 0xc020698a, kType = 0xc020699f, kFunctionalType = 0xc02069ad
 };
 inline bool interface_query(uint32_t op) {
-  return op == kFlags || op == kMtu || op == kLinkQuality || op == kFunctionalType;
+  return op == kFlags || op == kAddress || op == kBroadcast || op == kNetmask ||
+         op == kMtu || op == kLinkQuality || op == kType || op == kFunctionalType;
+}
+
+// XNU net/if_private.h, ifr_type. SystemConfiguration's update_ift_family
+// caches the family and subfamily from SIOCGIFTYPE independently of IOKit
+// and SIOCGIFFUNCTIONALTYPE. An infrastructure radio is still IFT_ETHER
+// when it is off or another adapter has the default route.
+inline int describe_type(InterfaceRequest& req, unsigned flags) {
+  const auto type = functional_type(req.name, flags);
+  if (type != 1 && type != 2 && type != 3) return ENOTSUP;
+  const uint32_t fields[] = {type == 1 ? 24u : 6u, type == 1 ? 1u : 2u, type == 3 ? 3u : 0u};
+  memcpy(req.data, fields, sizeof fields);
+  return 0;
 }
 
 // Darwin's ifmediareq is packed to 4 even on arm64. The user list points
@@ -68,27 +84,29 @@ inline bool media_query(uint32_t op) {
 
 // Only automatic media selection is available on the shared adapter.
 // A running link implies neither DNS nor public Internet connectivity.
-inline int describe_media(MediaRequest& req, unsigned flags, bool wifi_off = false) {
+inline int describe_media(MediaRequest& req, unsigned flags, const mac_hardware::Sample& sample) {
   if (flags & (IFF_LOOPBACK|IFF_POINTOPOINT)) return ENOTSUP;
   const auto type=functional_type(req.name,flags);
   if (type!=2 && type!=3) return ENOTSUP;
-  // A disabled radio can leave the host adapter registered and running.
-  // Keep the native flags for other links, including Ethernet during handover.
-  const bool up=!(type==3 && wifi_off) && (flags & (IFF_UP|IFF_RUNNING))==(IFF_UP|IFF_RUNNING);
+  // configd's KernelEventMonitor reads IFM_AVALID before IFM_ACTIVE.
+  // A second RUNNING adapter or VPN can hide the station. Report unknown
+  // in that case, without declaring either a connection or a disconnect.
+  const bool down=!mac_wifi::running(flags) || (type==3 && sample.wifi==0);
+  const bool up=type==2 ? !down : mac_wifi::associated(sample,mac_wifi::unit(req.name),flags);
   req.current=type==3 ? 0x80 : 0x20;  // IFM_IEEE80211 or IFM_ETHER, IFM_AUTO
   req.mask=0;
-  req.status=up ? 3 : 1; // IFM_AVALID, IFM_ACTIVE
+  req.status=up ? 3 : down ? 1 : 0; // IFM_AVALID, IFM_ACTIVE
   req.active=up ? req.current : (req.current|2); // IFM_NONE
   req.count=1;
   return 0;
 }
 
-inline int read_media(int fd, MediaRequest& req, bool wifi_off) {
+inline int read_media(int fd, MediaRequest& req, const mac_hardware::Sample& sample) {
   if (!req.name[0] || !memchr(req.name,0,sizeof req.name) || req.count<0) return EINVAL;
   struct ifreq native{};
   memcpy(native.ifr_name,req.name,sizeof req.name);
   if (::ioctl(fd,SIOCGIFFLAGS,&native)<0) return errno;
-  return describe_media(req,static_cast<unsigned short>(native.ifr_flags),wifi_off);
+  return describe_media(req,static_cast<unsigned short>(native.ifr_flags),sample);
 }
 
 // Linux ifreq can be larger than the Darwin argument. Never pass the guest
@@ -100,6 +118,21 @@ inline int read_interface(int fd, uint32_t op, InterfaceRequest& req) {
   const char* name = !strcmp(req.name, "lo0") ? "lo" : req.name;
   memcpy(native.ifr_name, name, strlen(name) + 1);
   if (::ioctl(fd, op == kMtu ? SIOCGIFMTU : SIOCGIFFLAGS, &native) < 0) return errno;
+  if (op == kType) return describe_type(req, static_cast<unsigned short>(native.ifr_flags));
+  if (op == kAddress || op == kNetmask || op == kBroadcast) {
+    if (op == kBroadcast && !(native.ifr_flags & IFF_BROADCAST)) return EADDRNOTAVAIL;
+    const auto command = op == kAddress ? SIOCGIFADDR : op == kNetmask ? SIOCGIFNETMASK : SIOCGIFBRDADDR;
+    if (::ioctl(fd, command, &native) < 0) return errno;
+    if (native.ifr_addr.sa_family != AF_INET) return EADDRNOTAVAIL;
+    // Darwin sockaddr_in carries a length byte and an 8-bit family.
+    // Return only the IPv4 address, never the host union or its padding.
+    static_assert(sizeof(sockaddr_in) == sizeof req.data);
+    memset(req.data, 0, sizeof req.data);
+    req.data[0] = sizeof req.data;
+    req.data[1] = 2;
+    memcpy(req.data+4, &native.ifr_addr.sa_data[2], 4);
+    return 0;
+  }
   if (op == kFlags) {
     const uint16_t flags = darwin_flags(native.ifr_flags);
     memcpy(req.data, &flags, sizeof flags);
@@ -122,6 +155,25 @@ inline uint32_t interface_mtu(int fd, const char* name) {
   int32_t mtu;
   memcpy(&mtu, req.data, sizeof mtu);
   return mtu > 0 ? uint32_t(mtu) : 0;
+}
+
+// NECP COPY_INTERFACE looks up an attached adapter by index, even while
+// a VPN owns the default route. Verify the name again after the two host
+// queries so a rename or unplug cannot attach stale data to a different ID.
+inline Link adapter_by_index(uint32_t index) {
+  Link link{};
+  if (!index || index > UINT16_MAX || !if_indextoname(index, link.name)) return {};
+  const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return {};
+  unsigned flags = 0;
+  if (!mac_wifi::interface_flags(fd, link.name, flags)) {
+    link.type = functional_type(link.name, flags);
+    if (link.type == 2 || link.type == 3) link.mtu = interface_mtu(fd, link.name);
+  }
+  close(fd);
+  if (!link.mtu || if_nametoindex(link.name) != index) return {};
+  link.index = index;
+  return link;
 }
 
 // An IPv6 link-local address may exist on several links. Require a matching

@@ -429,6 +429,9 @@ void descriptor_bodies() {
 }
 
 void battery_events() {
+  mac_hardware::Sample sample{50};
+  mac_hardware::Word source{mac_hardware::encode(sample,mac_hardware::now())};
+  mac_hardware::source=&source;
   const auto service=ipc::kobject_port(mig::Kobj::kIoObject,19);
   const auto wake=port(), reply=port();
   const uint64_t refs[8]={42,0x123456789abcdef0ull,7};
@@ -446,8 +449,13 @@ void battery_events() {
   CHECK(!registered.result && registered.event.size==40 && registered.buf[5]==2969);
   const auto interest=registered.buf[7];
   CHECK(ipc::kobject_of(interest)==mig::Kobj::kIoInterest);
-  ipc::poll_battery(50);
-  ipc::poll_battery(51);
+  ipc::poll_battery(ipc::battery_state());
+  Read(wake).empty();
+  // A health change alone must be observable without a change in charge.
+  sample.health=mac_hardware::BatteryHealth::good;
+  source.store(mac_hardware::encode(sample,mac_hardware::now()));
+  ipc::poll_battery(ipc::battery_state());
+  ipc::poll_battery(51); // coalesce a return to unknown before delivery
   const Read changed(wake);
   CHECK(!changed.result && changed.event.size==124 && !changed.event.more);
   CHECK(changed.buf[2]==interest && changed.buf[5]==53 && changed.buf[6]==1 && changed.buf[7]==service);
@@ -465,6 +473,7 @@ void battery_events() {
   ipc::poll_battery(53);
   Read(wake).empty();
   CHECK(!ipc::port_deallocate(service));
+  mac_hardware::source=nullptr;
 }
 
 void payload_boundaries() {

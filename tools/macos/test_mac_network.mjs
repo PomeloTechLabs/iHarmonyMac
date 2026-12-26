@@ -8,7 +8,7 @@ const methods = source.slice(source.indexOf('  private static nextNetworkCheck:'
   source.slice(source.indexOf('  static ensurePolling('), source.indexOf('  static pollNow('))
 const create = new Function('connection', 'AppStorage', 'fileIo', 'Date', 'setTimeout', 'clearTimeout',
   'setInterval', 'clearInterval', 'MacJournal', 'hilog',
-  'return ' + stripTypeScriptTypes('class MacRuntimeManager { static filesDir = "/app"; static pollTimer = -1; ' +
+  'const MacHostDevices = { clearLinkDetails() {} }; return ' + stripTypeScriptTypes('class MacRuntimeManager { static filesDir = "/app"; static pollTimer = -1; ' +
     'static pollNow() { return MacRuntimeManager.refreshNetwork(); }\n' + methods + '}'))
 
 const W = 1, E = 3, B = 2, V = 4, C = 0, OK = 16, PORTAL = 17, CHECKING = 31
@@ -58,15 +58,17 @@ async function advance(ms) {
 function check(bearer, unit, label) {
   assert.equal(storage.get('macHostBearer'), bearer)
   assert.equal(storage.get('macHostWifiUnit'), unit)
+  assert.equal(storage.get('macHostWifiNetId'), unit ? netId : 0)
   if (label) assert.equal(storage.get('macHostNetwork'), label)
 }
 manager.ensurePolling()
 manager.ensurePolling()
 check(0, 0)
+assert.equal(storage.get('macShareWifiName'), false)
 await flush()
 check(1, 1, 'Wi-Fi · 已联网')
 assert.equal(reads, 1)
-assert.deepEqual(writes.at(-1), { name: 'wlan0', address: '192.0.2.10', validated: true,
+assert.deepEqual(writes.at(-1), { name: 'wlan0', address: '192.0.2.10', validated: true, wifi: true,
   router: '192.0.2.1', dns: ['192.0.2.53'] })
 
 // An old query must not win even if it returns after the new default.
@@ -102,6 +104,7 @@ for (const [bearers, name, expected, unit] of [
   events.netCapabilitiesChange()
   await advance(100)
   check(expected, unit)
+  assert.equal(writes.at(-1).wifi, unit > 0)
 }
 types = [W]
 props = properties('wlan2')
@@ -112,8 +115,80 @@ for (const [flags, label] of [[[OK, PORTAL], '需登录'], [[OK, CHECKING], '验
   check(1, 3, 'Wi-Fi · ' + label)
   assert.equal(writes.at(-1).validated, label === '已联网')
 }
+// No identity is persisted. A benign event only suspends authorization
+// until the same default network and station are confirmed again.
+const grant = () => storage.set('macShareWifiName', true)
+const shared = () => storage.get('macShareWifiName')
+grant()
+events.netAvailable({ netId })
+events.netCapabilitiesChange({ netHandle: { netId }, netCap: { bearerTypes: [W] } })
+events.netConnectionPropertiesChange({ netHandle: { netId }, connectionProperties: props })
+assert.equal(storage.get('macHostWifiNetId'), 0)
+await advance(100)
+check(1, 3)
+assert.equal(shared(), true)
+assert(!Object.hasOwn(writes.at(-1), 'netId'))
+// Do not miss a brief switch that resolves within the observer debounce.
+events.netCapabilitiesChange({ netHandle: { netId }, netCap: { bearerTypes: [W, V] } })
+assert.equal(shared(), false)
+await advance(100)
+check(1, 3)
+grant()
+events.netConnectionPropertiesChange({ netHandle: { netId }, connectionProperties: properties('wlan8') })
+assert.equal(shared(), false)
+await advance(100)
+check(1, 3)
+grant()
+// The same interface can be reused by a completely different network.
+netId++
+events.netAvailable({ netId })
+assert.equal(shared(), false)
+await advance(100)
+check(1, 3)
+grant()
+props = properties('wifi2')
+events.netConnectionPropertiesChange()
+await advance(100)
+check(1, 259)
+assert.equal(shared(), false)
+grant()
+events.netLost()
+events.netAvailable({ netId })
+await advance(100)
+check(1, 259)
+assert.equal(shared(), false)
+for (const next of [[W, V], [W, E], [E], []]) {
+  grant()
+  types = next
+  events.netCapabilitiesChange()
+  await advance(100)
+  assert.equal(storage.get('macHostWifiNetId'), 0)
+  assert.equal(shared(), false)
+  types = [W]
+  events.netCapabilitiesChange()
+  await advance(100)
+  check(1, 259)
+}
+grant()
+props = undefined
+events.netConnectionPropertiesChange()
+await advance(100)
+check(1, 0)
+assert.equal(shared(), false)
+props = properties('wlan0')
+events.netConnectionPropertiesChange()
+await advance(100)
+grant()
+netId++
+await advance(4000)
+poll()
+await flush()
+check(1, 1)
+assert.equal(shared(), false)
+grant()
 netId = 0
 events.netUnavailable()
+assert.equal(shared(), false)
 await advance(100)
 check(0, 0, '未连接')
 assert.deepEqual(writes.at(-1), {})
@@ -143,6 +218,7 @@ await flush()
 check(1, 260)
 
 // Without events, a changed default between reads triggers a fresh query.
+grant()
 await advance(4000)
 const racing = Promise.withResolvers()
 props = racing.promise
@@ -153,10 +229,13 @@ types = [B]
 props = properties('bnep0')
 racing.resolve(properties('wlan7'))
 await flush()
+assert.equal(shared(), false)
 await advance(100)
 check(5, 0, '蓝牙网络 · 已联网')
 assert.equal(writes.at(-1).name, 'bnep0')
 assert(!writes.some(item => item.name === 'wlan7'))
 manager.stopPolling()
 assert.equal(timers.size, 0)
+assert.equal(shared(), false)
+assert.equal(storage.get('macHostWifiNetId'), 0)
 console.log('Default network handover, stale replies, Wi-Fi units and portal checks passed')

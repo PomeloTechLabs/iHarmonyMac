@@ -19,13 +19,23 @@ struct Filter {
 struct Header { uint32_t size, vendor, group, subclass, id, code; };
 struct LinkEvent { Header header; uint32_t family, number; char prefix[16]; };
 struct PowerEvent { Header header; char name[16]; };
+// airportd accepts LINK_CHANGED only with this exact 32-byte payload.
+// No identity, beacon, guessed noise floor, security or disconnect reason.
+struct WirelessEvent {
+  PowerEvent interface;
+  uint32_t down;
+  int32_t rssi;
+  uint32_t reserved[2], involuntary, reason, subreason, tail;
+};
 static_assert(sizeof(Filter) == 12 && sizeof(LinkEvent) == 48 && sizeof(PowerEvent) == 40);
+static_assert(sizeof(WirelessEvent) == 72 && __builtin_offsetof(WirelessEvent, involuntary) == 56);
 
 // A switch to Ethernet/VPN does not establish a loss of Wi-Fi. Remember
 // the previous station until a positive replacement or a confirmed power-off.
 struct LinkState {
   unsigned active;
   int radio;
+  unsigned adapter;
 
   static PowerEvent identity(unsigned unit) {
     PowerEvent p{{sizeof p, 1, 6, 1, 0, 1}, {}};
@@ -33,42 +43,55 @@ struct LinkState {
     return p;
   }
 
+  struct Carrier { unsigned down{}, up{}; };
   template<class Flags, class Emit>
-  void update(const mac_hardware::Sample& s, Flags get_flags, Emit emit) {
+  Carrier update(const mac_hardware::Sample& s, Flags get_flags, Emit emit) {
+    Carrier verified{};
     const unsigned selected = station(s);
-    if (s.wifi < 0 || (!selected && s.wifi) || (active == selected && radio == s.wifi)) return;
-    const unsigned id = selected ? selected : active;
-    if (!id || id > 512) { radio = s.wifi; return; }
+    if (!selected && !active && (s.wifi != 0 || radio == 0)) return {};
+    const unsigned id = selected ? selected : adapter;
+    if (!id || id > 512) { radio = s.wifi; return {}; }
     auto p = identity(id);
     unsigned flags = 0;
     if (!get_flags(p.name, flags) || (flags & (IFF_LOOPBACK | IFF_POINTOPOINT))) {
       // The driver may remove the BSD adapter when switching off. Do not
       // notify a missing interface, or suppress its next genuine link-up.
-      if (!s.wifi) { active = 0; radio = 0; }
-      return;
+      if (!s.wifi) { verified.down = active; active = 0; radio = 0; }
+      return verified;
     }
-    constexpr unsigned running = IFF_UP | IFF_RUNNING;
-    if (s.wifi && (flags & running) != running) return;
-    if (radio >= 0 && radio != s.wifi) emit(p);
+    // Power reports and carrier transitions are independent. A delayed
+    // carrier can disappear and return without a new default-route sample.
+    if (!selected && s.wifi != 0 && running(flags)) return {};
+    const bool up = associated(s, id, flags);
+    if (selected && !up && selected != active) return {};
+    if (s.wifi >= 0 && radio >= 0 && radio != s.wifi) emit(p);
     auto link_event = [&](unsigned unit, bool up) {
+      if (!up) verified.down = unit;
       // configd uses net_event_data and joins if_name with if_unit itself.
       LinkEvent link{{sizeof link, 1, 1, 2, 0, up ? 13u : 12u}, 2, (unit - 1) & 255, {}};
       memcpy(link.prefix, unit > 256 ? "wifi" : "wlan", 4);
       emit(link);
     };
-    if (selected != active) {
+    if (!up && active) {
+      link_event(active, false);
+    } else if (up && selected != active) {
       // A new default alone does not prove that the previous adapter is down.
-      if (selected && active && get_flags(identity(active).name, flags) &&
-          !(flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) && (flags & running) != running)
+      if (active && get_flags(identity(active).name, flags) &&
+          !(flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) && !running(flags))
         link_event(active, false);
-      link_event(id, selected != 0);
+      link_event(id, true);
     }
-    active = selected;
+    active = up ? selected : 0;
+    adapter = id;
     radio = s.wifi;
+    // A late subscriber needs a fresh carrier check, even when DLIL
+    // delivered the transition to another socket on a previous poll.
+    if (up && s.wifi == 1) verified.up = selected;
+    return verified;
   }
 };
 
-// Process local, only for configd. All mutation is serialized by the
+// Process local to configd or airportd. All mutation is serialized by the
 // existing network monitor gate, including close, dup2, fork and exec.
 struct LinkEvents {
   struct Socket {
@@ -77,6 +100,17 @@ struct LinkEvents {
     unsigned refs;
     bool configured;
     Filter filter;
+    bool wireless{}, refresh{};
+    unsigned reported{}, pending_down{};
+    void subscribe(Filter next, bool airport) {
+      wireless = airport && next.matches(6, 1);
+      if (!wireless) {
+        reported = pending_down = 0;
+        refresh = false;
+      }
+      filter = next;
+      configured = true;
+    }
     bool owns_writer() const {
       struct stat st{};
       return refs && !fstat(writer, &st) && S_ISSOCK(st.st_mode) && st.st_ino == inode;
@@ -116,7 +150,9 @@ struct LinkEvents {
       readers[pair[0]] = uint8_t(&s - slots + 1);
       if (!live.load()) {
         const auto sample = mac_hardware::read();
-        last = {sample.wifi == 1 ? station(sample) : 0, sample.wifi};
+        // A default selected before registration is not yet a verified
+        // carrier. Reconcile it once after the first filter is installed.
+        last = {0, sample.wifi, station(sample)};
         live.store(true);
       }
       return pair[0];
@@ -149,14 +185,67 @@ struct LinkEvents {
     live.store(false);
   }
 
+  // All aliases share one subscription. Retry a full socket without replaying
+  // to an existing subscriber that already received this transition.
+  unsigned wireless_events(LinkState::Carrier carrier) {
+    WirelessEvent event{};
+    unsigned prepared = 0;
+    unsigned delivered = 0;
+    auto send_link = [&](Socket& s, unsigned unit, bool lost) {
+      if (!s.owns_writer()) return false;
+      if (unit != prepared || event.down != unsigned(lost)) {
+        event = {};
+        if (!lost) {
+          event.rssi = mac_hardware::read_wifi(unit).rssi;
+          if (!event.rssi) return false;
+        }
+        event.interface = LinkState::identity(unit);
+        event.interface.header.size = sizeof event;
+        event.interface.header.code = 4;
+        event.interface.header.id = ++serial;
+        event.down = lost;
+        prepared = unit;
+      }
+      if (send(s.writer, &event, sizeof event, MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof event)
+        return false;
+      delivered |= lost ? 2u : 1u;
+      return true;
+    };
+    // Finish departures before assigning the arrival ID. A reused socket
+    // slot may precede the older subscriber that observed the former link.
+    for (auto& s : slots) {
+      if (!s.refs || !s.wireless) continue;
+      // A new connection can reuse wlan0 without a physical down event.
+      // Revoking consent removes its details, not its carrier. Recheck
+      // once after the user authorizes a fresh sample on this interface.
+      if (s.reported && !mac_hardware::read_wifi(s.reported).rssi) s.refresh = true;
+      if (carrier.down && carrier.down == s.reported) s.pending_down = carrier.down;
+      if (carrier.up == s.pending_down) s.pending_down = 0;
+      if (s.pending_down && send_link(s, s.pending_down, true))
+        s.reported = s.pending_down = 0;
+    }
+    if (carrier.up) for (auto& s : slots) {
+      if (s.refs && s.wireless && !s.pending_down && (carrier.up != s.reported || s.refresh) &&
+          send_link(s, carrier.up, false)) {
+        s.reported = carrier.up;
+        s.refresh = false;
+      }
+    }
+    return delivered;
+  }
+
   template<class Flags>
-  void poll(const mac_hardware::Sample& sample, Flags flags) {
-    last.update(sample, flags, [&](auto& event) {
+  unsigned poll(const mac_hardware::Sample& sample, Flags flags) {
+    bool subscribed = false;
+    for (const auto& s : slots) if (s.refs && s.configured) subscribed = true;
+    if (!subscribed) return 0;
+    const auto carrier = last.update(sample, flags, [&](auto& event) {
       event.header.id = ++serial;
       for (auto& s : slots)
         if (s.configured && s.filter.matches(event.header.group, event.header.subclass) && s.owns_writer())
           (void)send(s.writer, &event, sizeof event, MSG_DONTWAIT | MSG_NOSIGNAL);
     });
+    return wireless_events(carrier);
   }
 };
 } // namespace idroid::mac_wifi

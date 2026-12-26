@@ -43,7 +43,7 @@ inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
     "amp.mediasharingd", "appplaceholdersyncd",
     "contacts.donation-agent", "corespeechd", "appleseed.seedusaged", "icdd", "mobiletimerd",
     "AMPDeviceDiscoveryAgent", "replayd",
-    "liveactivitiesd", "milod", "wifi.WiFiAgent", "inputanalyticsd", "duetexpertd",
+    "liveactivitiesd", "milod", "inputanalyticsd", "duetexpertd",
     "notificationcenterui",
     "assistantd", "assistant_cdmd", "assistant_service", "speechmaintenanced",
     "siriknowledged", "siriinferenced", "sirittsd", "SiriTTSTrainingAgent",
@@ -59,7 +59,7 @@ inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
     // otherwise loops launching unsupported speech plug-ins at login.
     "accessibility.axassetsd"
   };
-  // The foreground-only guest has no radio, cameras, remote accessories
+  // The foreground-only guest has no radio control, cameras, remote accessories
   // or background media/continuity endpoints. Keep both providers
   // of com.apple.coremedia.routingcontext.xpc visible for local audio.
   static constexpr std::string_view daemons[] = {

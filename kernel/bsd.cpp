@@ -78,6 +78,28 @@ namespace d = idroid::darwin;
 
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
+
+// Bound diagnostics to the two system daemons and the first outcome of
+// each query. Never record adapter names, addresses or Apple80211 payloads.
+static void wifi_query_log(uint32_t op, const char (&name)[16], int error, int detail, uint32_t length = 0) {
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+  const char* daemon = mac_wifi::daemon(g_exe_path);
+  if (!daemon || !log_on(Log::kLoad)) return;
+  const bool known = mac_wifi::unit({name, strnlen(name, sizeof name)}) != 0;
+  if (!known && op != mac_wifi::get) return;
+  const unsigned kind = op == maclink::kType ? 0 : op == maclink::kFunctionalType ? 1 :
+                        maclink::media_query(op) ? 2 : 3 + mac_wifi::query_slot(detail);
+  static std::atomic<uint64_t> seen{};
+  const uint64_t mask = uint64_t{1} << (2 * kind + (error != 0));
+  if (seen.fetch_or(mask, std::memory_order_relaxed) & mask) return;
+  if (op == mac_wifi::get && detail == mac_wifi::ssid)
+    ILOG(kLoad, "macOS %s wifi op=%x adapter=%d error=%d detail=%d",
+         daemon, op, int(known), error, detail);
+  else
+    ILOG(kLoad, "macOS %s wifi op=%x adapter=%d error=%d detail=%d length=%u",
+         daemon, op, int(known), error, detail, length);
+#endif
+}
 const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
 
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
@@ -1919,9 +1941,10 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
         };
         const int error = mac_wifi::query(req, mac_hardware::read(),
             [&](const char* name, unsigned& flags) { return mac_wifi::interface_flags(int(a[0]), name, flags); },
-            copy);
+            copy, g_exe_path);
+        wifi_query_log(mac_wifi::get, req.name, error, req.type, req.length);
         if (error) return Sys::fail(d::err(error));
-        if (mac_wifi::scalar(req.type) && !copy(a[2], &req, sizeof req)) return Sys::fail(d::EFAULT_);
+        if (mac_wifi::writes_request(req.type) && !copy(a[2], &req, sizeof req)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
       if (loader::macos_profile() && maclink::media_query(uint32_t(a[1]))) {
@@ -1930,7 +1953,8 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
             copy_local(&req, gp<const void>(a[2]), sizeof req) != sizeof req)
           return Sys::fail(d::EFAULT_);
         const bool copy_list = req.count > 0 && req.list;
-        const int error = maclink::read_media(int(a[0]), req, mac_hardware::read().wifi == 0);
+        const int error = maclink::read_media(int(a[0]), req, mac_hardware::read());
+        wifi_query_log(uint32_t(a[1]), req.name, error, error ? -1 : req.status);
         if (error) return Sys::fail(d::err(error));
         if (copy_list) {
           const uint64_t list = req.list;
@@ -1947,6 +1971,9 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
             copy_local(&req, gp<const void>(a[2]), sizeof req) != sizeof req)
           return Sys::fail(d::EFAULT_);
         const int error = maclink::read_interface(int(a[0]), uint32_t(a[1]), req);
+        if (uint32_t(a[1]) == maclink::kType || uint32_t(a[1]) == maclink::kFunctionalType)
+          wifi_query_log(uint32_t(a[1]), req.name, error, error ? -1 :
+                         req.data[uint32_t(a[1]) == maclink::kType ? 8 : 0]);
         if (error) return Sys::fail(d::err(error));
         if (copy_local(gp<void>(a[2]), &req, sizeof req) != sizeof req) return Sys::fail(d::EFAULT_);
         return Sys::ok();
@@ -2002,8 +2029,7 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
         case 0x20006602u:  // FIONCLEX
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, 0));
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
-          if (a[2]) memset(gp<void>(a[2]), 0, 4);
-          return Sys::ok();
+          return net_event_id(int(a[0]), a[2]);
       }
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
                            fd_is_disk(static_cast<int>(a[0]), &img)) {

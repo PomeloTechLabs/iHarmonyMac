@@ -2,15 +2,18 @@
 import { taskpool } from '@kit.ArkTS';
 import { batteryInfo } from '@kit.BasicServicesKit';
 import { access, wifiManager } from '@kit.ConnectivityKit';
+import { connection } from '@kit.NetworkKit';
 import { audio } from '@kit.AudioKit';
 import { reportHostDevices } from 'libiharmony.so';
 
 // IPC queries stay off the ArkUI thread. Each provider can be unavailable
-// independently. No scan, names, addresses or changes to global settings.
+// independently. No scan, physical addresses or radio control. Only a
+// user-authorized connection name may leave this worker.
 @Concurrent
-function sampleDevices(): number[] {
+function sampleDevices(netId: number, unit: number): number[] {
   let percent = -1;
   let power = 0;
+  let health = 0;
   let wifi = -1;
   let bluetooth = -1;
   let output = 0;
@@ -25,6 +28,22 @@ function sampleDevices(): number[] {
         if (plug !== batteryInfo.BatteryPluggedType.NONE) { power = 1; }
         if (power === 1 && charge === batteryInfo.BatteryChargeState.ENABLE) { power |= 2; }
         if (charge === batteryInfo.BatteryChargeState.FULL) { power |= 4; }
+        // Keep the charge reading if this optional query fails. Send only
+        // known states, never infer wear or a capacity from the charge level.
+        switch (batteryInfo.healthStatus) {
+          case batteryInfo.BatteryHealthState.GOOD: health = 1; break;
+          case batteryInfo.BatteryHealthState.DEAD: health = 2; break;
+          case batteryInfo.BatteryHealthState.OVERHEAT: health = 3; break;
+          case batteryInfo.BatteryHealthState.COLD: health = 4; break;
+          case batteryInfo.BatteryHealthState.OVERVOLTAGE: health = 5; break;
+          default: break;
+        }
+        // IOPM ChargeStatus describes a charging interruption. NONE is
+        // unknown. It cannot confirm that charging has been suspended.
+        if (health === 1 || health === 2 || ((health === 3 || health === 4) &&
+          power === 1 && charge === batteryInfo.BatteryChargeState.DISABLE)) {
+          power |= health << 3;
+        }
       }
     }
   } catch (_) {}
@@ -68,7 +87,37 @@ function sampleDevices(): number[] {
       }
     }
   } catch (_) {}
-  return [percent, power, wifi, bluetooth, output];
+  const result: number[] = [percent, power, wifi, bluetooth, output, health];
+  if (netId > 0 && unit > 0 && unit <= 512 && wifi === 1) {
+    try {
+      // The default may switch without a notification, including between
+      // two connections using wlan0. Check both sides of the IPC call.
+      const selected = (): boolean => {
+        const net = connection.getDefaultNetSync();
+        if (net.netId !== netId) { return false; }
+        const types = connection.getNetCapabilitiesSync(net).bearerTypes;
+        if (types.length !== 1 || types[0] !== connection.NetBearType.BEARER_WIFI) { return false; }
+        const name = unit <= 256 ? 'wlan' + (unit - 1).toString() : 'wifi' + (unit - 257).toString();
+        return connection.getConnectionPropertiesSync(net).interfaceName === name;
+      };
+      if (!selected()) { return result; }
+      const info = wifiManager.getLinkedInfoSync();
+      if (info.connState === wifiManager.ConnState.CONNECTED && selected() &&
+        connection.getDefaultNetSync().netId === netId) {
+        result.push(Number.isInteger(info.rssi) && info.rssi >= -126 && info.rssi < 0 ? info.rssi : 0);
+        result.push(Number.isInteger(info.frequency) && info.frequency >= 2400 && info.frequency <= 7125 ?
+          info.frequency : 0);
+        const name = info.ssid;
+        if (name && name.length <= 32 && name.trim().length &&
+          !/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ufffd]/.test(name) &&
+          !/^(?:<?(?:unknown|hidden|redacted|private)(?: ssid)?>?|[\s*]+|0x)$/i.test(name.trim()) &&
+          encodeURIComponent(name).replace(/%[0-9a-f]{2}/gi, 'x').length <= 32) {
+          for (let i = 0; i < name.length; i++) { result.push(name.charCodeAt(i)); }
+        }
+      }
+    } catch (_) {}
+  }
+  return result;
 }
 
 export class MacHostDevices {
@@ -78,6 +127,29 @@ export class MacHostDevices {
   private static nextCheck: number = 0;
   private static lastBearer: number = -1;
   private static lastUnit: number = -1;
+  private static lastNetId: number = -1;
+  private static lastEpoch: number = -1;
+  private static lastStatus: number[] = [];
+
+  static setWifiSharing(enabled: boolean): void {
+    const ready = (AppStorage.get<number>('macHostWifiNetId') ?? 0) > 0 &&
+      AppStorage.get<number>('macHostBearer') === 1 && (AppStorage.get<number>('macHostWifiUnit') ?? 0) > 0;
+    AppStorage.setOrCreate('macShareWifiName', enabled && ready);
+    MacHostDevices.clearLinkDetails(true);
+    void MacHostDevices.refresh(true);
+  }
+
+  static clearLinkDetails(keepLink: boolean = false): void {
+    ++MacHostDevices.revision;
+    MacHostDevices.started = -1;
+    MacHostDevices.nextCheck = 0;
+    const status = MacHostDevices.lastStatus;
+    if (status.length === 7) {
+      reportHostDevices(status[0], status[1], status[2], status[3], keepLink ? status[4] : 0,
+        status[5], keepLink ? status[6] : 0);
+      if (!keepLink) { MacHostDevices.lastStatus = []; }
+    }
+  }
 
   private static label(key: string, text: string): void {
     if (AppStorage.get<string>(key) !== text) { AppStorage.setOrCreate(key, text); }
@@ -89,6 +161,8 @@ export class MacHostDevices {
     const now = Date.now();
     const bearer = AppStorage.get<number>('macHostBearer') ?? 0;
     const unit = AppStorage.get<number>('macHostWifiUnit') ?? 0;
+    const epoch = AppStorage.get<number>('macHostLinkEpoch') ?? 0;
+    const netId = AppStorage.get<number>('macHostWifiNetId') ?? 0;
     // Recover after one stalled worker without growing an unbounded queue.
     if (MacHostDevices.started >= 0) {
       const elapsed = now - MacHostDevices.started;
@@ -96,17 +170,20 @@ export class MacHostDevices {
       ++MacHostDevices.revision;
       MacHostDevices.started = -1;
       MacHostDevices.nextCheck = 0;
+      AppStorage.setOrCreate('macShareWifiName', false);
       MacHostDevices.publish([-1, 0, -1, -1, 0], 0, 0);
     }
     if (MacHostDevices.outstanding >= 2 || (!force && now < MacHostDevices.nextCheck &&
         now + 5000 >= MacHostDevices.nextCheck && bearer === MacHostDevices.lastBearer &&
-        unit === MacHostDevices.lastUnit)) { return; }
+        unit === MacHostDevices.lastUnit && epoch === MacHostDevices.lastEpoch &&
+        netId === MacHostDevices.lastNetId)) { return; }
     const revision = ++MacHostDevices.revision;
     MacHostDevices.started = now;
     ++MacHostDevices.outstanding;
+    const share = netId > 0 && bearer === 1 && unit > 0 && AppStorage.get<boolean>('macShareWifiName') === true;
     let data: number[] = [-1, 0, -1, -1, 0];
     try {
-      data = await taskpool.execute(sampleDevices) as number[];
+      data = await taskpool.execute(sampleDevices, share ? netId : 0, unit) as number[];
     } catch (_) {
     } finally {
       --MacHostDevices.outstanding;
@@ -114,23 +191,47 @@ export class MacHostDevices {
     if (revision !== MacHostDevices.revision) { return; }
     MacHostDevices.started = -1;
     if ((AppStorage.get<number>('macHostBearer') ?? 0) !== bearer ||
-        (AppStorage.get<number>('macHostWifiUnit') ?? 0) !== unit || Date.now() < now || Date.now() - now >= 10000) {
+        (AppStorage.get<number>('macHostWifiUnit') ?? 0) !== unit ||
+        (AppStorage.get<number>('macHostWifiNetId') ?? 0) !== netId ||
+        (AppStorage.get<number>('macHostLinkEpoch') ?? 0) !== epoch ||
+        Date.now() < now || Date.now() - now >= 10000) {
+      if (share) {
+        AppStorage.setOrCreate('macShareWifiName', false);
+        MacHostDevices.clearLinkDetails();
+      }
       MacHostDevices.nextCheck = 0;
       return;
     }
+    if (share && data.length < 8) { AppStorage.setOrCreate('macShareWifiName', false); }
     MacHostDevices.nextCheck = Date.now() + 5000;
     MacHostDevices.lastBearer = bearer;
     MacHostDevices.lastUnit = unit;
-    MacHostDevices.publish(data, bearer, unit);
+    MacHostDevices.lastNetId = netId;
+    MacHostDevices.lastEpoch = epoch;
+    MacHostDevices.publish(data, bearer, unit, share);
   }
 
-  private static publish(data: number[], bearer: number, unit: number): void {
+  private static publish(data: number[], bearer: number, unit: number, share: boolean = false): void {
     const unknown = '未获取';
     // Only the host UI needs the specific type of the remaining outputs.
-    reportHostDevices(data[0], data[1], data[2], data[3], bearer, Math.min(data[4], 7), unit);
+    const sink = Math.min(data[4], 7);
+    MacHostDevices.lastStatus = [data[0], data[1], data[2], data[3], bearer, sink, unit];
+    if (share && AppStorage.get<boolean>('macShareWifiName') === true &&
+        data.length >= 8 && data[2] === 1 && bearer === 1 && unit > 0) {
+      let name = '';
+      if (data.length <= 40) {
+        for (let i = 8; i < data.length; i++) { name += String.fromCharCode(data[i]); }
+      }
+      reportHostDevices(data[0], data[1], data[2], data[3], bearer, sink, unit, data[6], data[7], name);
+    } else {
+      reportHostDevices(data[0], data[1], data[2], data[3], bearer, sink, unit);
+    }
     const mode = (data[1] & 4) ? '已充满' : (data[1] & 2) ? '充电中' :
       (data[1] & 1) ? '已接电源' : '电池供电';
-    MacHostDevices.label('macHostPower', data[0] < 0 ? unknown : data[0].toString() + '% · ' + mode);
+    const health: string[] = ['', '状态正常', '电池失效', '温度过高', '温度过低', '电压过高'];
+    const status = health[data[5] ?? 0];
+    MacHostDevices.label('macHostPower', data[0] < 0 ? unknown :
+      data[0].toString() + '% · ' + mode + (status ? ' · ' + status : ''));
     MacHostDevices.label('macHostWifi', data[2] < 0 ? unknown : data[2] === 1 ? '已开启' : '已关闭');
     const bt: string[] = ['已关闭', '已开启', '仅低功耗蓝牙', '切换中'];
     MacHostDevices.label('macHostBluetooth', data[3] < 0 ? unknown : bt[data[3]]);

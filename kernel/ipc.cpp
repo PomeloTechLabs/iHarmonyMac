@@ -2181,7 +2181,7 @@ pressure::HostSample memory_snapshot() {
 }
 
 static uint32_t battery_state() {
-  return uint32_t(mac_hardware::encode(mac_hardware::read(),1)&1023);
+  return mac_hardware::battery_state(mac_hardware::read());
 }
 
 // One watcher for the session. Sample outside the IPC lock. Never share

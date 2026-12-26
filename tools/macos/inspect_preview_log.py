@@ -14,6 +14,7 @@ UI_SERVICES = ("UIKitSystem", "amsaccountsd", "mobiletimerd", "calaccessd",
                "remindd", "communicationtrustd", "CoreAuthentication.agent",
                "SafariPlatformSupport.Helper", "SetStoreUpdateService", "devicecheckd",
                "contentlinkingd", "adprivacyd", "geod", "csnameddatad")
+ACCOUNT_SERVICES = ("akd", "appleaccountd", "AuthKitUIMacService", "appleidsetupd", "cdpd")
 AUDIO = r"(?:coreaudiod|audiomxd|com\.apple\.audio\.SandboxHelper)"
 # Keep in sync with account_component in mac_diagnostics.h. No free-form labels.
 ACCOUNT = (r"(?:AppleIDSettings|akd|appleaccountd|appleidsetupd|accountsd|AuthKitUIMacService|"
@@ -259,6 +260,19 @@ def observe_process(run, event, mono=None):
         return
     if event in ("guest apple push enabled=0", "guest apple push enabled=1"):
         run["apple_push_job_enabled"] = event.endswith("=1")
+        return
+    gate = re.fullmatch(r"guest account gate kind=([1-5]) slotOk=([01]) focused=([01]) live=([1-9][0-9]{0,2})", event)
+    if gate:
+        kind, granted, focused, live = map(int, gate.groups())
+        if live <= DESKTOP_SLOTS:
+            # The kernel logs only selected rejections. A slot does not imply exec or sign-in.
+            service = ACCOUNT_SERVICES[kind - 1]
+            counts = run.setdefault("account_gate_counts", {}).setdefault(service, dict(granted=0, denied=0))
+            counts["granted" if granted else "denied"] += 1
+            history = run.setdefault("account_gate_samples", [])
+            history.append(dict(mono_ms=mono, service=service, slot_granted=bool(granted),
+                                focused=bool(focused), live=live))
+            del history[:-32]
         return
     if event in ("guest extended app services enabled=0", "guest extended app services enabled=1"):
         run["extended_app_services_enabled"] = event.endswith("=1")
@@ -999,6 +1013,8 @@ def summarize(lines):
             current.pop("overflow_starts", None)
             current.pop("last_budget_gap", None)
             current.pop("ui_service_slots", None)
+            current.pop("account_gate_counts", None)
+            current.pop("account_gate_samples", None)
             current.pop("queued_agent_samples", None)
             current.pop("last_provider_loan", None)
             current.pop("socket_service_slots", None)

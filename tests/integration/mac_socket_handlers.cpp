@@ -45,6 +45,72 @@ int32_t guest_pid_of(int32_t host) {
 }
 }
 
+static void interface_details() {
+  using namespace idroid;
+  using namespace idroid::maclink;
+  InterfaceRequest req{};
+  static_assert(sizeof req.data == 16);
+  assert(interface_query(0xc020699fu) && !interface_query(0x8020699fu));
+  auto check = [&](const char* name, unsigned flags, unsigned functional,
+                   uint32_t type, uint32_t family, uint32_t subfamily) {
+    strcpy(req.name, name);
+    memset(req.data, 0xab, sizeof req.data);
+    assert(functional_type(name, flags) == functional);
+    assert(!describe_type(req, flags));
+    const uint32_t expected[4] = {type, family, subfamily, 0xababababu};
+    assert(!memcmp(req.data, expected, sizeof expected));
+  };
+  check("lo0", IFF_LOOPBACK, 1, 24, 1, 0);
+  check("eth0", IFF_UP, 2, 6, 2, 0);
+  check("wlan0", 0, 3, 6, 2, 3); // radio off does not reclassify an adapter
+  check("wifi255", IFF_UP | IFF_RUNNING, 3, 6, 2, 3);
+  assert(describe_type(req, IFF_POINTOPOINT) == ENOTSUP);
+  for (auto name : {"wlan00", "wlan256", "wifi-p2p", "eth", "utun0"}) {
+    strcpy(req.name, name);
+    assert(describe_type(req, IFF_UP | IFF_RUNNING) == ENOTSUP);
+  }
+
+  // Use the host's actual loopback interface and check that no Linux
+  // sockaddr padding or native family field survives the conversion.
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  assert(fd >= 0);
+  strcpy(req.name, "lo0");
+  assert(!read_interface(fd, kType, req));
+  const uint32_t loop[] = {24, 1, 0};
+  assert(!memcmp(req.data, loop, sizeof loop));
+  assert(read_interface(fd, kBroadcast, req) == EADDRNOTAVAIL);
+  for (auto op : {kAddress, kNetmask}) {
+    memset(req.data, 0xab, sizeof req.data);
+    assert(!read_interface(fd, op, req));
+    ifreq native{};
+    strcpy(native.ifr_name, "lo");
+    assert(!ioctl(fd, op == kAddress ? SIOCGIFADDR : SIOCGIFNETMASK, &native));
+    uint8_t expected[16] = {16, 2};
+    memcpy(expected+4, &reinterpret_cast<const sockaddr_in&>(native.ifr_addr).sin_addr, 4);
+    assert(!memcmp(expected, req.data, sizeof expected));
+  }
+  strcpy(req.name, "wlan-not-real");
+  assert(read_interface(fd, kType, req) != 0);
+  memset(req.name, 'a', sizeof req.name);
+  assert(read_interface(fd, kType, req) == EINVAL);
+  close(fd);
+
+  assert(!adapter_by_index(0).index && !adapter_by_index(UINT32_MAX).index);
+  assert(!adapter_by_index(if_nametoindex("lo")).index);
+  ifaddrs* list = nullptr;
+  assert(!getifaddrs(&list));
+  for (const auto* p = list; p; p = p->ifa_next) {
+    if (!p->ifa_addr || p->ifa_addr->sa_family != AF_PACKET) continue;
+    const auto type = functional_type(p->ifa_name, p->ifa_flags);
+    if (type != 2 && type != 3) continue;
+    const auto index = if_nametoindex(p->ifa_name);
+    const auto link = adapter_by_index(index);
+    assert(index && link.index == index && link.type == type && link.mtu);
+    assert(!strcmp(link.name, p->ifa_name));
+  }
+  freeifaddrs(list);
+}
+
 static void configd_events(uint64_t buffer, uint64_t bad) {
   using namespace idroid;
   using namespace idroid::trap;
@@ -63,6 +129,8 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   strcpy(g_exe_path, "/usr/libexec/configd");
   const int network = open_event(), radio = open_event();
   assert(link_events.lookup(network) && link_events.lookup(radio));
+  assert(net_event_id(network, bad).err == darwin::EFAULT_);
+  assert(!net_event_id(network, buffer).err && !*gp<uint32_t>(buffer));
   assert(net_event_filter(network, bad, false).err == darwin::EFAULT_);
   assert(net_event_filter(network, bad, true).err == darwin::EFAULT_);
   auto* filter = gp<Filter>(buffer);
@@ -101,12 +169,33 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   assert(read(network,&l,sizeof l) == sizeof l && l.header.size == 48 &&
          l.header.group == 1 && l.header.subclass == 2 && l.header.code == 13 &&
          l.family == 2 && l.number == 12 && !strcmp(l.prefix,"wifi") && l.header.id > p.header.id);
+  assert(!net_event_id(radio, buffer).err && *gp<uint32_t>(buffer) == l.header.id);
   poll();
+  assert(queries == 3);
+  empty(network);
+  flags = IFF_UP;
+  poll();
+  assert(read(network,&l,sizeof l) == sizeof l && l.header.code == 12);
+  poll();
+  empty(network);
+  flags = running;
+  poll();
+  assert(read(network,&l,sizeof l) == sizeof l && l.header.code == 13);
+  empty(radio);
   host.publish({-1,false,false,false,1,-1,4}); // VPN hides association.
   poll();
+  empty(network);
+  flags = IFF_UP; // A verified carrier loss still matters while behind a VPN.
+  poll();
+  assert(read(network,&l,sizeof l) == sizeof l && l.header.code == 12);
+  flags = running;
+  poll();
+  empty(network);
+  host.publish({-1,false,false,false,1,-1,1,0,269});
+  poll();
+  assert(read(network,&l,sizeof l) == sizeof l && l.header.code == 13);
   host.publish({});
   poll();
-  assert(queries == 2);
   empty(network);
   empty(radio);
 
@@ -185,12 +274,126 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   assert(read(changes,&l,sizeof l) == sizeof l && l.header.code == 13 && l.number == 1);
   empty(changes);
   assert(!net_close_fd(changes) && !link_events.live.load());
+  // A station that already existed before daemon registration is confirmed
+  // against the carrier after filter installation and delivered only once.
+  strcpy(g_exe_path, "/usr/libexec/airportd");
+  host.publish({-1,false,false,false,1,-1,1,0,269});
+  mac_hardware::drain();
+  const int initial = open_event();
+  assert(link_events.lookup(initial));
+  poll();
+  empty(initial);
+  *filter = {1,1,2};
+  assert(!net_event_filter(initial, buffer, false).err);
+  poll();
+  assert(read(initial,&l,sizeof l) == sizeof l && l.header.code == 13 && l.number == 12);
+  poll();
+  empty(initial);
+  // Apple80211 subscribes after DLIL has already received link up. A
+  // missing measurement must not turn into a fabricated signal sample.
+  const int wifi = open_event(), later = open_event();
+  *filter = {1,6,1};
+  assert(!net_event_filter(wifi, buffer, false).err);
+  poll();
+  empty(wifi);
+  const mac_hardware::Sample online{-1,false,false,false,1,-1,1,0,269};
+  host.publish(online, {4, "test", -61, 5180});
+  auto wireless = [&](int fd, bool down, const char* expected = "wifi12") {
+    WirelessEvent e{};
+    assert(recv(fd, &e, sizeof e, MSG_TRUNC) == sizeof e);
+    auto& h = e.interface.header;
+    assert(h.size == 72 && h.vendor == 1 && h.group == 6 && h.subclass == 1 && h.code == 4);
+    assert(!strcmp(e.interface.name, expected) && e.down == unsigned(down));
+    assert(e.rssi == (down ? 0 : -61) && !e.reserved[0] && !e.reserved[1]);
+    assert(!e.involuntary && !e.reason && !e.subreason && !e.tail);
+    return h.id;
+  };
+  poll();
+  const unsigned first_up = wireless(wifi, false);
+  assert(first_up > l.header.id);
+  empty(initial);
+  empty(later);
+  assert(!net_event_filter(wifi, buffer, false).err); // same filter
+  assert(!net_event_filter(later, buffer, false).err);
+  poll();
+  assert(wireless(later, false) > first_up);
+  empty(wifi);
+  empty(initial);
+  poll();
+  empty(later);
+  host.publish(online); // stop sharing, still physically connected
+  poll();
+  empty(initial);
+  empty(wifi);
+  empty(later);
+  host.publish(online, {4, "next", -61, 5180});
+  poll();
+  assert(wireless(wifi, false) == wireless(later, false));
+  poll();
+  empty(initial);
+  empty(wifi);
+  empty(later);
+  host.publish({-1,false,false,false,1,-1,4}); // hidden by VPN, carrier unchanged
+  poll();
+  empty(wifi);
+  empty(later);
+  flags = IFF_UP;
+  poll();
+  assert(read(initial,&l,sizeof l) == sizeof l && l.header.code == 12);
+  assert(wireless(wifi, true) == wireless(later, true));
+  poll();
+  empty(wifi);
+  empty(later);
+  *filter = {1,1,2};
+  assert(!net_event_filter(later, buffer, false).err);
+  flags = running;
+  host.publish(online, {0, {}, -61, 5180});
+  poll();
+  assert(read(initial,&l,sizeof l) == sizeof l && l.header.code == 13);
+  assert(read(later,&l,sizeof l) == sizeof l && l.header.code == 13);
+  assert(wireless(wifi, false) > l.header.id);
+  empty(later);
+  *filter = {1,6,1};
+  assert(!net_event_filter(later, buffer, false).err);
+  poll();
+  assert(wireless(later, false) > l.header.id);
+  empty(wifi);
+  // A subscriber reusing an earlier slot learns only about the new device.
+  // The older listener must see the old carrier drop before the same up ID.
+  assert(!net_close_fd(wifi));
+  const int reused = open_event();
+  assert(!net_event_filter(reused, buffer, false).err);
+  auto handover = online;
+  handover.wifi_unit = 270;
+  host.publish(handover, {0, {}, -61, 5180});
+  mac_hardware::drain();
+  link_events.poll(mac_hardware::read(), [&](const char* name, unsigned& f) {
+    f = !strcmp(name, "wifi13") ? running : IFF_UP;
+    return true;
+  });
+  const unsigned departure = wireless(later, true);
+  const unsigned arrival = wireless(later, false, "wifi13");
+  assert(arrival > departure && arrival == wireless(reused, false, "wifi13"));
+  empty(reused);
+  assert(!net_close_fd(reused) && !net_close_fd(later));
+  assert(!net_close_fd(initial) && !link_events.live.load());
+  host.publish(online);
+  mac_hardware::drain();
   maclink::MediaRequest req{};
   strcpy(req.name, "wifi12");
-  assert(!maclink::describe_media(req, running, true) && req.status == 1 && req.active == 0x82);
-  assert(!maclink::describe_media(req, running, false) && req.status == 3 && req.active == 0x80);
+  mac_hardware::Sample off{};
+  off.wifi = 0;
+  assert(!maclink::describe_media(req, running, off) && req.status == 1 && req.active == 0x82);
+  auto sample = mac_hardware::read();
+  assert(!maclink::describe_media(req, running, sample) && req.status == 3 && req.active == 0x80);
+  assert(!maclink::describe_media(req, IFF_UP, sample) && req.status == 1);
+  sample.transport = 4;
+  assert(!maclink::describe_media(req, running, sample) && req.status == 0);
+  strcpy(req.name, "wifi11");
+  assert(!maclink::describe_media(req, running, mac_hardware::read()) && req.status == 0);
+  assert(!maclink::describe_media(req, running, {}) && req.status == 0);
   strcpy(req.name, "eth0");
-  assert(!maclink::describe_media(req, running, true) && req.status == 3 && req.active == 0x20);
+  assert(!maclink::describe_media(req, running, off) && req.status == 3 && req.active == 0x20);
   g_exe_path[0] = 0;
   unsetenv("MINE_TEST_SERVICE_MEMORY");
   host.disconnect();
@@ -220,6 +423,7 @@ int main() {
   assert(vm::range_in_guest(base, 8192));
   const uint64_t bad = base + 4096, value = base + 256, len = value + 16, name = base + 512;
   assert(!mprotect(gp<void>(bad), 4096, PROT_NONE));
+  interface_details();
   configd_events(value, bad);
   auto call = [](int op, std::initializer_list<uint64_t> args) {
     uint64_t a[8]{};

@@ -45,6 +45,8 @@
 #include "vm.h"
 #include "commpage.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::iokit {
 namespace {
 
@@ -795,6 +797,13 @@ void add_macos_network_devices(const ifaddrs* list) {
                       {"IOInterfaceUnit",Value{Value::kNumber,unit,32}},
                       {"IOInterfaceState",Value{Value::kNumber,1,32}}, // registered BSD interface
                       {"IOInterfaceType",Value{Value::kNumber,6,32}}};
+    if (wifi) {
+      // Apple80211GetIfListCopy matches the BSD name, then filters the
+      // returned service by role. Mirror IFRTYPE_FUNCTIONAL_WIFI_INFRA.
+      // Neither the role nor presence of the service means it is connected.
+      iface.props.dict.emplace_back("IOInterfaceName", string_property(name));
+      iface.props.dict.emplace_back("IO80211InterfaceRole", string_property("Infrastructure"));
+    }
     g_nodes[0].children.push_back(parent);
     g_nodes.push_back(std::move(controller));
     g_nodes.push_back(std::move(iface));
@@ -1163,6 +1172,13 @@ bool matches(int i, const Value& m) {
     bool special = false;
     for (const char* k : kSpecial) special = special || kv.first == k;
     if (special) continue;
+    // com.apple.airportd's LaunchEvents includes this delivery option
+    // alongside the controller selector. It is not a driver property.
+    if (n.wifi_controller && kv.first == "IOMatchLaunchStream" &&
+        kv.second.t == Value::kBool && kv.second.b) {
+      const auto* provider = m.get("IOProviderClass");
+      if (provider && provider->s == "IO80211Controller") continue;
+    }
     if (kv.first == "IOLocationMatch") return false;
     const char* key = kv.first == "IOBSDName" ? "BSD Name" : kv.first.c_str();
     const Value* have = props.get(key);
@@ -1175,6 +1191,24 @@ std::vector<int> match_all(const Value& m) {
   std::vector<int> r;
   for (size_t i = 0; i < g_nodes.size(); ++i)
     if (matches(static_cast<int>(i), m)) r.push_back(static_cast<int>(i));
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+  if (const auto* daemon = mac_wifi::daemon(g_exe_path); daemon && log_on(Log::kLoad)) {
+    const auto* provider = m.get("IOProviderClass");
+    const auto* filter = m.get("IOPropertyMatch");
+    // Fixed numeric classes only. Never print a matching dictionary.
+    const unsigned kind = !provider ? 0 : provider->s == "IO80211Controller" ? 1 :
+        provider->s == "IO80211Interface" ? 2 : provider->s == "IOEthernetInterface" ? 3 :
+        provider->s == "IOSkywalkEthernetInterface" ? 4 : provider->s == "IONetworkInterface" ? 5 : 0;
+    const bool by_name = filter && filter->get("IOInterfaceName");
+    if (kind || by_name) {
+      static std::atomic<unsigned> seen{};
+      const unsigned mask = 1u << (4 * kind + 2 * by_name + r.empty());
+      if (!(seen.fetch_or(mask, std::memory_order_relaxed) & mask))
+        ILOG(kLoad, "macOS %s wifi registry class=%u nameFilter=%d count=%zu",
+             daemon, kind, int(by_name), r.size());
+    }
+  }
+#endif
   return r;
 }
 

@@ -68,6 +68,7 @@ void init_local_sockets(bool datagrams);
 // Guest descriptor transitions are shared by kevent and the raw spawn actions.
 bool net_monitor_fd(int fd);
 Sys net_event_filter(int fd, uint64_t arg, bool get);
+Sys net_event_id(int fd, uint64_t arg);
 void net_poll_link();
 int net_close_fd(int fd);
 int net_duplicate_fd(int from, int arg, int command);

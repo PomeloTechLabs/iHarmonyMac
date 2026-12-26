@@ -446,11 +446,35 @@ static void settings_discovery() {
   assert(label && catalog.discovery[0]);
   struct Client : Process {
     struct { unsigned euid=501; } cred;
+    uint64_t coalition[2]{42,51};
     const char* path="/System/Applications/System Settings.app/Contents/MacOS/System Settings";
   } tasks[2];
   tasks[0].gui_client=true;
   tasks[1].pid=12;
   tasks[1].execs=1;
+  static_assert(account_job("com.apple.akd")==1 && account_job("com.apple.appleaccountd")==2);
+  static_assert(account_job("com.apple.ak.auth.authKitUIMacService")==3);
+  static_assert(account_job("com.apple.appleidsetupd")==4 && account_job("com.apple.cdpd")==5);
+  static_assert(!account_job("com.apple.akd.helper") && !account_job("com.apple.accountsd"));
+  assert(settings_front(&tasks[0],second,2*second));
+  assert(!settings_front(&tasks[0],second,2*second+1));
+  assert(!settings_front(&tasks[0],second+1,second));
+  assert(!settings_front(&tasks[1],second,second));
+  uint64_t ids[2]{42,51};
+  assert(settings_group(tasks[0],tasks,ids));
+  tasks[1].coalition[0]=ids[0]=66;
+  assert(!settings_group(tasks[0],tasks,ids));
+  tasks[1].path=account_app.data();
+  assert(settings_group(tasks[0],tasks,ids));
+  ++ids[1];
+  assert(!settings_group(tasks[0],tasks,ids));
+  --ids[1];
+  tasks[1].exited=true;
+  assert(!settings_group(tasks[0],tasks,ids));
+  tasks[1].exited=false;
+  tasks[1].cred.euid=0;
+  assert(!settings_group(tasks[0],tasks,ids));
+  tasks[1].cred.euid=501;
   struct Entry { int pid,slot; uint64_t time; };
   struct { Entry recent[1]; } demand{{{11,0,second}}};
   struct { Entry pane; int pane_owner; } clients{{12,1,second},11};
@@ -458,6 +482,13 @@ static void settings_discovery() {
   const auto defer=[&](bool reserve) {
     return policy.defer(catalog,label,tasks,demand,clients,11,second,u,reserve);
   };
+  constexpr auto account="com.apple.systempreferences.AppleIDSettings";
+  std::strcpy(catalog.labels[0].data(),account);
+  assert(!defer(true) && !policy.delayed && !policy.requested[0]);
+  std::strcat(catalog.labels[0].data(),".other");
+  assert(defer(true)); // exact match only
+  std::strcpy(catalog.labels[0].data(),"com.apple.TestPane");
+  policy={};
   assert(defer(true) && !defer(true)); // never delay the same pane twice
   policy={};
   assert(!defer(false));

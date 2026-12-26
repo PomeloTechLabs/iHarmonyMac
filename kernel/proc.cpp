@@ -4849,10 +4849,33 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         login_retries.request(argv[1],scope_now(),sample_time,
             preview_login::retry_fits(usage_now(),g->procs,kTrialStart-2,scope_now()!=0));
     const bool account_setup = login_burst || dependency || login_retry;
+    const unsigned account_kind=local_services && window_reserve && elastic_request &&
+        limit==kDesktopServices && self().pid==1 && argv && argv[0] && argv[1] &&
+        !strcmp(gpath,"/usr/libexec/xpcproxy") ? system_jobs::account_job(argv[1]) : 0;
+    const Proc* settings=nullptr;
+#if defined(MINE_TRIAL_WEB_RECOVERY) || defined(MINE_TECH_PREVIEW)
+    if ((account_kind || pane_job==pane_dependency::SetStoreUpdate) && window_reserve) {
+      const auto& focus=g->content_restart;
+      const auto* app=by_pid(focus.front_pid);
+      if (system_jobs::settings_front(app,focus.front_seen,sample_time)) settings=app;
+    }
+#endif
+    // Only an ordinary, fully charged position can unblock a synchronous
+    // request. Never take a browser slot or change launchd's credentials.
+    const auto settings_room=[&](unsigned cost) {
+      if (!settings || !room || !ipc::host_memory_normal()) return false;
+      const auto u=usage_now();
+      return u.newest_ns && sample_time>=u.newest_ns && sample_time-u.newest_ns<2000000000ull &&
+          pressure::DesktopUsage{u.kib,u.measured,u.live,u.pending_kib}.fits_launch(page_mib,cost) &&
+          ClientRetries::ordinary_slot(g->procs)>=0;
+    };
+    bool settings_store=false;
     if (pane_job==pane_dependency::SetStoreUpdate && !account_setup && !initial_proxy &&
         window_reserve && reserve_memory() && service_memory_ready.load(std::memory_order_acquire)) {
       const auto usage=usage_now();
-      if (pane_dependency::defer_store_update(g->procs,
+      settings_store=settings_room(pane_dependency::AppWindow::store_mib) &&
+                     system_jobs::settings_group(*settings,g->procs,ids);
+      if (!settings_store && pane_dependency::defer_store_update(g->procs,
           {usage.kib,usage.measured,usage.live,usage.pending_kib,usage.newest_ns},sample_time,growth)) {
         static uint64_t reported=0;
         if (!reported || sample_time-reported>=10000000000ull) {
@@ -4964,6 +4987,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     unsigned loaded_window_mib=0;
     static pane_dependency::FilePreview files{};
     uint16_t local_agent_mib=0;
+    if (settings_store || (account_kind && pslot<0 && settings_room(96))) {
+      if (pslot<0) pslot=ClientRetries::ordinary_slot(g->procs);
+      if (pslot>=0) local_agent_mib=settings_store ? pane_dependency::AppWindow::store_mib : 96;
+    }
 #if !defined(NDEBUG) || defined(MINE_TECH_PREVIEW)
     if (pslot<0 && socket_child && child_time && ipc::host_memory_normal()) {
       const auto now=service_clock_ns();
@@ -5395,6 +5422,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     // A slot is only a scheduling decision. Correlate it with the
     // separate exec events. Never export arbitrary labels or arguments.
+    if (account_kind) {
+      static unsigned misses[6]{};
+      const auto n=pslot<0 ? ++misses[account_kind] : 0;
+      if (!(n & (n-1)))
+        ILOG(kLoad,"macOS account gate kind=%u slotOk=%d focused=%d live=%u",
+             account_kind,int(pslot>=0),int(settings!=nullptr),usage_now().live);
+    }
     if (local_services && elastic_request && argv && argv[0] && argv[1]) {
       const unsigned kind = !strcmp(argv[1],"com.apple.uikitsystemapp") ? 1 :
                             pane_job==pane_dependency::MediaAccounts ? 2 :

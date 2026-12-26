@@ -6,6 +6,7 @@
 #include <ucontext.h>
 
 namespace idroid {
+namespace mac_thread_exit { struct ReturnPoint; }
 
 // At the base of every guest thread's 256 KiB-aligned alternate signal stack.
 // [base, base + kAltStackOffset) sits below sigaltstack so signals can never overwrite
@@ -36,6 +37,9 @@ struct ThreadHost {
   int32_t stopped;
   ucontext_t* stopped_uc;
   int32_t call_state;  // 1 in a system call, 2 once a suspender took the call's registers
+#if defined(__OHOS__)
+  mac_thread_exit::ReturnPoint* host_return;
+#endif
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -52,10 +56,11 @@ static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
 
 // Sets up the calling host thread to run guest code: alternate stack with its
 // ThreadHost, pointer-authentication keys off. Returns the block.
-ThreadHost* thread_prepare(bool disable_address_pac = true);
+ThreadHost* thread_prepare(bool disable_address_pac = true, stack_t* previous = nullptr);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
+[[noreturn]] void finish_host_thread();
 void retire_previous_image_threads();
 // Only in a real fork child, before reset or starting any new host threads.
 void discard_inherited_thread_stacks();

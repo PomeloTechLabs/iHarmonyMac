@@ -68,6 +68,64 @@ static Value reading() {
   return battery::properties<Value>(hw::read());
 }
 
+static void health_readings(hw::Publisher& publisher) {
+  using Health = hw::BatteryHealth;
+  static_assert(hw::battery_health(5) == Health::unknown);
+  static_assert(hw::battery_health(5 | (1 << 3)) == Health::good);
+  static_assert(hw::battery_health(2 << 3) == Health::dead);
+  static_assert(hw::battery_health(5 << 3) == Health::unknown);
+  static_assert(hw::battery_health(UINT32_MAX) == Health::unknown);
+  hw::Sample sample{73, true, false, false, 1, 3, 1, 7, 512};
+  const auto legacy = hw::encode(sample, 5);
+  const auto state = hw::battery_state(sample);
+  assert(hw::decode(legacy, 5).health == Health::unknown);
+  assert(hw::decode(hw::encode(sample, UINT32_MAX), 0).percent == 73);
+  sample.health = Health::good;
+  assert(hw::battery_state(sample) != state);
+  const auto word = hw::encode(sample, 5);
+  assert((word & 0x7fffffff) == (legacy & 0x7fffffff));
+  assert(hw::decode(word, 35).health == Health::good && hw::decode(word, 35).wifi_unit == 512);
+  assert(hw::decode(word, 4).percent == -1 && hw::decode(word, 36).health == Health::unknown);
+  assert(hw::decode(word | (7ULL << 61), 5).percent == -1);
+  assert(hw::decode(hw::encode(sample, hw::stamp_mask), hw::stamp_mask + 1).health == Health::good);
+  publisher.publish(sample);
+  auto good = reading();
+  assert(good.get("BatteryHealth")->t == Value::kNumber && good.get("BatteryHealth")->bits == 32);
+  assert(good.get("BatteryHealth")->num == 3 && !good.get("ChargeStatus"));
+  sample.health = Health::dead;
+  publisher.publish(sample);
+  auto dead = reading();
+  assert(dead.get("BatteryHealth")->num == 1 && !dead.get("ChargeStatus"));
+  for (const auto* value : {&good, &dead}) {
+    for (auto key : {"Serial", "DesignCapacity", "AppleRawMaxCapacity", "CycleCount",
+                     "HealthConfidence", "BatteryHealthCondition", "PermanentFailureStatus"})
+      assert(!value->get(key));
+  }
+  // A temperature warning is not a wear estimate. Only report a charge
+  // interruption when on external power, paused and not full.
+  for (auto health : {Health::hot, Health::cold}) {
+    sample.health = health;
+    publisher.publish(sample);
+    auto paused = reading();
+    assert(!paused.get("BatteryHealth"));
+    assert(paused.get("ChargeStatus")->s == (health == Health::hot ? "HighTemperature" : "LowTemperature"));
+    for (hw::Sample other : {hw::Sample{73}, hw::Sample{73, true, true}, hw::Sample{100, true, false, true}}) {
+      other.health = health;
+      publisher.publish(other);
+      assert(!reading().get("ChargeStatus"));
+    }
+  }
+  sample.health = Health::unknown;
+  publisher.publish(sample);
+  auto unknown = reading();
+  assert(!unknown.get("BatteryHealth") && !unknown.get("ChargeStatus"));
+  sample.percent = -1;
+  sample.health = Health::good;
+  assert(hw::battery_state(sample) == 0);
+  publisher.publish(sample);
+  assert(reading().t == Value::kNone);
+}
+
 int main() {
   registry();
   hw::Publisher publisher;
@@ -76,6 +134,7 @@ int main() {
   const int fd = publisher.start();
   assert(fd >= 0 && hw::attach(fd));
   assert(reading().t == Value::kNone);  // registry precedes first host reading
+  health_readings(publisher);
   publisher.publish({0, false, false, false});
   auto empty = reading();
   assert(empty.get("BatteryInstalled")->b && empty.get("AtCriticalLevel")->b);

@@ -455,12 +455,12 @@ Sys open_socket(int domain, int type, int protocol) {
     }
     return host(fd);
   }
-  // Only the desktop's configd gets a live PF_SYSTEM event subscription.
+  // Only desktop configuration and radio daemons get live PF_SYSTEM events.
   // Keep the inert socket when the existing service sampler is unavailable.
   if (domain == 32 && protocol == 1) {
     int fd = -1;
     if (type == SOCK_RAW && mac_hardware::source && loader::macos_profile() &&
-        !strcmp(g_exe_path, "/usr/libexec/configd") && getenv("MINE_TEST_SERVICE_MEMORY")) {
+        mac_wifi::daemon(g_exe_path) && getenv("MINE_TEST_SERVICE_MEMORY")) {
       Hold guard(monitor_gate);
       fd = macpipe::remember(link_events.create());
     }
@@ -883,12 +883,18 @@ Sys necp_action(const uint64_t* a) {
     Interface iface{};
     if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
     else {
+      if (!req_index || req_index > UINT16_MAX) return Sys::fail(d::ENOENT_);
       uint32_t source=0;
-      const auto link = ipv4_route(&source);
-      if (!req_index || req_index != link.index) return Sys::fail(d::ENOENT_);
-      const bool dns=!loader::macos_profile() || !getenv("MINE_DESKTOP_NET") ||
-                     path_info(link.index,source).generation;
-      iface = {{}, link.index, 1, link.type, 0, dns ? 0x1400u : 0x1000u, link.mtu ? link.mtu : 1500u};
+      auto link = ipv4_route(&source);
+      const bool routed = req_index == link.index;
+      if (!routed && loader::macos_profile()) link = maclink::adapter_by_index(req_index);
+      if (req_index != link.index) return Sys::fail(d::ENOENT_);
+      // An attached secondary adapter has an identity, but must not
+      // inherit the primary's NECP IPv4 route or DNS agent.
+      const bool dns = routed && (!loader::macos_profile() || !getenv("MINE_DESKTOP_NET") ||
+                                 path_info(link.index,source).generation);
+      const uint32_t flags = (routed ? 0x1000u : 0u) | (dns ? 0x400u : 0u);
+      iface = {{}, link.index, 1, link.type, 0, flags, link.mtu ? link.mtu : 1500u};
       static_assert(sizeof link.name <= sizeof iface.name);
       memcpy(iface.name, link.name, sizeof link.name);
     }
@@ -1003,26 +1009,42 @@ bool net_monitor_fd(int fd) {
   return monitors.get(fd) != nullptr;
 }
 
+Sys net_event_id(int fd, uint64_t arg) {
+  if (!arg || !vm::range_in_guest(arg, sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
+  uint32_t serial = 0;
+  if (link_events.live.load()) {
+    Hold guard(monitor_gate);
+    if (link_events.lookup(fd)) serial = link_events.serial;
+  }
+  return copy_local(gp<void>(arg), &serial, sizeof serial) == sizeof serial ?
+         Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
 Sys net_event_filter(int fd, uint64_t arg, bool get) {
   if (!link_events.live.load()) return get ? Sys::fail(d::ENOTTY_) : Sys::ok();
   mac_wifi::Filter filter{};
   if (!arg || !vm::range_in_guest(arg, sizeof filter) ||
       (!get && copy_local(&filter, gp<void>(arg), sizeof filter) != sizeof filter))
     return Sys::fail(d::EFAULT_);
-  bool first = false;
+  bool changed = false;
   {
     Hold guard(monitor_gate);
     auto* s = link_events.lookup(fd);
     if (!s) return get ? Sys::fail(d::ENOTTY_) : Sys::ok();
     if (get) filter = s->filter;
     else {
-      first = !s->configured;
-      s->filter = filter;
-      s->configured = true;
+      changed = !s->configured || memcmp(&s->filter, &filter, sizeof filter);
+      s->subscribe(filter, !strcmp(g_exe_path, "/usr/libexec/airportd"));
     }
   }
-  if (first) ILOG(kLoad,"macOS configd events network=%d wifi=%d",
-                  filter.matches(1, 2), filter.matches(6, 1));
+  if (const auto* daemon = mac_wifi::daemon(g_exe_path); changed && daemon) {
+    const bool network = filter.matches(1, 2), wifi = filter.matches(6, 1);
+    const bool exact = filter.vendor == 1 && filter.group == 6 && filter.subclass == 1;
+    static std::atomic<unsigned> seen{};
+    const unsigned mask = 1u << (unsigned(network) + 2 * unsigned(wifi) + 4 * unsigned(exact));
+    if (!(seen.fetch_or(mask, std::memory_order_relaxed) & mask))
+      ILOG(kLoad,"macOS %s events network=%d wifi=%d exact=%d", daemon, network, wifi, exact);
+  }
   if (get && copy_local(gp<void>(arg), &filter, sizeof filter) != sizeof filter)
     return Sys::fail(d::EFAULT_);
   return Sys::ok();
@@ -1031,14 +1053,21 @@ Sys net_event_filter(int fd, uint64_t arg, bool get) {
 void net_poll_link() {
   if (!link_events.live.load()) return;
   Hold guard(monitor_gate);
-  link_events.poll(mac_hardware::read(), [](const char* name, unsigned& flags) {
-    // No connect or route probe. Only a changed snapshot needs an ioctl.
+  const unsigned delivered = link_events.poll(mac_hardware::read(), [](const char* name, unsigned& flags) {
+    // Check carrier even if the reported default still has the same name.
+    // No connection, wireless scan or route probe.
     const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     const bool ok = !mac_wifi::interface_flags(fd, name, flags);
     close(fd);
     return ok;
   });
+  if (delivered) {
+    static std::atomic<unsigned> seen{};
+    const unsigned first = delivered & ~seen.fetch_or(delivered, std::memory_order_relaxed);
+    if (first)
+      ILOG(kLoad, "macOS airportd events wifi=1 code=4 up=%d down=%d", bool(first & 1), bool(first & 2));
+  }
 }
 
 // Serialize registry mutations with the host fork. monitor_gate is private:

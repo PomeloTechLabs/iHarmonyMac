@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "signals.h"
+#include "mac_thread_exit.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -184,8 +185,7 @@ inline void check_exec_epoch(ThreadHost* th) {
   if (th->exec_epoch == image_epoch.load(std::memory_order_acquire)) return;
   ILOG(kLoad, "macOS PTY retired thread on exec tid %d", th->host_tid);
   if (gettid() == getpid()) { while (true) pause(); }
-  thread_retire();
-  pthread_exit(nullptr);
+  finish_host_thread();
 }
 
 // The system call a thread is in: entered, and left (where it stops if suspended meanwhile).
@@ -377,6 +377,20 @@ void thread_retire() {
   if (g_nretired < kMaxRetired) g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), static_cast<int32_t>(gettid())};
 }
 
+[[noreturn]] void finish_host_thread() {
+#if defined(__OHOS__)
+  auto* target = g_tls_th ? g_tls_th->host_return : nullptr;
+  if (target) g_tls_th->host_return = nullptr;
+#endif
+  // Retire while SP still identifies the ThreadHost. No kernel locks or
+  // RAII guards may remain live across the return to host_thread_main.
+  thread_retire();
+#if defined(__OHOS__)
+  if (target) target->resume();
+#endif
+  pthread_exit(nullptr);
+}
+
 void retire_previous_image_threads() {
   if (g_tls_th)
     g_tls_th->exec_epoch = image_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -434,7 +448,7 @@ void threads_retired_reset() {
 #endif
 }
 
-ThreadHost* thread_prepare(bool disable_address_pac) {
+ThreadHost* thread_prepare(bool disable_address_pac, stack_t* previous) {
   // 256 KiB, aligned to its size so the handler finds the block from sp.
   constexpr uint64_t kSize = ThreadHost::kStackSize;
   uint64_t base = take_retired();
@@ -466,12 +480,13 @@ ThreadHost* thread_prepare(bool disable_address_pac) {
   g_tls_th = th;
   live_add(th);
 #if defined(__OHOS__)
+  th->host_return = nullptr;
   register_svc_thread(th);
 #endif
   stack_t ss{};
   ss.ss_sp = reinterpret_cast<void*>(base + ThreadHost::kAltStackOffset);
   ss.ss_size = kSize - ThreadHost::kAltStackOffset;
-  if (sigaltstack(&ss, nullptr) != 0) fatal("sigaltstack");
+  if (sigaltstack(&ss, previous) != 0) fatal("sigaltstack");
   dump_signal_mask(SIG_UNBLOCK);
   // Apple's code signs pointers; with the address keys off every PAC* leaves the
   // pointer as it is and every AUT* passes, as the preprocessed cache expects.

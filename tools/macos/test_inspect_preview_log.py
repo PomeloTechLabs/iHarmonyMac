@@ -376,6 +376,48 @@ class PreviewLogTests(unittest.TestCase):
         self.assertFalse(second["extended_app_services_enabled"])
         self.assertNotIn("extended_app_services_enabled", last)
 
+    def test_account_gate_reports_slots_separately_from_execs(self):
+        services = ["akd", "appleaccountd", "AuthKitUIMacService", "appleidsetupd", "cdpd"]
+        events = ["1 mono=11 guest account gate kind=1 slotOk=0 focused=1 live=1"]
+        events.extend(f"{i+1} mono={i+11} guest account gate kind={i} slotOk=1 focused=0 live=278"
+                      for i in range(1, 6))
+        first, second = summarize(["0 launch requested", *events, "20 launch requested"])
+        tail = rotated_session(["0 session running=1 pid=4183 exit=0 stage=4 gpu=ready direct=1 frame=1 "
+                                "elapsedSec=37 rssKiB=100 presents=2", *events, "20 mono=20 child exit pid=4183",
+                                *events])
+        for run in (first, tail):
+            self.assertEqual(run["account_gate_counts"],
+                             {name: {"granted": 1, "denied": int(name == "akd")} for name in services})
+            samples = run["account_gate_samples"]
+            self.assertEqual(samples[0], dict(mono_ms=11, service="akd", slot_granted=False, focused=True, live=1))
+            self.assertEqual([s["service"] for s in samples[1:]], services)
+            self.assertEqual(samples[-1], dict(mono_ms=16, service="cdpd", slot_granted=True, focused=False, live=278))
+            self.assertNotIn("account_execs", run)
+        self.assertNotIn("account_gate_counts", second)
+        self.assertNotIn("account_gate_samples", second)
+
+    def test_account_gate_samples_are_bounded_and_reset_on_child_start(self):
+        lines = ["0 launch requested"] + [
+            f"{i} mono={i} guest account gate kind=2 slotOk=1 focused=0 live=170" for i in range(1, 34)]
+        run, = summarize(lines)
+        self.assertEqual(run["account_gate_counts"]["appleaccountd"], {"granted": 33, "denied": 0})
+        self.assertEqual([s["mono_ms"] for s in run["account_gate_samples"]], list(range(2, 34)))
+        reset, = summarize([*lines, "34 mono=34 child start pid=42"])
+        self.assertNotIn("account_gate_counts", reset)
+        self.assertNotIn("account_gate_samples", reset)
+
+    def test_account_gate_rejects_unknown_and_private_fields(self):
+        invalid = ["kind=0 slotOk=1 focused=1 live=1", "kind=6 slotOk=1 focused=1 live=1",
+                   "kind=01 slotOk=1 focused=1 live=1", "kind=1 slotOk=2 focused=1 live=1",
+                   "kind=1 slotOk=1 focused=-1 live=1", "kind=1 slotOk=1 live=1",
+                   "kind=1 slotOk=1 focused=1 live=0", "kind=1 slotOk=1 focused=1 live=279",
+                   "kind=1 slotOk=1 focused=1 live=1１", "kind=1 slotOk=1 focused=1 live=1 live=2",
+                   "kind=1 slotOk=1 focused=1 live=1 user@example.invalid", "kind=1 token=private slotOk=1 focused=1 live=1"]
+        run, = summarize(["0 launch requested", *["1 mono=1 guest account gate " + fields for fields in invalid]])
+        self.assertNotIn("account_gate_counts", run)
+        self.assertNotIn("account_gate_samples", run)
+        self.assertNotRegex(json.dumps(run), "example|private|token")
+
     def test_account_and_store_counts_are_scoped_to_the_launch(self):
         events = """1 mono=1 guest exec component=akd
 2 mono=2 guest exec component=akd

@@ -22,7 +22,7 @@ static BOOL valid(NSString *value, int family) {
         memcmp(bytes, (unsigned char[16]){0}, family == AF_INET ? 4 : 16);
 }
 
-static NSDictionary *snapshot(NSString **activeInterface, BOOL *validated) {
+static NSDictionary *snapshot(NSString **activeInterface, BOOL *validated, BOOL *wifi) {
     char json[2048];
     size_t len = sizeof json;
     if (sysctlbyname("mine.desktop.network", json, &len, NULL, 0) || !len) return nil;
@@ -57,6 +57,7 @@ static NSDictionary *snapshot(NSString **activeInterface, BOOL *validated) {
         *activeInterface = nil;
         return @{};
     }
+    *wifi = [state[@"wifi"] isEqual:@YES];
     NSMutableDictionary *ipv4 = [@{@"InterfaceName": name, @"Addresses": @[state[@"address"]],
                                      @"SubnetMasks": @[mask]} mutableCopy];
     if (valid(state[@"router"], AF_INET)) {
@@ -88,6 +89,89 @@ static BOOL publish(SCDynamicStoreRef store, NSDictionary *wanted) {
     if (!changed.count && !removed.count) return YES;
     return SCDynamicStoreSetMultiple(store, (__bridge CFDictionaryRef)changed,
                                     (__bridge CFArrayRef)removed, NULL);
+}
+
+// A standalone IPv4 service supplies a route, but leaves the Wi-Fi service
+// in Settings without an address. Resolve only the current configuration's
+// unique AirPort service for the verified BSD device. No preference writes.
+static NSString *wifi_service(SCDynamicStoreRef store, NSString *name) {
+    if (![name hasPrefix:@"wlan"] && ![name hasPrefix:@"wifi"]) return nil;
+    NSArray *patterns = @[@"^Setup:/Network/Service/[^/]+/Interface$",
+                          @"^Setup:/Network/Service/[^/]+/IPv4$",
+                          @"^Setup:/Network/Service/[^/]+/DNS$"];
+    NSDictionary *interfaces = CFBridgingRelease(SCDynamicStoreCopyMultiple(
+        store, NULL, (__bridge CFArrayRef)patterns));
+    NSString *match = nil;
+    for (NSString *key in interfaces) {
+        NSDictionary *info = interfaces[key];
+        if (![info isKindOfClass:NSDictionary.class] || ![info[@"DeviceName"] isEqual:name] ||
+            ![info[@"Hardware"] isEqual:@"AirPort"] || ![info[@"Type"] isEqual:@"Ethernet"]) continue;
+        NSArray *parts = [key componentsSeparatedByString:@"/"];
+        if (match || parts.count != 5 || ![parts[3] length]) return nil;
+        match = parts[3];
+    }
+    if (!match) return nil;
+    // An idle manual service may have no State keys at all. Respect its
+    // configuration even before configd starts applying its addresses.
+    NSString *base = [NSString stringWithFormat:@"Setup:/Network/Service/%@/", match];
+    NSDictionary *ip = interfaces[[base stringByAppendingString:@"IPv4"]];
+    NSDictionary *dns = interfaces[[base stringByAppendingString:@"DNS"]];
+    if (ip && (![ip isKindOfClass:NSDictionary.class] ||
+               ![ip[@"ConfigMethod"] isEqual:@"DHCP"] || ip[@"Addresses"] || ip[@"Router"])) return nil;
+    if (dns && (![dns isKindOfClass:NSDictionary.class] || dns.count)) return nil;
+    return match;
+}
+
+// Temporary values disappear on disconnect, helper exit or a handover.
+// If another session has updated a key, it owns that value. Do not delete
+// it or replace the service's DNS with the host's. Fall back to the
+// independent service if either key conflicts or configd is restarting.
+static BOOL publish_wifi(SCDynamicStoreRef store, NSString *active, NSDictionary *state) {
+    static SCDynamicStoreRef session;
+    static NSDictionary *previous;
+    NSString *service = store && active ? wifi_service(store, active) : nil;
+    NSMutableDictionary *wanted = [NSMutableDictionary dictionary];
+    if (service) {
+        for (NSString *entity in @[@"IPv4", @"DNS"]) {
+            id value = state[[prefix stringByAppendingString:entity]];
+            if (value) {
+                NSString *key = CFBridgingRelease(SCDynamicStoreKeyCreateNetworkServiceEntity(
+                    NULL, kSCDynamicStoreDomainState, (__bridge CFStringRef)service, (__bridge CFStringRef)entity));
+                if (!key) {
+                    [wanted removeAllObjects];
+                    break;
+                }
+                wanted[key] = value;
+            }
+        }
+    }
+    if (session && ![previous isEqual:wanted]) {
+        CFRelease(session);
+        session = NULL;
+        previous = nil;
+    }
+    if (!wanted.count) return NO;
+    if (!session) session = SCDynamicStoreCreate(NULL, CFSTR("dev.mine.desktop.wifi"), NULL, NULL);
+    if (!session) return NO;
+    NSMutableArray *missing = [NSMutableArray array];
+    for (NSString *key in wanted) {
+        CFStringRef ref = (__bridge CFStringRef)key;
+        id prior = CFBridgingRelease(SCDynamicStoreCopyValue(session, ref));
+        if ([prior isEqual:wanted[key]]) continue;
+        if (prior || SCError() != kSCStatusNoKey) goto conflict;
+        [missing addObject:key];
+    }
+    for (NSString *key in missing) {
+        if (!SCDynamicStoreAddTemporaryValue(session, (__bridge CFStringRef)key,
+                                              (__bridge CFDictionaryRef)wanted[key])) goto conflict;
+    }
+    previous = [wanted copy];
+    return YES;
+conflict:
+    CFRelease(session);
+    session = NULL;
+    previous = nil;
+    return NO;
 }
 
 // configd already owns the interface list, addresses, routes and resolvers.
@@ -160,6 +244,7 @@ static void publish_path(NSString *active, NSDictionary *state, BOOL validated) 
 
 int main(void) {
     SCDynamicStoreRef store = NULL;
+    unsigned failures = 0;
     for (;;) {
 #ifdef MINE_LAUNCHD_SESSION_TRIAL
         observe_console();
@@ -167,9 +252,19 @@ int main(void) {
         @autoreleasepool {
             if (!store) store = SCDynamicStoreCreate(NULL, CFSTR("dev.mine.desktop.network"), NULL, NULL);
             NSString *activeInterface = nil;
-            BOOL validated = NO;
-            NSDictionary *state = snapshot(&activeInterface,&validated);
-            BOOL published = store && state && publish(store, state);
+            BOOL validated = NO, wifi = NO;
+            NSDictionary *state = snapshot(&activeInterface,&validated,&wifi);
+            // A failed read says nothing about the link. Keep the last
+            // lease for one retry. A verified disconnect is an empty
+            // dictionary and clears it immediately.
+            if (!state && ++failures == 1) {
+                sleep(1);
+                continue;
+            }
+            if (!state) state = @{};
+            failures = 0;
+            BOOL attached = publish_wifi(store, wifi ? activeInterface : nil, state);
+            BOOL published = store && state && publish(store, attached ? @{} : state);
             publish_path(published ? activeInterface : nil,state,validated);
             publish_link(published ? activeInterface : nil);
             if (store && state && !published) {

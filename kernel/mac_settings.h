@@ -6,6 +6,40 @@
 #include <string_view>
 
 namespace idroid::system_jobs {
+inline constexpr std::string_view settings_app=
+    "/System/Applications/System Settings.app/Contents/MacOS/System Settings";
+inline constexpr std::string_view account_app=
+    "/System/Library/ExtensionKit/Extensions/AppleIDSettings.appex/Contents/MacOS/AppleIDSettings";
+
+// Original 26B131 jobs only. These numbers are also the diagnostic ABI.
+constexpr unsigned account_job(std::string_view label) {
+  return label=="com.apple.akd" ? 1 :
+         label=="com.apple.appleaccountd" ? 2 :
+         label=="com.apple.ak.auth.authKitUIMacService" ? 3 :
+         label=="com.apple.appleidsetupd" ? 4 :
+         label=="com.apple.cdpd" ? 5 : 0;
+}
+
+template<class Process>
+bool settings_front(const Process* app,uint64_t seen,uint64_t now) {
+  return app && app->used && !app->exited && app->gui_client && app->pid>1 &&
+         app->host_pid>0 && app->start_ticks && app->ppid==1 && app->cred.euid==501 &&
+         seen && seen<=now && now-seen<=1000000000ull && settings_app==app->path;
+}
+
+// SetStoreUpdateService runs in its client's own resource coalition.
+// The pane shares the host's jetsam group but has its own resource ID.
+template<class Process,size_t N>
+bool settings_group(const Process& app,const Process (&table)[N],const uint64_t* ids) {
+  if (!ids || ids[0]<=2 || ids[1]<=2 || ids[1]!=app.coalition[1]) return false;
+  if (ids[0]==app.coalition[0]) return true;
+  for (const auto& p:table) {
+    if (p.used && !p.exited && !p.gui_client && p.ppid==1 && p.host_pid>0 && p.start_ticks &&
+        p.cred.euid==app.cred.euid && p.coalition[0]==ids[0] && p.coalition[1]==ids[1] &&
+        account_app==p.path) return true;
+  }
+  return false;
+}
 
 // Only the XML plist subset used by system ExtensionKit manifests. No entity
 // expansion, external resources or substring matching inside nested metadata.
@@ -158,13 +192,17 @@ struct SettingsDiscovery {
     size_t i=0;
     while (i<catalog.count && label!=catalog.labels[i].data()) ++i;
     if (i==catalog.count || !catalog.discovery[i]) return false;
+    // Settings presents sign-in from the sidebar during the initial
+    // availability sweep. ExtensionKit can drop the presentation on
+    // EAGAIN. Leave the normal slot and pressure checks in charge.
+    if (std::string_view(label)=="com.apple.systempreferences.AppleIDSettings") return false;
     for (const auto& launch:demand.recent) {
       if (launch.pid!=pid || size_t(launch.slot)>=N || !launch.time || now<launch.time ||
           now-launch.time>=5000000000ull) continue;
       const auto& app=table[launch.slot];
       if (!app.used || app.exited || !app.gui_client || app.pid!=pid ||
           app.host_pid<=0 || !app.start_ticks || app.cred.euid!=501 ||
-          std::strcmp(app.path,"/System/Applications/System Settings.app/Contents/MacOS/System Settings"))
+          settings_app!=app.path)
         return false;
       if (owner!=pid) {
         owner=pid;

@@ -552,14 +552,13 @@ bool restore_macos_modes(const std::string& root) {
   return modes.eof() && !modes.bad();
 }
 
-// Optional hardware profile for an already imported System. The host owns
-// the Wi-Fi interface and supplies no Darwin HCI controller. Keep the two
-// absent-device components outside the guest, without altering their bytes.
+// The host owns association. The guest can query the station via airportd,
+// independently of the unavailable Bluetooth audio controller.
 // The boot lock serializes this with Data selection. Never replace a file.
-bool select_radio_profile(const std::string& root, const std::string& scratch, bool absent) {
+bool select_radio_profile(const std::string& root, const std::string& scratch, bool no_wifi, bool no_bt) {
   int saved = open(scratch.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (saved < 0) return false;
-  auto select = [&](const char* folder, const char* name, bool directory) {
+  auto select = [&](const char* folder, const char* name, bool directory, bool absent) {
     int fd = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     for (const auto& part : std::filesystem::path(folder)) {
       if (fd < 0) return false;
@@ -581,8 +580,8 @@ bool select_radio_profile(const std::string& root, const std::string& scratch, b
     close(fd);
     return ok;
   };
-  bool ok = select("System/Library/LaunchDaemons", "com.apple.airportd.plist", false) &&
-            select("System/Library/Audio/Plug-Ins/HAL", "BTAudioHALPlugin.driver", true);
+  bool ok = select("System/Library/LaunchDaemons", "com.apple.airportd.plist", false, no_wifi) &&
+            select("System/Library/Audio/Plug-Ins/HAL", "BTAudioHALPlugin.driver", true, no_bt);
   close(saved);
   return ok;
 }
@@ -1812,17 +1811,33 @@ napi_value cancel_import(napi_env env, napi_callback_info) {
 }
 
 napi_value report_host_devices(napi_env env, napi_callback_info info) {
-  napi_value args[7], result;
-  size_t count = 7;
+  napi_value args[10], result;
+  size_t count = 10;
   int32_t v[7]{};
-  bool valid = napi_get_cb_info(env, info, &count, args, nullptr, nullptr) == napi_ok && count == 7;
+  bool valid = napi_get_cb_info(env, info, &count, args, nullptr, nullptr) == napi_ok && (count == 7 || count == 10);
   for (unsigned i = 0; valid && i < 7; ++i)
     valid = napi_get_value_int32(env, args[i], &v[i]) == napi_ok;
   if (valid) {
     idroid::mac_hardware::Sample sample{v[0], bool(v[1] & 1), bool(v[1] & 2), bool(v[1] & 4),
-                                       v[2], v[3], v[4], v[5], static_cast<unsigned>(v[6])};
+                                       v[2], v[3], v[4], v[5], static_cast<unsigned>(v[6]),
+                                       idroid::mac_hardware::battery_health(v[1])};
+    idroid::mac_hardware::WifiInfo wifi{};
+    if (count == 10 && sample.wifi == 1 && sample.transport == 1 && sample.wifi_unit) {
+      int32_t n;
+      if (napi_get_value_int32(env, args[7], &n) == napi_ok && n >= -126 && n < 0) wifi.rssi = n;
+      if (napi_get_value_int32(env, args[8], &n) == napi_ok && n >= 2400 && n <= 7125) wifi.frequency = n;
+      char bytes[sizeof(wifi.ssid) + 1];
+      size_t length, copied;
+      if (napi_get_value_string_utf8(env, args[9], nullptr, 0, &length) == napi_ok &&
+          length && length <= sizeof(wifi.ssid) &&
+          napi_get_value_string_utf8(env, args[9], bytes, sizeof bytes, &copied) == napi_ok &&
+          copied == length && !memchr(bytes, 0, length)) {
+        wifi.length = length;
+        memcpy(wifi.ssid, bytes, length);
+      }
+    }
     std::lock_guard lock(g_session.mutex);
-    g_session.devices.publish(sample);
+    g_session.devices.publish(sample, wifi);
   }
   napi_get_boolean(env, valid, &result);
   return result;
@@ -2301,9 +2316,10 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
       _exit(125);
     }
     if (full_root && desktop_macos) {
-      const bool absent = imported_desktop || access((dir + "/macos-no-wireless-hardware").c_str(), F_OK) == 0;
+      const bool absent = access((dir + "/macos-no-wireless-hardware").c_str(), F_OK) == 0;
       if (!absent && errno != ENOENT) _exit(125);
-      if (!select_radio_profile(root, scratch, absent)) {
+      const bool no_wifi = absent || (imported_desktop && !idroid::mac_hardware::source);
+      if (!select_radio_profile(root, scratch, no_wifi, absent || imported_desktop)) {
         printf("macOS radio profile selection failed: %s\n", strerror(errno));
         _exit(125);
       }

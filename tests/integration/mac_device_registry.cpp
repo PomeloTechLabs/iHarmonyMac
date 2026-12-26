@@ -49,7 +49,34 @@ static void network() {
       "<key>IOParentMatch</key><dict><key>IOClass</key><string>IO80211Controller</string></dict></dict>"));
   assert(wireless.size() == 1);
   assert(match_all(parsed("<dict><key>IOBSDName</key><string>wlan0</string></dict>")) == wireless);
+  const auto controllers = match_all(parsed(
+      "<dict><key>IOProviderClass</key><string>IO80211Controller</string>"
+      "<key>IOMatchLaunchStream</key><true/></dict>"));
+  assert(controllers.size() == 1 && controllers.front() == g_nodes[wireless.front()].parent);
+  assert(!g_nodes[controllers.front()].props.get("IOMatchLaunchStream"));
+  assert(match_all(parsed(
+      "<dict><key>IOProviderClass</key><string>IO80211Controller</string>"
+      "<key>IOMatchLaunchStream</key><false/></dict>")).empty());
+  assert(match_all(parsed(
+      "<dict><key>IOProviderClass</key><string>IOEthernetController</string>"
+      "<key>IOMatchLaunchStream</key><true/></dict>")).empty());
+  assert(match_all(parsed(
+      "<dict><key>IOProviderClass</key><string>IO80211Controller</string>"
+      "<key>IOMatchLaunchStream</key><true/><key>OtherProperty</key><true/></dict>")).empty());
+  assert(match_all(parsed(
+      "<dict><key>IOProviderClass</key><string>IOEthernetInterface</string>"
+      "<key>IOPropertyMatch</key><dict><key>IOInterfaceName</key><string>wlan0</string></dict></dict>")) == wireless);
+  const auto by_name = parsed(
+      "<dict><key>IOPropertyMatch</key><dict><key>IOInterfaceName</key><string>wlan0</string></dict></dict>");
+  round_trip(by_name);
+  assert(match_all(by_name) == wireless);
+  assert(match_all(parsed(
+      "<dict><key>IOPropertyMatch</key><dict><key>IOInterfaceName</key><string>eth1</string></dict></dict>")).empty());
   const auto& props = g_nodes[wireless.front()].props;
+  assert(props.get("IOInterfaceName")->s == props.get("BSD Name")->s);
+  const auto* role = props.get("IO80211InterfaceRole");
+  assert(role && role->t == Value::kString && role->s == "Infrastructure");
+  assert(!props.get("IO80211VirtualInterfaceRole"));
   assert(props.get("IOInterfaceNamePrefix")->s == "wlan");
   assert(props.get("IOInterfaceUnit")->num == 0 && props.get("IOInterfaceType")->num == 6);
   assert(props.get("IOInterfaceState")->num==1);
@@ -121,7 +148,9 @@ static void battery() {
   const auto service = path_of(g_battery, "IOService");
   constexpr char path[] = "IOPower:/IOPowerConnection/AppleSmartBattery";
   assert(match_all(power).empty() && from_path(path) == -1 && from_path(service) == -1);
-  host.publish({38, true, true, false});
+  mac_hardware::Sample sample{38, true, true, false};
+  sample.health = mac_hardware::BatteryHealth::good;
+  host.publish(sample);
   mac_hardware::drain();
   assert(match_all(power) == std::vector<int>{g_battery} && match_all(charging) == match_all(power));
   assert(from_path(path) == g_battery && from_path(service) == g_battery);
@@ -132,12 +161,22 @@ static void battery() {
   assert(match_all(charging).empty() && match_all(power) == std::vector<int>{g_battery});
   const auto& next = properties(g_battery, second);
   assert(next.get("CurrentCapacity")->num == 67 && !next.get("IsCharging")->b);
+  assert(!next.get("BatteryHealth") && !next.get("ChargeStatus"));
   assert(snapshot.get("BatteryData")->get("StateOfCharge")->num == 38);
   std::string bytes;
   assert(prop_bytes(*snapshot.get("IsCharging"), &bytes) && bytes == std::string("Yes\0", 4));
   assert(prop_bytes(*snapshot.get("CurrentCapacity"), &bytes) && bytes == std::string("\x26\0\0\0", 4));
+  assert(prop_bytes(*snapshot.get("BatteryHealth"), &bytes) && bytes == std::string("\x03\0\0\0", 4));
   round_trip(snapshot);
   round_trip(next);
+  sample.charging = false;
+  sample.health = mac_hardware::BatteryHealth::hot;
+  host.publish(sample);
+  mac_hardware::drain();
+  Value third;
+  const auto& paused = properties(g_battery, third);
+  assert(!paused.get("BatteryHealth") && paused.get("ChargeStatus")->s == "HighTemperature");
+  round_trip(paused);
   host.disconnect();
   mac_hardware::drain();
   assert(match_all(power).empty() && from_path(path) == -1 && from_path(service) == -1);

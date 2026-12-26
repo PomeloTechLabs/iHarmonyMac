@@ -2,7 +2,9 @@
 
 在 HarmonyOS ARM64 电脑上运行 macOS 用户空间。来宾代码由 ARM64 CPU 原生执行，iKernel 处理 Darwin 系统调用、Mach IPC、进程与内存管理和 IOKit，图形由 reims-vgpu 和 metal2vulkan 提交给 Vulkan。
 
-本仓库直接维护已合并的源码。构建无需检出 Mine 或 iHarmony，也无需从其他工程运行 stage.py。**旧柚果易通 1.0.6** 沿用包名 `com.pomelotech.hsm`，versionCode 为 100000006，发布目标为 HarmonyOS SDK 26 的 `2in1` 设备。
+本仓库直接维护已合并的源码。构建无需检出 Mine 或 iHarmony，也无需从其他工程运行 stage.py。**旧柚果易通 1.0.7 内测候选** 沿用包名 `com.pomelotech.hsm`，versionCode 为 100000007，发布目标为 HarmonyOS SDK 26 的 `2in1` 设备。
+
+本次调整了[系统设置的 Apple 账户服务](docs/apple-account-compatibility.zh-CN.md)和[无线连接、电池状态](docs/host-hardware-compatibility.zh-CN.md)。在「偏好设置 → 鸿蒙宿主硬件」可为当前连接单独开启 Wi-Fi 名称和信号共享，默认关闭。Apple 账户提交后的响应以及原生无线连接显示仍需验证。
 
 ## 从哪里开始
 

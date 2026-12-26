@@ -9,13 +9,14 @@ const values = new Map(), reports = []
 const AppStorage = { get: k => values.get(k), setOrCreate: (k, v) => values.set(k, v) }
 const testCode = source('MacHostDevices')
 const create = new Function('batteryInfo', 'wifiManager', 'access', 'audio', 'canIUse', 'taskpool',
-  'AppStorage', 'Date', 'reportHostDevices',
-  stripTypeScriptTypes(testCode.slice(testCode.indexOf('function sampleDevices()')).replace('export class', 'class')) +
+  'AppStorage', 'Date', 'reportHostDevices', 'connection',
+  stripTypeScriptTypes(testCode.slice(testCode.indexOf('function sampleDevices(')).replace('export class', 'class')) +
   '\nreturn MacHostDevices')
 let now = 100, supported = true, route = 3, bluetooth = 5
 const battery = {
   isBatteryPresent: true, batterySOC: 0, pluggedType: 1, chargingStatus: 1,
-  BatteryPluggedType: { NONE: 0, WIRELESS: 3 }, BatteryChargeState: { ENABLE: 1, FULL: 3 }
+  BatteryPluggedType: { NONE: 0, WIRELESS: 3 }, BatteryChargeState: { NONE: 0, ENABLE: 1, DISABLE: 2, FULL: 3 },
+  BatteryHealthState: { UNKNOWN: 0, GOOD: 1, OVERHEAT: 2, OVERVOLTAGE: 3, COLD: 4, DEAD: 5 }
 }
 const wifi = { isWifiActive() { return true } }
 const access = {
@@ -33,9 +34,16 @@ const audio = {
     }
   }) })
 }
-const taskpool = { execute: async fn => fn() }
+const taskpool = { execute: async (fn, ...args) => fn(...args) }
+let netId = 11, iface = 'wlan0', bearers = [1], detailReads = 0
+const network = {
+  NetBearType: { BEARER_WIFI: 1 },
+  getDefaultNetSync: () => ({ netId }),
+  getNetCapabilitiesSync: () => ({ bearerTypes: bearers }),
+  getConnectionPropertiesSync: () => ({ interfaceName: iface })
+}
 const manager = create(battery, wifi, access, audio, () => supported, taskpool, AppStorage,
-  { now: () => now }, (...args) => reports.push(args))
+  { now: () => now }, (...args) => reports.push(args), network)
 values.set('macHostBearer', 1)
 values.set('macHostWifiUnit', 1)
 await manager.refresh()
@@ -54,6 +62,36 @@ route = 4
 await manager.refresh()
 assert.deepEqual(reports.at(-1), [100, 5, 1, 3, 1, 4, 1])
 assert.equal(values.get('macHostPower'), '100% · 已充满')
+const health = battery.BatteryHealthState
+for (const [state, flags, label] of [
+  [health.GOOD, 8, '状态正常'], [health.DEAD, 16, '电池失效'],
+  [health.OVERHEAT, 0, '温度过高'], [health.COLD, 0, '温度过低'],
+  [health.OVERVOLTAGE, 0, '电压过高'], [health.UNKNOWN, 0, ''], [42, 0, '']
+]) {
+  battery.healthStatus = state
+  await manager.refresh(true)
+  assert.deepEqual(reports.at(-1), [100, 5 | flags, 1, 3, 1, 4, 1])
+  assert.equal(values.get('macHostPower'), '100% · 已充满' + (label ? ' · ' + label : ''))
+}
+battery.batterySOC = 48
+for (const [state, flags] of [[health.OVERHEAT, 24], [health.COLD, 32]]) {
+  battery.healthStatus = state
+  for (const [charge, power] of [[0, 1], [1, 3], [2, 1 | flags]]) {
+    battery.chargingStatus = charge
+    await manager.refresh(true)
+    assert.equal(reports.at(-1)[1], power)
+  }
+  battery.pluggedType = 0
+  await manager.refresh(true)
+  assert.equal(reports.at(-1)[1], 0)
+  battery.pluggedType = 1
+}
+Object.defineProperty(battery, 'healthStatus', { configurable: true, get() { throw Error('no sensor') } })
+await manager.refresh(true)
+assert.deepEqual(reports.at(-1), [48, 1, 1, 3, 1, 4, 1])
+assert.equal(values.get('macHostPower'), '48% · 已接电源')
+delete battery.healthStatus
+battery.healthStatus = health.GOOD
 battery.isBatteryPresent = false
 wifi.isWifiActive = () => false
 bluetooth = 0
@@ -76,6 +114,79 @@ for (route of [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 99, -1]) {
 }
 assert.equal(values.get('macHostWifi'), '未获取')
 const blocked = []
+wifi.isWifiActive = () => true
+wifi.ConnState = { CONNECTED: 4 }
+const connection = { connState: 4, rssi: -54, frequency: 5180, ssid: '测试 & Work' }
+const linked = () => { ++detailReads; return connection }
+wifi.getLinkedInfoSync = linked
+manager.setWifiSharing(true)
+await new Promise(resolve => setImmediate(resolve))
+assert.equal(values.get('macShareWifiName'), false)
+values.set('macHostWifiNetId', netId)
+await manager.refresh(true)
+assert.equal(detailReads, 0)
+assert.equal(reports.at(-1).length, 7)
+const enable = async () => {
+  manager.setWifiSharing(true)
+  await new Promise(resolve => setImmediate(resolve))
+}
+await enable()
+assert.deepEqual(reports.at(-1).slice(7), [-54, 5180, '测试 & Work'])
+assert(!Array.from(values.values()).some(v => String(v).includes(connection.ssid)))
+for (const name of ['<unknown ssid>', '***', 'a\nb', ' ', 'x'.repeat(33), '中'.repeat(11),
+  ' <private> ', '<REDACTED>', '<hidden ssid>', '* * *', '\u2067x', '\ud800', '0x']) {
+  connection.ssid = name
+  await manager.refresh(true)
+  assert.deepEqual(reports.at(-1).slice(7), [-54, 5180, ''])
+}
+connection.ssid = '中'.repeat(10) + 'OK'
+await manager.refresh(true)
+assert.equal(reports.at(-1)[9], connection.ssid)
+const short = () => {
+  assert.equal(values.get('macShareWifiName'), false)
+  assert.equal(reports.at(-1).length, 7)
+}
+connection.connState = 1
+await manager.refresh(true)
+short()
+connection.connState = 4
+// A changed default must fail closed before reading the name.
+const oldReads = detailReads
+netId++
+await enable()
+short()
+assert.equal(detailReads, oldReads)
+netId--
+for (const change of [() => { ++netId }, () => { iface = 'wlan1' }, () => { bearers = [1, 4] }]) {
+  wifi.getLinkedInfoSync = () => { change(); return connection }
+  await enable()
+  short()
+  netId = 11
+  iface = 'wlan0'
+  bearers = [1]
+}
+wifi.getLinkedInfoSync = () => { throw Error('unavailable') }
+await enable()
+short()
+wifi.getLinkedInfoSync = linked
+await enable()
+assert.equal(values.get('macShareWifiName'), true)
+// Closing the switch must immediately retract all details and reject
+// a delayed worker carrying the previously authorized name and signal.
+const pendingResult = Promise.withResolvers()
+const execute = taskpool.execute
+taskpool.execute = () => pendingResult.promise
+const old = manager.refresh(true)
+taskpool.execute = execute
+manager.setWifiSharing(false)
+short()
+assert.equal(reports.at(-1)[6], 1)
+pendingResult.resolve([55, 1, 1, 1, 1, 0, -54, 5180, 65])
+await old
+short()
+assert(!reports.some(r => r[9] === 'A'))
+manager.clearLinkDetails()
+assert.equal(reports.at(-1)[6], 0)
 taskpool.execute = () => new Promise(resolve => blocked.push(resolve))
 const count = reports.length
 const pending = manager.refresh(true)

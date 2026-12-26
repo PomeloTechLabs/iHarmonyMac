@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "mac_host_devices.h"
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -43,8 +44,9 @@ int prepare(Nodes& nodes) {
   return slot;
 }
 
-// Build a private dictionary per request. Charge percentages do not tell us
-// the design capacity, voltage, current, health, cycle count, or time left.
+// Build a private dictionary per request. A qualitative health reading
+// supplies neither capacity in mAh nor the measurements for powerd's
+// separate service recommendation.
 template<class Value, class Sample>
 Value properties(const Sample& s) {
   Value result;
@@ -72,7 +74,7 @@ Value properties(const Sample& s) {
   Value data;
   data.t = Value::kDict;
   data.dict.emplace_back("StateOfCharge", number(s.percent));
-  result.dict.reserve(13);
+  result.dict.reserve(14);
   result.dict.emplace_back("IOClass", text(service));
   result.dict.emplace_back("IOProviderClass", text("IOResources"));
   result.dict.emplace_back("IOMatchCategory", text(service));
@@ -86,6 +88,14 @@ Value properties(const Sample& s) {
     result.dict.emplace_back("ExternalChargeCapable", flag(charging));
   result.dict.emplace_back("IsCharging", flag(charging));
   result.dict.emplace_back("FullyCharged", flag(s.full));
+  // XNU IOPM.h defines BatteryHealth in the registry as kIOPMGoodValue
+  // (3) or kIOPMPoorValue (1). Strings belong to IOPS user-space output.
+  // Temporary temperature limits describe charging, not permanent failure.
+  using Health = mac_hardware::BatteryHealth;
+  if (s.health == Health::good || s.health == Health::dead)
+    result.dict.emplace_back("BatteryHealth", number(s.health == Health::good ? 3 : 1));
+  if (s.external && !s.full && !charging && (s.health == Health::hot || s.health == Health::cold))
+    result.dict.emplace_back("ChargeStatus", text(s.health == Health::hot ? "HighTemperature" : "LowTemperature"));
   // The critical-level bit is a discharge warning. Clear it on AC even
   // when the first charging sample still reports the old low percentage.
   result.dict.emplace_back("AtCriticalLevel", flag(!s.external && s.percent <= 1));
