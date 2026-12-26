@@ -1,0 +1,222 @@
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 560b234..b0adf72 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -864,6 +864,13 @@ pub(super) fn copy_in(copies: &[CopyUse]) {
+         let at = clock.now_mono();
+         // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
+         // would see those bytes as CPU writes made during the submission.
++        #[cfg(target_env = "ohos")]
++        if (u.reads == Ranges::All || u.writes == Ranges::All)
++            && let Some(bytes) = page_scan::whole(&u.copied, false)
++        {
++            tally.note(&u.copied, bytes, (&clock, at));
++            continue;
++        }
+         let chunks = u.reads.chunks(&u.writes, u.copied.len);
+         tally.note(
+             &u.copied,
+@@ -1078,9 +1085,16 @@ fn merge_back(copies: &[CopyUse], reset: bool) {
+                 skipped += 1;
+                 continue;
+             }
+-            Kind::Merges => u
+-                .copied
+-                .merge_back(u.writes.chunks(&Ranges::EMPTY, u.copied.len)),
++            Kind::Merges => {
++                #[cfg(target_env = "ohos")]
++                if u.writes == Ranges::All
++                    && let Some(bytes) = page_scan::whole(&u.copied, true)
++                {
++                    tally.note(&u.copied, bytes, (&clock, at));
++                    continue;
++                }
++                u.copied.merge_back(u.writes.chunks(&Ranges::EMPTY, u.copied.len))
++            }
+             Kind::Drops => continue,
+             Kind::Unchanging { .. } => (u.copied.copy_whole(), u.copied.len.to_u64()),
+         };
+@@ -1390,12 +1404,15 @@ impl Copied {
+             Kind::Drops => return self.copy_drops(chunks, writes),
+             Kind::Unchanging { .. } => return (0, 0),
+         }
+-        let mut base = self.base.lock();
++        self.upload_pages(&mut self.base.lock(), chunks.flatten())
++    }
++
++    fn upload_pages(&self, base: &mut Baseline, pages: impl Iterator<Item = usize>) -> (u64, u64) {
+         let mut now = [0_u64; WORDS];
+         let mut written = 0;
+         let mut scanned = 0;
+         let mut matches = 0;
+-        for chunk in chunks.flatten() {
++        for chunk in pages {
+             scanned += CHUNK.to_u64();
+             let at = chunk * CHUNK;
+             // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
+@@ -1448,7 +1465,6 @@ impl Copied {
+                 }
+             }
+         }
+-        drop(base);
+         if matches != 0 {
+             UNIFORM_MATCHES.fetch_add(matches, Ordering::Relaxed);
+         }
+@@ -1505,12 +1521,15 @@ impl Copied {
+     /// Writes into the pages the bytes of the copy that differ from the base where the pages'
+     /// still are the base's, and the base takes the copy's: the bytes written.
+     fn merge_back(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
+-        let mut base = self.base.lock();
++        self.merge_pages(&mut self.base.lock(), chunks.flatten())
++    }
++
++    fn merge_pages(&self, base: &mut Baseline, pages: impl Iterator<Item = usize>) -> (u64, u64) {
+         let (mut gpu, mut cpu) = ([0_u64; WORDS], [0_u64; WORDS]);
+         let mut written = 0;
+         let mut scanned = 0;
+         let mut matches = 0;
+-        for chunk in chunks.flatten() {
++        for chunk in pages {
+             scanned += CHUNK.to_u64();
+             let at = chunk * CHUNK;
+             // SAFETY: the chunk lies in the copy's first bytes, the length of the pages.
+@@ -1567,7 +1586,6 @@ impl Copied {
+                 }
+             }
+         }
+-        drop(base);
+         if matches != 0 {
+             UNIFORM_MATCHES.fetch_add(matches, Ordering::Relaxed);
+         }
+@@ -1591,6 +1609,131 @@ impl Copied {
+     }
+ }
+ 
++/// A single process-wide reader for large whole-block syncs. The owner keeps
++/// the original base lock until the scan *and* ordered stores have finished.
++/// No worker submits commands, updates a baseline or writes either mapping.
++#[cfg(target_env = "ohos")]
++mod page_scan {
++    use super::*;
++    use std::sync::{OnceLock, mpsc};
++
++    const MIN_BYTES: usize = 2 * 1024 * 1024;
++
++    #[derive(Default)]
++    struct Scan {
++        changed: Vec<usize>,
++        uniform: usize,
++    }
++
++    struct Job {
++        copied: Arc<Copied>,
++        base: Arc<Baseline>,
++        back: bool,
++        // Last field: even if the reader exits, it drops both references
++        // before disconnecting the reply channel.
++        reply: mpsc::SyncSender<Option<Scan>>,
++    }
++
++    fn scan(copied: &Copied, base: &Baseline, back: bool, span: Range<usize>) -> Option<Scan> {
++        let mut result = Scan::default();
++        result.changed.try_reserve_exact(span.len()).ok()?;
++        let ptr = if back { copied.copy } else { copied.home };
++        for i in span {
++            // SAFETY: both mappings live through copied's Arc. Only the
++            // holder of the base lock starts a scan and the span is bounded
++            // by the baseline's page count. Use the same unaligned reads
++            // as serial sync; never form a Rust slice of externally owned bytes.
++            let equal = unsafe {
++                let from = ptr.as_ptr().add(i * CHUNK);
++                match &base.pages[i] {
++                    BasePage::Uniform(word) => {
++                        let yes = matches_fill(from, *word);
++                        result.uniform += usize::from(yes);
++                        yes
++                    }
++                    BasePage::Full(page) => page_matches(from, page),
++                }
++            };
++            if !equal {
++                result.changed.push(i);
++            }
++        }
++        Some(result)
++    }
++
++    fn reader() -> Option<&'static mpsc::SyncSender<Job>> {
++        static READER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
++        READER.get_or_init(|| {
++            if std::env::var_os("MINE_PANEL_PAR_SCAN").as_deref() == Some(std::ffi::OsStr::new("0"))
++                || std::env::var_os("MINE_PANEL_SNAPSHOT_ALL").is_some()
++            {
++                return None;
++            }
++            // No queued jobs. If the reader is busy or unavailable, use the
++            // ordinary loop rather than waiting behind an unrelated queue.
++            let (tx, rx) = mpsc::sync_channel::<Job>(0);
++            std::thread::Builder::new().name("rvg-page-scan".into()).spawn(move || {
++                while let Ok(job) = rx.recv() {
++                    let n = job.base.pages.len();
++                    let result = scan(&job.copied, &job.base, job.back, n / 2..n);
++                    drop(job.base);
++                    drop(job.copied);
++                    let _ = job.reply.send(result);
++                }
++            }).ok()?;
++            Some(tx)
++        }).as_ref()
++    }
++
++    /// Called only for Ranges::All. Partial blits, reset skips, dropped
++    /// writes and unchanging imports stay entirely on the original path.
++    pub(super) fn whole(copied: &Arc<Copied>, back: bool) -> Option<(u64, u64)> {
++        if copied.len < MIN_BYTES || copied.kind != Kind::Merges {
++            return None;
++        }
++        let tx = reader()?;
++        let mut locked = copied.base.lock();
++        let n = locked.pages.len();
++        if n.checked_mul(CHUNK) != Some(copied.len) {
++            return None;
++        }
++        let base = Arc::new(std::mem::replace(&mut *locked, Baseline::empty()));
++        let (reply, done) = mpsc::sync_channel(1);
++        let sent = tx.try_send(Job {
++            copied: Arc::clone(copied),
++            base: Arc::clone(&base),
++            back,
++            reply,
++        }).is_ok();
++        let results = if sent {
++            let first = scan(copied, &base, back, 0..n / 2);
++            let second = done.recv().ok().flatten();
++            first.zip(second)
++        } else {
++            None
++        };
++        // The worker has dropped its reference before replying. On a
++        // failed send the unsent job has already been dropped here.
++        *locked = Arc::try_unwrap(base).unwrap_or_else(|_| unreachable!("reader released its baseline"));
++        let (a, b) = results?;
++        static HIT: std::sync::Once = std::sync::Once::new();
++        HIT.call_once(|| log::info!("parallel page scan: {} bytes, merge_back={}", copied.len, back));
++        let matches = a.uniform + b.uniform;
++        if matches != 0 {
++            UNIFORM_MATCHES.fetch_add(matches, Ordering::Relaxed);
++        }
++        // Always re-read a dirty page through the original snapshot and
++        // conflict rules. Count every page inspected, including clean pages.
++        let dirty = a.changed.into_iter().chain(b.changed);
++        let (written, _) = if back {
++            copied.merge_pages(&mut locked, dirty)
++        } else {
++            copied.upload_pages(&mut locked, dirty)
++        };
++        Some((written, copied.len.to_u64()))
++    }
++}
++
+ /// The chunk at `from` read into `into` with a raw copy, as memory others write at any time is
+ /// read.
+ ///

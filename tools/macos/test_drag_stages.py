@@ -1,6 +1,6 @@
 import unittest
 
-from drag_stages import analyze, writer_report
+from drag_stages import analyze, measured_report, writer_report
 
 
 def sample(swap, serial, start, *, down=85, pre=1):
@@ -40,6 +40,22 @@ class TestDragStages(unittest.TestCase):
         self.assertEqual(result["ms"]["pre"]["mean"], -2)
         self.assertIsNone(result["cpu_ms_per_swap"])
         self.assertIsNone(result["ms"]["pre_cpu"])
+
+    def test_measured_window(self):
+        stamp = "12-26 10:00:"
+        rows = [stamp + "11.000 " + s for s in (gesture(), sample(1, 9, 100), sample(2, 10, 120))]
+        rows.append(stamp + "00.000 " + gesture(60))
+        head = stamp + "12.000 summary at 1234.500 trace 99 over 10.0 s: "
+        rows += [head + "presents: 4 answered"] * 2
+        rows += [head + "rt copied: writable commits 8 bytes 1073741824 sync 6.000 ms"]
+        rows += [rows[-1].replace("trace 99", "trace 100")]
+        rows += [rows[-1].replace("12.000", "10.500").replace("trace 100", "trace 101")]
+        result = measured_report(rows, stamp + "01.000", stamp + "13.000", 1)
+        sync = result["writable_sync"]
+        self.assertEqual((sync["periods"], sync["unmatched"], sync["answers"]), (1, 1, 4))
+        self.assertEqual((sync["ms_per_answer"], sync["ms_per_gib"]), (1.5, 6))
+        result = measured_report(rows, stamp + "10.000", stamp + "13.000", 1)
+        self.assertIsNone(result["writable_sync"]["ms_per_answer"])
 
     def test_writer_selection_and_duplicates(self):
         line = ("12-26 09:07:33.000 a present shown late, its last writer to finish, "

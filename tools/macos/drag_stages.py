@@ -1,6 +1,7 @@
 """Summarize HSM drag diagnostics. All frame times are host-side, before display."""
 import argparse
 from collections import Counter, defaultdict
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
@@ -117,6 +118,56 @@ def analyze(lines, warmups=0, expected=None):
     return report
 
 
+SUMMARY = re.compile(
+    r"summary at (\d+\.\d+) trace (\d+) over (\d+\.\d+) s: "
+    r"(?:presents: (\d+) answered|rt copied: writable commits (\d+) bytes (\d+) sync (\d+\.\d+) ms)")
+
+
+def measured_report(lines, start, end, expected=None):
+    """Use one marked drag interval. Pair summaries by device trace, never by line order."""
+    def timestamp(value):
+        return datetime.strptime("2000-" + value, "%Y-%m-%d %H:%M:%S.%f")
+
+    lower = timestamp(start)
+    upper = timestamp(end)
+    if lower >= upper:
+        raise ValueError("Use ordered HiLog timestamps from one year")
+    summaries = defaultdict(dict)
+    drags = []
+    for line in lines:
+        if not start <= line[:18] <= end:
+            continue
+        if "macOS drag " in line:
+            drags.append(line)
+            continue
+        m = SUMMARY.search(line)
+        if not m:
+            continue
+        # Summary periods are rounded to 0.1 s. Discard periods touching
+        # either boundary, allowing 50 ms for rounding and log delivery.
+        period = float(m[3])
+        when = timestamp(line[:18])
+        guard = timedelta(milliseconds=50)
+        if period <= 0 or when - timedelta(seconds=period) - guard < lower or when + guard > upper:
+            continue
+        row = summaries[(m[1], m[2], period)]
+        if m[4]:
+            row["answers"] = int(m[4])
+        else:
+            row.update(commits=int(m[5]), scanned=int(m[6]), sync_ms=float(m[7]))
+    report = analyze(drags, expected=expected)
+    paired = [s for s in summaries.values() if "answers" in s and "sync_ms" in s]
+    answers = sum(s["answers"] for s in paired)
+    total_ms = sum(s["sync_ms"] for s in paired)
+    scanned = sum(s["scanned"] for s in paired)
+    report["writable_sync"] = dict(
+        periods=len(paired), unmatched=len(summaries) - len(paired), answers=answers,
+        commits=sum(s["commits"] for s in paired), scanned_bytes=scanned, ms=round(total_ms, 3),
+        ms_per_answer=round(total_ms / answers, 4) if answers else None,
+        ms_per_gib=round(total_ms * (1 << 30) / scanned, 3) if scanned else None)
+    return report
+
+
 def writer_report(lines, start, end):
     """Analyze late-show records separately from the gesture series."""
     if not start < end:
@@ -167,13 +218,20 @@ if __name__ == "__main__":
     parser.add_argument("logs", type=Path, nargs="+")
     parser.add_argument("--warmups", type=int, default=0)
     parser.add_argument("--expected", type=int, help="Measured gestures after warmups")
-    parser.add_argument("--writer-window", nargs=2, metavar=("START", "END"),
-                        help="Instead analyze late shows between 'MM-DD HH:MM:SS.mmm' timestamps")
+    interval = parser.add_mutually_exclusive_group()
+    interval.add_argument("--measured-window", nargs=2, metavar=("START", "END"),
+                          help="Use only measured gestures and complete summaries between HiLog timestamps")
+    interval.add_argument("--writer-window", nargs=2, metavar=("START", "END"),
+                          help="Instead analyze late shows between 'MM-DD HH:MM:SS.mmm' timestamps")
     args = parser.parse_args()
+    if args.measured_window and args.warmups:
+        parser.error("Exclude warmups when selecting --measured-window")
     result = {}
     for path in args.logs:
         with path.open(encoding="utf-8", errors="replace") as stream:
-            if args.writer_window:
+            if args.measured_window:
+                result[str(path)] = measured_report(stream, *args.measured_window, args.expected)
+            elif args.writer_window:
                 result[str(path)] = writer_report(stream, *args.writer_window)
             else:
                 result[str(path)] = analyze(stream, args.warmups, args.expected)

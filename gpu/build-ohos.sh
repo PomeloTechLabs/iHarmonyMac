@@ -258,6 +258,26 @@ apply_stack metal2vulkan metal2vulkan-ohos-vertex-half \
   metal2vulkan-ohos-static-stencil-fix metal2vulkan-ohos-dynamic-dedup
 apply_once reims-vgpu reims-ohos-vertex-half
 apply_once reims-vgpu reims-ohos-x90-perf
+# Keep the experimental worker out of the ordinary library, including
+# on incremental builds following an interrupted experiment.
+page_scan_patch="$patches/reims-ohos-par-scan.patch"
+page_scan_unpatch() (
+  cd "$base/reims-vgpu"
+  git apply --no-index --reverse "$page_scan_patch"
+)
+if [[ ${1:-} == --test-page-scan ]]; then
+  output=libreims_vgpu-page-scan.so
+  apply_once reims-vgpu reims-ohos-par-scan
+  trap page_scan_unpatch EXIT
+  python3 -B "$root/tools/macos/check_reims_page_scan.py" "$base/reims-vgpu" --check-ohos
+elif (cd "$base/reims-vgpu" && git apply --no-index --reverse --check "$page_scan_patch" 2>/dev/null); then
+  page_scan_unpatch
+fi
+if [[ ${1:-} != --test-page-scan ]] &&
+   grep -q 'MINE_PANEL_PAR_SCAN' "$base/reims-vgpu/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs"; then
+  echo 'Unrecognized experimental page scan overlay. Check the prepared reims-vgpu tree.' >&2
+  exit 1
+fi
 cp "$patches/metal2vulkan-ohos-vertex-half.rs" "$runtime/src/ohos_vertex_half.rs"
 if [[ ${1:-} == --test-x90 || ${1:-} == --test-x90-noopt ]]; then
   apply_once metal2vulkan metal2vulkan-ohos-x90-trial
