@@ -6,7 +6,6 @@
 #include <cstring>
 #include <net/if.h>
 #include <string_view>
-#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 
@@ -55,7 +54,7 @@ constexpr bool associated(const mac_hardware::Sample& s, unsigned adapter, unsig
 
 enum : int32_t { ssid = 1, channel = 4, capabilities = 12, state = 13, op_mode = 15,
                  rssi = 16, power = 19, associate_result = 21,
-                 driver_version = 43, virtual_if_role = 96, current_network = 103 };
+                 driver_version = 43, link_changed_data = 80, virtual_if_role = 96, current_network = 103 };
 constexpr bool scalar(int32_t type) {
   return type == state || type == op_mode || type == associate_result || type == virtual_if_role;
 }
@@ -71,7 +70,7 @@ constexpr bool writes_request(int32_t type) {
 constexpr unsigned query_slot(int32_t type) {
   constexpr int32_t types[] = {
     ssid, 2, channel, 8, 9, 11, capabilities, state, 14, op_mode, rssi, 17, power, associate_result,
-    27, 28, 39, driver_version, 44, 50, 51, 57, 80, virtual_if_role, 97, current_network, 106, 207,
+    27, 28, 39, driver_version, 44, 50, 51, 57, link_changed_data, virtual_if_role, 97, current_network, 106, 207,
   };
   constexpr unsigned count = sizeof types / sizeof *types;
   static_assert(count + 1 + 3 <= 32);
@@ -101,14 +100,16 @@ constexpr Channel primary_channel(unsigned mhz) {
   return {};
 }
 
-inline bool visible_ssid(const mac_hardware::WifiInfo& info) {
-  if (!info.length || info.length > sizeof info.ssid) return false;
-  std::string_view name(info.ssid, info.length);
-  if (name.find('\0') != name.npos || name.find_first_not_of("* ") == name.npos) return false;
-  for (const char* hidden : {"<unknown ssid>", "unknown ssid", "<unknown>", "<hidden>", "<redacted>", "<private>", "0x"})
-    if (name.size() == strlen(hidden) && !strncasecmp(name.data(), hidden, name.size())) return false;
-  return true;
-}
+// iDroid's LINK_CHANGED_EVENT_DATA (80) and the LINK_CHANGED notification
+// share the 32-byte payload used by airportd. Leave SNR, noise and reasons
+// unset. The host measures only the primary radio's RSSI.
+struct LinkChangedData {
+  uint32_t down;
+  int32_t rssi;
+  uint32_t reserved[2], involuntary, reason, subreason, tail;
+};
+static_assert(sizeof(LinkChangedData) == 32 && __builtin_offsetof(LinkChangedData, rssi) == 4 &&
+              __builtin_offsetof(LinkChangedData, involuntary) == 16);
 
 // Check the live interface too. A cached report may race with a handover.
 inline int interface_flags(int fd, const char* name, unsigned& flags) {
@@ -132,7 +133,8 @@ int query(Request& req, mac_hardware::Sample sample, Flags flags_for, Copy copy,
   // CURRENT_NETWORK requires a full scan record. macOS always publishes
   // its beacon interval (+24), capabilities (+26) and BSSID (+28). Zero
   // denotes actual values, not omitted fields. Expose only separate GETs.
-  const bool details = req.type == ssid || req.type == channel || req.type == rssi;
+  const bool details = req.type == ssid || req.type == channel || req.type == rssi ||
+                       req.type == link_changed_data;
   if (details && (!path || strcmp(path, "/usr/libexec/airportd"))) return ENOTSUP;
   if (!current || (!details && req.type != capabilities && req.type != power &&
                    req.type != driver_version && !scalar(req.type))) return ENOTSUP;
@@ -165,7 +167,7 @@ int query(Request& req, mac_hardware::Sample sample, Flags flags_for, Copy copy,
     if (sample.wifi != 1 || !linked) return ENOTSUP;
     const auto info = mac_hardware::read_wifi(current);
     if (req.type == ssid) {
-      if (!visible_ssid(info)) return ENOTSUP;
+      if (!info.length) return ENOTSUP;
       if (req.length < info.length) return EINVAL;
       if (!copy(req.data, info.ssid, info.length)) return EFAULT;
       req.length = info.length;
@@ -178,6 +180,12 @@ int query(Request& req, mac_hardware::Sample sample, Flags flags_for, Copy copy,
       return copy(req.data, &result, sizeof result) ? 0 : EFAULT;
     }
     if (!info.rssi) return ENOTSUP;
+    if (req.type == link_changed_data) {
+      LinkChangedData data{};
+      data.rssi = info.rssi;
+      if (req.length < sizeof data) return EINVAL;
+      return copy(req.data, &data, sizeof data) ? 0 : EFAULT;
+    }
     // macOS Apple80211 reads the sole radio's dBm sample at byte 12.
     // There is no host measurement for any extension channel.
     const int32_t signal[13] = {1, 1, 0, info.rssi, 0, 0, 0, info.rssi};

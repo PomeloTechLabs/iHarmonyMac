@@ -23,12 +23,10 @@ struct PowerEvent { Header header; char name[16]; };
 // No identity, beacon, guessed noise floor, security or disconnect reason.
 struct WirelessEvent {
   PowerEvent interface;
-  uint32_t down;
-  int32_t rssi;
-  uint32_t reserved[2], involuntary, reason, subreason, tail;
+  LinkChangedData data;
 };
 static_assert(sizeof(Filter) == 12 && sizeof(LinkEvent) == 48 && sizeof(PowerEvent) == 40);
-static_assert(sizeof(WirelessEvent) == 72 && __builtin_offsetof(WirelessEvent, involuntary) == 56);
+static_assert(sizeof(WirelessEvent) == 72 && __builtin_offsetof(WirelessEvent, data) == 40);
 
 // A switch to Ethernet/VPN does not establish a loss of Wi-Fi. Remember
 // the previous station until a positive replacement or a confirmed power-off.
@@ -100,13 +98,14 @@ struct LinkEvents {
     unsigned refs;
     bool configured;
     Filter filter;
-    bool wireless{}, refresh{};
+    bool wireless{};
     unsigned reported{}, pending_down{};
+    uint64_t generation{};
     void subscribe(Filter next, bool airport) {
       wireless = airport && next.matches(6, 1);
       if (!wireless) {
         reported = pending_down = 0;
-        refresh = false;
+        generation = 0;
       }
       filter = next;
       configured = true;
@@ -191,19 +190,16 @@ struct LinkEvents {
     WirelessEvent event{};
     unsigned prepared = 0;
     unsigned delivered = 0;
-    auto send_link = [&](Socket& s, unsigned unit, bool lost) {
+    auto send_link = [&](Socket& s, unsigned unit, bool lost, int32_t signal) {
       if (!s.owns_writer()) return false;
-      if (unit != prepared || event.down != unsigned(lost)) {
+      if (unit != prepared || event.data.down != unsigned(lost)) {
         event = {};
-        if (!lost) {
-          event.rssi = mac_hardware::read_wifi(unit).rssi;
-          if (!event.rssi) return false;
-        }
         event.interface = LinkState::identity(unit);
         event.interface.header.size = sizeof event;
         event.interface.header.code = 4;
         event.interface.header.id = ++serial;
-        event.down = lost;
+        event.data.down = lost;
+        event.data.rssi = signal;
         prepared = unit;
       }
       if (send(s.writer, &event, sizeof event, MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof event)
@@ -213,22 +209,28 @@ struct LinkEvents {
     };
     // Finish departures before assigning the arrival ID. A reused socket
     // slot may precede the older subscriber that observed the former link.
+    bool subscribed = false;
     for (auto& s : slots) {
       if (!s.refs || !s.wireless) continue;
-      // A new connection can reuse wlan0 without a physical down event.
-      // Revoking consent removes its details, not its carrier. Recheck
-      // once after the user authorizes a fresh sample on this interface.
-      if (s.reported && !mac_hardware::read_wifi(s.reported).rssi) s.refresh = true;
+      subscribed = true;
       if (carrier.down && carrier.down == s.reported) s.pending_down = carrier.down;
       if (carrier.up == s.pending_down) s.pending_down = 0;
-      if (s.pending_down && send_link(s, s.pending_down, true))
+      if (s.pending_down && send_link(s, s.pending_down, true, 0))
         s.reported = s.pending_down = 0;
     }
-    if (carrier.up) for (auto& s : slots) {
-      if (s.refs && s.wireless && !s.pending_down && (carrier.up != s.reported || s.refresh) &&
-          send_link(s, carrier.up, false)) {
+    if (!subscribed || !carrier.up) return delivered;
+    // The same interface may have been reauthorized between two polls.
+    // Read the generation and signal together, and acknowledge a generation
+    // per socket only after delivery. Never queue a private sample for retry.
+    uint64_t generation;
+    const auto signal = mac_hardware::read_wifi(carrier.up, &generation).rssi;
+    if (!signal) return delivered;
+    for (auto& s : slots) {
+      if (s.refs && s.wireless && !s.pending_down &&
+          (carrier.up != s.reported || generation != s.generation) &&
+          send_link(s, carrier.up, false, signal)) {
         s.reported = carrier.up;
-        s.refresh = false;
+        s.generation = generation;
       }
     }
     return delivered;

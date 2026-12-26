@@ -298,14 +298,14 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   empty(wifi);
   const mac_hardware::Sample online{-1,false,false,false,1,-1,1,0,269};
   host.publish(online, {4, "test", -61, 5180});
-  auto wireless = [&](int fd, bool down, const char* expected = "wifi12") {
+  auto wireless = [&](int fd, bool down, const char* expected = "wifi12", int signal = -61) {
     WirelessEvent e{};
     assert(recv(fd, &e, sizeof e, MSG_TRUNC) == sizeof e);
     auto& h = e.interface.header;
     assert(h.size == 72 && h.vendor == 1 && h.group == 6 && h.subclass == 1 && h.code == 4);
-    assert(!strcmp(e.interface.name, expected) && e.down == unsigned(down));
-    assert(e.rssi == (down ? 0 : -61) && !e.reserved[0] && !e.reserved[1]);
-    assert(!e.involuntary && !e.reason && !e.subreason && !e.tail);
+    assert(!strcmp(e.interface.name, expected) && e.data.down == unsigned(down));
+    assert(e.data.rssi == (down ? 0 : signal) && !e.data.reserved[0] && !e.data.reserved[1]);
+    assert(!e.data.involuntary && !e.data.reason && !e.data.subreason && !e.data.tail);
     return h.id;
   };
   poll();
@@ -321,6 +321,62 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   empty(initial);
   poll();
   empty(later);
+  // Two subscriptions to the same carrier may never see a short packet
+  // between grants, either due to the poll interval or packet coalescing.
+  auto both = [&] {
+    poll();
+    assert(wireless(wifi, false) == wireless(later, false));
+    poll();
+    empty(wifi);
+    empty(later);
+    empty(initial);
+  };
+  host.publish(online);
+  host.publish(online, {4, "test", -61, 5180});
+  both();
+  host.publish(online);
+  mac_hardware::drain(); // launcher sees revocation before airportd polls
+  host.publish(online, {4, "test", -61, 5180});
+  both();
+  host.publish(online, {4, "next", -61, 5180});
+  both();
+  host.publish(online, {0, {}, -61, 5180});
+  both();
+  host.publish(online, {4, "test", -61, 5180});
+  both();
+  host.publish(online, {4, "test", -73, 5180});
+  poll();
+  empty(wifi);
+  empty(later);
+
+  // Fill one real datagram queue. Only the blocked subscriber should
+  // retry, using the latest authorized signal at the time of retry.
+  auto block = [&] {
+    const int out = link_events.lookup(wifi)->writer;
+    unsigned count = 0;
+    while (send(out, "x", 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1) ++count;
+    assert(count && errno == EAGAIN);
+    return count;
+  };
+  auto unblock = [&](unsigned count) {
+    char marker;
+    while (count--) assert(recv(wifi, &marker, 1, MSG_TRUNC) == 1 && marker == 'x');
+    empty(wifi);
+  };
+  auto queued = block();
+  host.publish(online, {4, "next", -61, 5180});
+  poll();
+  wireless(later, false);
+  unblock(queued);
+  host.publish(online, {4, "next", -64, 5180});
+  poll();
+  wireless(wifi, false, "wifi12", -64);
+  empty(later);
+  queued = block();
+  host.publish(online, {4, "test", -61, 5180});
+  poll();
+  wireless(later, false);
+  unblock(queued);
   host.publish(online); // stop sharing, still physically connected
   poll();
   empty(initial);

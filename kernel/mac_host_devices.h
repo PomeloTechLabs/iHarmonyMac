@@ -6,6 +6,8 @@
 #include <ctime>
 #include <new>
 #include <cerrno>
+#include <string_view>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -97,12 +99,23 @@ inline Sample read() {
   return decode(snapshot, now());
 }
 
+inline bool visible_ssid(const WifiInfo& info) {
+  if (!info.length || info.length > sizeof info.ssid) return false;
+  std::string_view name(info.ssid, info.length);
+  if (name.find('\0') != name.npos || name.find_first_not_of("* ") == name.npos) return false;
+  for (const char* hidden : {"<unknown ssid>", "unknown ssid", "<unknown>", "<hidden>", "<redacted>", "<private>", "0x"})
+    if (name.size() == strlen(hidden) && !strncasecmp(name.data(), hidden, name.size())) return false;
+  return true;
+}
+
 inline WifiInfo wifi_fields(const Sample& s, const WifiInfo& info) {
   if (s.wifi != 1 || s.transport != 1 || !s.wifi_unit || s.wifi_unit > 512 ||
       info.length > sizeof info.ssid) return {};
   WifiInfo result{};
-  result.length = info.length;
-  memcpy(result.ssid, info.ssid, info.length);
+  if (visible_ssid(info)) {
+    result.length = info.length;
+    memcpy(result.ssid, info.ssid, info.length);
+  }
   if (info.rssi < 0 && info.rssi >= -126) result.rssi = info.rssi;
   const auto f = info.frequency;
   if ((f >= 2400 && f <= 2500) || (f >= 4900 && f <= 7125)) result.frequency = f;
@@ -113,11 +126,28 @@ inline WifiInfo wifi_fields(const Sample& s, const WifiInfo& info) {
 // race-free; a reader observing a handover returns no details. The original
 // status word stays first and can still be read with a single load.
 struct DevicePage {
-  Word sample{}, revision{}, fields[5]{};
-  void publish(uint64_t word, const WifiInfo& info) {
+  Word sample{}, revision{}, fields[5]{}, wifi_generation{};
+  WifiInfo load_fields() const {
+    uint64_t data[5];
+    for (unsigned i = 0; i < 5; ++i) data[i] = fields[i].load();
+    WifiInfo result{};
+    memcpy(&result, data, sizeof result);
+    return result;
+  }
+  void publish(uint64_t word, const WifiInfo& info, bool interrupted = false) {
+    const auto stamp = now();
+    const auto current = decode(word, stamp);
+    const auto next = wifi_fields(current, info);
+    // Compare against the one existing reading before replacing it. Only a
+    // counter survives a change of name, visibility or sharing session.
+    const auto previous = load_fields();
+    const bool changed = next.rssi && (interrupted || !previous.rssi ||
+        decode(sample.load(), stamp).wifi_unit != current.wifi_unit ||
+        previous.length != next.length || memcmp(previous.ssid, next.ssid, next.length));
     uint64_t data[5]{};
-    memcpy(data, &info, sizeof info);
+    memcpy(data, &next, sizeof next);
     revision.fetch_add(1);
+    if (changed) wifi_generation.fetch_add(1);
     sample.store(word);
     for (unsigned i = 0; i < 5; ++i) fields[i].store(data[i]);
     revision.fetch_add(1);
@@ -125,19 +155,19 @@ struct DevicePage {
 };
 inline DevicePage* devices = nullptr;
 
-inline WifiInfo read_wifi(unsigned expected_unit = 0) {
+inline WifiInfo read_wifi(unsigned expected_unit = 0, uint64_t* generation = nullptr) {
+  if (generation) *generation = 0;
   if (!source || !devices || source != &devices->sample) return {};
   const auto before = devices->revision.load();
   if (before & 1) return {};
   const auto word = source->load();
-  uint64_t data[5];
-  for (unsigned i = 0; i < 5; ++i) data[i] = devices->fields[i].load();
+  const auto info = devices->load_fields();
+  const auto epoch = generation ? devices->wifi_generation.load() : 0;
   if (devices->revision.load() != before) return {};
   const Sample sample = decode(word, now());
-  if (expected_unit && expected_unit != sample.wifi_unit) return {};
-  WifiInfo result{};
-  memcpy(&result, data, sizeof result);
-  return wifi_fields(sample, result);
+  if (!sample.wifi_unit || (expected_unit && expected_unit != sample.wifi_unit)) return {};
+  if (generation && info.rssi) *generation = epoch;
+  return info;
 }
 
 struct DevicePacket {
@@ -188,6 +218,7 @@ public:
 inline void drain() {
   if (!source || !devices || input < 0) return;
   DevicePacket latest{};
+  bool interrupted = false;
   unsigned n = 0;
   for (; n < 16; ++n) {
     DevicePacket packet{};
@@ -198,6 +229,9 @@ inline void drain() {
       break;
     }
     latest = size == sizeof packet.word || size == report_size ? packet : DevicePacket{};
+    // A short revocation and a new authorized reading can arrive in the
+    // same batch, even with an identical network name and radio.
+    if (!latest.wifi.rssi) interrupted = true;
     if (size <= 0) break;
   }
   if (n == 16) {
@@ -205,7 +239,7 @@ inline void drain() {
     if (recv(input, &b, 1, MSG_DONTWAIT | MSG_PEEK) >= 0 ||
         (errno != EAGAIN && errno != EWOULDBLOCK)) latest.wifi = {};
   }
-  devices->publish(latest.word, wifi_fields(decode(latest.word, now()), latest.wifi));
+  devices->publish(latest.word, latest.wifi, interrupted);
 }
 
 inline void after_fork() {

@@ -4,6 +4,7 @@
 #include <cassert>
 #include <fcntl.h>
 #include <sys/wait.h>
+#include <thread>
 
 using namespace idroid;
 using namespace mac_hardware;
@@ -199,9 +200,58 @@ static void wifi_status() {
   close(fd);
 }
 
+static void wifi_generations() {
+  DevicePage page{};
+  source = &page.sample;
+  devices = &page;
+  const Sample s{64, false, false, false, 1, 0, 1, 1, 1};
+  const auto word = encode(s, now());
+  const WifiInfo a{4, "test", -61, 5180}, b{4, "next", -59, 2412};
+  page.publish(word, a);
+  uint64_t generation;
+  assert(read_wifi(1, &generation).rssi == -61 && generation == 1);
+  assert(!read_wifi(2, &generation).rssi && !generation);
+  page.publish(word, {4, "testignored", -55, 2412});
+  assert(read_wifi(1, &generation).rssi == -55 && generation == 1);
+  // Overlapping reads must never pair a new generation with an old name or
+  // signal. The first and all subsequent odd generations carry "test".
+  page.publish(word, a);
+  std::thread writer([&] {
+    for (int i = 0; i < 10000; ++i) {
+      page.publish(word, b);
+      page.publish(word, a);
+    }
+  });
+  for (int i = 0; i < 10000; ++i) {
+    const auto info = read_wifi(1, &generation);
+    if (!generation) assert(!info.rssi && !info.length);
+    else {
+      const auto& expected = generation % 2 ? a : b;
+      assert(!memcmp(&info, &expected, sizeof info));
+    }
+  }
+  writer.join();
+  assert(read_wifi(1, &generation).rssi == -61 && generation == 20001);
+  page.publish(word, {4, "****", -61, 5180});
+  assert(!read_wifi(1, &generation).length && generation == 20002);
+  page.publish(word, {9, "<private>", -60, 5180});
+  assert(!read_wifi(1, &generation).length && generation == 20002);
+  page.publish(word, {});
+  assert(!read_wifi(1, &generation).rssi && generation == 0);
+  page.publish(word, a);
+  assert(read_wifi(1, &generation).rssi == -61 && generation == 20003);
+  page.sample.store(encode(s, now() - 31));
+  assert(!read_wifi(1, &generation).rssi && generation == 0);
+  page.publish(word, a);
+  assert(read_wifi(1, &generation).rssi == -61 && generation == 20004);
+  source = nullptr;
+  devices = nullptr;
+}
+
 static void wifi_details() {
   using namespace mac_wifi;
   static_assert(writes_request(ssid) && !writes_request(channel) && !writes_request(rssi));
+  static_assert(link_changed_data == 80 && !writes_request(link_changed_data));
   static_assert(primary_channel(2412).number == 1 && primary_channel(2484).number == 14);
   static_assert(primary_channel(2472).flags == 8 && primary_channel(5180).number == 36);
   static_assert(primary_channel(5745).number == 149 && primary_channel(5885).number == 177);
@@ -271,6 +321,21 @@ static void wifi_details() {
   req.length = 52;
   assert(!run() && size == 52 && data[0] == 1 && data[1] == 1 && data[2] == 0 &&
          data[3] == -61 && data[7] == -61 && data[13] == 0x7f7f7f7f);
+  req.type = link_changed_data;
+  req.length = 31;
+  assert(run() == EINVAL && !size);
+  req.length = 32;
+  req.data = 0;
+  assert(run() == EFAULT && !size);
+  req.data = 0x1000;
+  const int32_t link[8] = {0, -61};
+  assert(!run() && size == sizeof link && !memcmp(data, link, sizeof link) &&
+         data[8] == 0x7f7f7f7f);
+  info = {4, "test", 0, 5180};
+  publish();
+  assert(run() == ENOTSUP && !size);
+  info.rssi = -61;
+  publish();
   req.type = channel;
   req.length = 15;
   assert(run() == EINVAL && !size);
@@ -278,7 +343,7 @@ static void wifi_details() {
   assert(!run() && size == 16 && data[0] == 1 && data[1] == 1 &&
          data[2] == 36 && data[3] == 0x10 && data[4] == 0x7f7f7f7f);
   req.length = 52;
-  for (auto type : {ssid, rssi, channel}) {
+  for (auto type : {ssid, rssi, channel, link_changed_data}) {
     req.type = type;
     assert(run(nullptr) == ENOTSUP && !size);
     assert(run("/usr/libexec/configd") == ENOTSUP && !size);
@@ -309,5 +374,6 @@ static void wifi_details() {
 int main() {
   shared_device_status();
   wifi_status();
+  wifi_generations();
   wifi_details();
 }
