@@ -1,0 +1,461 @@
+{
+  "date": "2026-12-26",
+  "base": "894d6f156f760a56d27b02f92dbeb3520876012c",
+  "device": "HUAWEI MateBook Pro S",
+  "sdk": 26,
+  "version": "1.0.6",
+  "testOnlyNcpSha256": "54516d075e6eaed5bbdc5cb0d01ec3228eb17eda94295d4ffa3c243315a42c61",
+  "testOnlyGuestSha256": "43d49b57df1acfb560be1c1d8413123faccf171a402553f6c4cc910a0d137619",
+  "restoredSha256": "45dec35d03e4b53387b9e08adf7e850aeed0403c135906fd76868e59b5307ced",
+  "runs": [
+    {
+      "sampledProcesses": 9,
+      "memoryGroupCounts": [
+        1,
+        1
+      ],
+      "stableMembership": true,
+      "oomScoreAdjustments": [
+        0
+      ],
+      "uids": 3,
+      "readbackVerified": true,
+      "workers": {
+        "fork": {
+          "uidIndex": 0,
+          "sameFilesDir": true,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": null,
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 65536,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -65536,
+          "readMicros": [
+            41426,
+            141694,
+            53392
+          ],
+          "pageoutMicros": 304254,
+          "dumpPssAndSwapPssKiB": [
+            [
+              71865,
+              0
+            ],
+            [
+              71865,
+              65536
+            ]
+          ]
+        },
+        "normal": {
+          "uidIndex": 0,
+          "sameFilesDir": true,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": [
+            18014398509481983,
+            18014398509481983
+          ],
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 65536,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -65536,
+          "readMicros": [
+            50630,
+            142192,
+            53368
+          ],
+          "pageoutMicros": 248274,
+          "dumpPssAndSwapPssKiB": [
+            [
+              78686,
+              0
+            ],
+            [
+              78688,
+              65536
+            ]
+          ]
+        },
+        "sandbox": {
+          "uidIndex": 0,
+          "sameFilesDir": null,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": [
+            18014398509481983,
+            18014398509481983
+          ],
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 65536,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -65536,
+          "readMicros": [
+            42147,
+            141465,
+            29299
+          ],
+          "pageoutMicros": 254603,
+          "dumpPssAndSwapPssKiB": [
+            [
+              77844,
+              0
+            ],
+            [
+              77846,
+              65536
+            ]
+          ]
+        },
+        "uidA": {
+          "uidIndex": 1,
+          "sameFilesDir": null,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": [
+            18014398509481983,
+            18014398509481983
+          ],
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 65536,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -65536,
+          "readMicros": [
+            51986,
+            137056,
+            38826
+          ],
+          "pageoutMicros": 289592,
+          "dumpPssAndSwapPssKiB": [
+            [
+              77807,
+              0
+            ],
+            [
+              77809,
+              65536
+            ]
+          ]
+        },
+        "uidB": {
+          "uidIndex": 2,
+          "sameFilesDir": null,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": [
+            18014398509481983,
+            18014398509481983
+          ],
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 65536,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -65536,
+          "readMicros": [
+            44144,
+            141867,
+            29205
+          ],
+          "pageoutMicros": 323377,
+          "dumpPssAndSwapPssKiB": [
+            [
+              77811,
+              0
+            ],
+            [
+              77813,
+              65536
+            ]
+          ]
+        },
+        "cow": {
+          "uidIndex": 0,
+          "sameFilesDir": true,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": null,
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 16384,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -16384,
+          "readMicros": [
+            41922,
+            79474,
+            29182
+          ],
+          "pageoutMicros": 107246,
+          "dumpPssAndSwapPssKiB": [
+            [
+              47464,
+              0
+            ],
+            [
+              47464,
+              16384
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "sampledProcesses": 9,
+      "memoryGroupCounts": [
+        1,
+        1
+      ],
+      "stableMembership": true,
+      "oomScoreAdjustments": [
+        0
+      ],
+      "uids": 3,
+      "readbackVerified": true,
+      "workers": {
+        "fork": {
+          "uidIndex": 0,
+          "sameFilesDir": true,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": null,
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 65536,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -65536,
+          "readMicros": [
+            90245,
+            132359,
+            56713
+          ],
+          "pageoutMicros": 292524,
+          "dumpPssAndSwapPssKiB": [
+            [
+              72026,
+              0
+            ],
+            [
+              72026,
+              65536
+            ]
+          ]
+        },
+        "normal": {
+          "uidIndex": 0,
+          "sameFilesDir": true,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": [
+            18014398509481983,
+            18014398509481983
+          ],
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 65536,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -65536,
+          "readMicros": [
+            38377,
+            147425,
+            56738
+          ],
+          "pageoutMicros": 269171,
+          "dumpPssAndSwapPssKiB": [
+            [
+              78886,
+              0
+            ],
+            [
+              78853,
+              65536
+            ]
+          ]
+        },
+        "sandbox": {
+          "uidIndex": 0,
+          "sameFilesDir": null,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": [
+            18014398509481983,
+            18014398509481983
+          ],
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 65536,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -65536,
+          "readMicros": [
+            49189,
+            151137,
+            39838
+          ],
+          "pageoutMicros": 294837,
+          "dumpPssAndSwapPssKiB": [
+            [
+              78110,
+              0
+            ],
+            [
+              78080,
+              65536
+            ]
+          ]
+        },
+        "uidA": {
+          "uidIndex": 1,
+          "sameFilesDir": null,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": [
+            18014398509481983,
+            18014398509481983
+          ],
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 65536,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -65536,
+          "readMicros": [
+            49106,
+            125190,
+            28500
+          ],
+          "pageoutMicros": 271743,
+          "dumpPssAndSwapPssKiB": [
+            [
+              78074,
+              0
+            ],
+            [
+              78044,
+              65536
+            ]
+          ]
+        },
+        "uidB": {
+          "uidIndex": 2,
+          "sameFilesDir": null,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": [
+            18014398509481983,
+            18014398509481983
+          ],
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 65536,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -65536,
+          "readMicros": [
+            42514,
+            130532,
+            27428
+          ],
+          "pageoutMicros": 268489,
+          "dumpPssAndSwapPssKiB": [
+            [
+              78068,
+              0
+            ],
+            [
+              78038,
+              65536
+            ]
+          ]
+        },
+        "cow": {
+          "uidIndex": 0,
+          "sameFilesDir": true,
+          "unlimitedRssAndAddressSpace": true,
+          "hiDebugKiB": null,
+          "swapKiB": {
+            "base": 0,
+            "idle": 0,
+            "afterCold": 0,
+            "afterPageout": 16384,
+            "readback": 0,
+            "released": 0
+          },
+          "anonDeltaKiB": -16384,
+          "readMicros": [
+            54956,
+            75362,
+            70028
+          ],
+          "pageoutMicros": 78146,
+          "dumpPssAndSwapPssKiB": [
+            [
+              47625,
+              0
+            ],
+            [
+              47627,
+              16384
+            ]
+          ]
+        }
+      }
+    }
+  ],
+  "guest": {
+    "counts": {
+      "distnoted": 9,
+      "colorsyncd": 1,
+      "SetStoreUpdateS": 3,
+      "usernoted": 1,
+      "accountsd": 1,
+      "fontworker": 1,
+      "iconservicesage": 1
+    },
+    "samples": [
+      {
+        "seconds": 54.2,
+        "rssAnonKiB": 239108,
+        "vmSwapKiB": 8
+      },
+      {
+        "seconds": 107.7,
+        "rssAnonKiB": 237680,
+        "vmSwapKiB": 3032
+      }
+    ]
+  }
+}
