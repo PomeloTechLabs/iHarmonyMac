@@ -8,6 +8,9 @@
 #include "mac_pane_dependency.h"
 #include <atomic>
 #include <cstdint>
+#if defined(MINE_ACCOUNT_WAITS)
+#include <string_view>
+#endif
 
 #include "mig.h"
 #include "trap.h"
@@ -38,6 +41,9 @@ bool trimming_caches();
 bool launch_headroom_low(uint64_t now);
 uint32_t memory_pressure_level();
 bool watch_pressure(PressureHook hook);
+#if defined(MINE_ACCOUNT_WAITS)
+void account_wait_image(std::string_view image);
+#endif
 #if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
 void watch_service_sleep();
 #endif

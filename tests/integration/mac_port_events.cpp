@@ -7,6 +7,9 @@
 #include <cstdlib>
 #include <thread>
 #include "guest_context.h"
+#ifndef MINE_ACCOUNT_WAITS
+#define MINE_ACCOUNT_WAITS 1
+#endif
 #include "ipc.cpp"
 #include "kevent.cpp"
 #if defined(__x86_64__)
@@ -21,6 +24,7 @@ char g_exe_path[1024]{};
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) { std::abort(); }
 namespace loader { bool macos_profile() { return true; } }
 namespace proc {
+int32_t self_pid() { return ipc::g->tasks[ipc::g_task].pid; }
 Cred& cred() { static Cred c{}; return c; }
 AuditInfo audit_info() { return {}; }
 uint32_t self_pidversion() { return 1; }
@@ -35,6 +39,7 @@ namespace iosurface { void port_gone(uint32_t) { std::abort(); } }
 namespace memobj { void port_gone(uint64_t) { std::abort(); } }
 namespace gpu { void event_port_gone(uint64_t) { std::abort(); } }
 namespace vm {
+uint64_t g_heap_start{}, g_heap_end{};
 int deallocate(uint64_t, uint64_t) { std::abort(); }
 int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { std::abort(); }
 }
@@ -428,6 +433,203 @@ void descriptor_bodies() {
   }
 }
 
+uint32_t registered_service(int launchd) {
+  using namespace ipc;
+  const int owner=g_task;
+  const auto page=sysconf(_SC_PAGESIZE);
+  auto* mem=static_cast<char*>(mmap(nullptr,page*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
+  CHECK(mem!=MAP_FAILED && !mprotect(mem+page,page,PROT_NONE));
+  vm::g_heap_start=reinterpret_cast<uint64_t>(mem);
+  vm::g_heap_end=vm::g_heap_start+2*page;
+  auto* options=reinterpret_cast<uint64_t*>(mem);
+  auto* name=mem+64;
+  auto construct=[&](unsigned flags, const char* info, unsigned job) {
+    options[0]=flags;
+    options[1]=reinterpret_cast<uint64_t>(info);
+    int kr=-1;
+    const auto n=port_construct(vm::g_heap_start,42,&kr);
+    CHECK(n && !kr && g->ports[entry(n)->port].context==42);
+    CHECK(g->ports[entry(n)->port].account_job==job);
+    return n;
+  };
+  std::strcpy(name,"com.apple.ak.auth.xpc");
+  std::strcpy(g_exe_path,"/sbin/launchd");
+  construct(0x400,name,0); // not PID 1
+  g_task=launchd;
+  g_exe_path[0]=0;
+  construct(0x400,name,0); // PID 1, wrong image
+  std::strcpy(g_exe_path,"/sbin/launchd");
+  construct(0x4400,name,0); // different port type
+  construct(0x400,nullptr,0);
+  construct(0x400,mem+page,0); // unreadable metadata must not affect port creation
+  std::memset(name,'X',255);
+  construct(0x400,name,0);
+  CHECK(!g->service_registered);
+  std::strcpy(name,"com.apple.ak.auth.xpc.invalid");
+  construct(0x400,name,0);
+  CHECK(g->service_registered);
+  std::strcpy(name,"com.apple.ak.auth.xpc");
+  construct(0x2400,name,1); // strict service port
+  std::strcpy(name,"com.apple.familycircled.settings");
+  const auto service=construct(0x400,name,39);
+  CHECK(!munmap(mem,page*2));
+  vm::g_heap_start=vm::g_heap_end=0;
+  g_exe_path[0]=0;
+  g_task=owner;
+  return service;
+}
+
+void account_waits() {
+  using namespace ipc;
+  static_assert(account_wait::role(system_jobs::account_app)==12);
+  static_assert(account_wait::role("/tmp/AppleIDSettings")==0);
+  static_assert(account_wait::role("/usr/libexec/biometrickitd")==10);
+  static_assert(account_wait::role("/System/Library/PrivateFrameworks/AuthKit.framework/Support/akd")==1);
+  static_assert(account_wait::role("/System/Library/PrivateFrameworks/AuthKit.framework/Versions/B/Support/akd")==0);
+  static_assert(account_wait::role("/System/Library/PrivateFrameworks/CascadeSets.framework/Versions/Current/"
+      "XPCServices/SetStoreUpdateService.xpc/Contents/MacOS/SetStoreUpdateService")==32);
+  static_assert(account_wait::role("/System/Library/PrivateFrameworks/CascadeSets.framework/"
+      "XPCServices/SetStoreUpdateService.xpc/Contents/MacOS/SetStoreUpdateService")==32);
+  static_assert(!account_wait::observe(10) && !account_wait::observe(14) && !account_wait::observe(20));
+  account_wait_image(system_jobs::account_app);
+  const int owner=g_task;
+  int target, other;
+  uint32_t service, send;
+  auto inspect=[&](const AccountRoute& route) {
+    IpcHold h;
+    AccountSamples::Row row{};
+    AccountSamples::destination(row,route,owner);
+    return row;
+  };
+  {
+    IpcHold h;
+    target=new_task(1);
+    other=new_task(27);
+    g->tasks[target].account_role=30;
+    g->tasks[other].account_role=14;
+  }
+  service=registered_service(target);
+  {
+    IpcHold h;
+    const auto id=entry_in(target,service)->port;
+    ++g->ports[id].srights;
+    send=insert(id,R_SEND);
+  }
+  for (bool descriptor:{false,true}) {
+    const auto reply=port();
+    Buffer msg{};
+    msg[6]=1; msg[7]=reply; msg[9]=21u<<16;
+    MsgArgs request{};
+    request.buf=address(msg);
+    request.options=1;
+    request.bits=19u | (descriptor ? 0x80000000u : 21u<<8);
+    request.send_size=descriptor ? 40 : 24;
+    request.remote=send;
+    request.local=descriptor ? 0 : reply;
+    trap::Ctx ctx{};
+    CHECK(!mach_msg(ctx,request));
+    const uint32_t id=entry(reply)->port;
+    auto& p=g->ports[id];
+    CHECK(account_routes[id%64].matches(id,p) && !p.once_head);
+    auto pending=inspect(account_routes[id%64]);
+    CHECK(pending.dest==AccountSamples::Peer && pending.current==30 && pending.queued==AccountSamples::Found);
+    CHECK(pending.job==39 && pending.registered==1);
+    auto stale=account_routes[id%64];
+    ++stale.incarnation;
+    CHECK(!stale.matches(id,p));
+    CHECK(inspect(stale).queued==AccountSamples::NotFound);
+    ++stale.destination.incarnation;
+    CHECK(inspect(stale).dest==AccountSamples::Gone);
+    stale=account_routes[id%64];
+    ++stale.epoch;
+    CHECK(!stale.matches(id,p));
+    g_task=target;
+    const Read delivered(service);
+    CHECK(!delivered.result && p.once_head);
+    g_task=owner;
+    uint32_t size=0;
+    CHECK(receive(reply,kRecv,nullptr,0,1,&size)==MACH_RCV_TIMED_OUT);
+    CHECK(!g->account_waits[0].ticket.load());
+    std::thread reader([&] {
+      CHECK(!receive(reply,kRecv,reinterpret_cast<uint8_t*>(msg.data()),sizeof(msg),5000,&size));
+    });
+    while (!p.waiters.load()) std::this_thread::yield();
+    {
+      IpcHold h;
+      const auto& wait=g->account_waits[0];
+      CHECK(wait.ticket.load() && wait.start);
+      AccountSamples early;
+      early.collect(wait.start+1999999999);
+      CHECK(!early.count);
+      auto sample=[&](unsigned state, unsigned holder) {
+        const auto now=wait.next;
+        AccountSamples s;
+        s.collect(now);
+        s.collect(now);
+        CHECK(s.count==1 && s.rows[0].role==12 && s.rows[0].target==30);
+        CHECK(s.rows[0].state==state && s.rows[0].holder==holder);
+        CHECK(s.rows[0].dest==AccountSamples::Peer && s.rows[0].current==30 && !s.rows[0].queued);
+        CHECK(s.rows[0].ms==(now-wait.start)/1000000);
+      };
+      sample(AccountSamples::OneRemote,30);
+      free_name_in(target,delivered.buf[descriptor ? 7 : 2]);
+      sample(AccountSamples::NoName,0);
+      auto local=insert(id,R_SEND_ONCE);
+      sample(AccountSamples::LocalOnly,0);
+      free_name(local);
+      auto forwarded=insert_in(other,id,R_SEND_ONCE);
+      sample(AccountSamples::OneRemote,14);
+      auto another=insert_in(target,id,R_SEND_ONCE);
+      sample(AccountSamples::Multiple,0);
+      free_name_in(other,forwarded);
+      free_name_in(target,another);
+      uint32_t names[9];
+      for (auto& n:names) n=insert_in(target,id,R_SEND_ONCE);
+      sample(AccountSamples::Partial,0);
+      for (auto n:names) free_name_in(target,n);
+    }
+    send_message(reply,82);
+    reader.join();
+    verify(msg,reply,82);
+    CHECK(!g->account_waits[0].ticket.load() && !account_routes[id%64].matches(id,p));
+  }
+  // XPC may move a receive right to a service before sending the request
+  // itself. The endpoint remains alive while the first message is queued.
+  const auto moved=port(),reply=port();
+  CHECK(!port_insert_right(moved,moved,20));
+  Buffer msg{};
+  msg[6]=1; msg[7]=moved; msg[9]=16u<<16;
+  MsgArgs a{};
+  a.buf=address(msg);
+  a.options=1;
+  a.bits=19u|0x80000000u;
+  a.send_size=40;
+  a.remote=send;
+  trap::Ctx ctx{};
+  CHECK(!mach_msg(ctx,a));
+  a.bits=19u|(21u<<8);
+  a.send_size=24;
+  a.remote=moved;
+  a.local=reply;
+  CHECK(!mach_msg(ctx,a));
+  const auto route=account_routes[entry(reply)->port%64];
+  g->account_transfers[route.destination.id%256]={}; // simulate collision after request
+  const auto waiting=inspect(route);
+  CHECK(!route.target && waiting.dest==AccountSamples::Moving && waiting.queued==AccountSamples::Found);
+  CHECK(waiting.carrier==30 && waiting.transit==AccountSamples::Found);
+  CHECK(waiting.job==39 && waiting.registered==1);
+  g_task=target;
+  const Read transfer(service);
+  CHECK(!transfer.result);
+  const auto arrived=inspect(route);
+  CHECK(arrived.dest==AccountSamples::Peer && arrived.current==30 && arrived.queued==AccountSamples::Found);
+  CHECK(!arrived.transit && !arrived.carrier);
+  const Read request(transfer.buf[7]);
+  CHECK(!request.result && inspect(route).queued==AccountSamples::Empty);
+  g_task=owner;
+  account_wait_image({});
+}
+
 void battery_events() {
   mac_hardware::Sample sample{50};
   mac_hardware::Word source{mac_hardware::encode(sample,mac_hardware::now())};
@@ -505,6 +707,8 @@ void payload_boundaries() {
 int main() {
   idroid::shm::init();
   idroid::ipc::init(25);
+  account_waits();
+  std::puts("PASS account wait timing, header/descriptor reply rights, forwarding and ambiguous holders");
   battery_events();
   direct_and_invalid();
   sizes_and_sets();

@@ -459,6 +459,12 @@ static void settings_discovery() {
   static_assert(account_job("com.apple.ctkd")==8 && account_job("com.apple.followupd")==9);
   static_assert(account_job("com.apple.biometrickitd")==10 && last_account_job==10);
   static_assert(!account_job("com.apple.biometrickitd.pearl"));
+  static_assert(account_probe("com.apple.akd")==1 && account_probe("com.apple.biometrickitd")==10);
+  static_assert(account_probe("com.apple.SetStoreUpdateService")==11);
+  static_assert(account_probe("com.apple.CoreAuthentication.agent")==12);
+  static_assert(account_probe("com.apple.CoreAuthentication.daemon")==13);
+  static_assert(!account_probe("com.apple.CoreAuthentication.agent.libxpc"));
+  static_assert(!account_probe("com.apple.SetStoreUpdateService.other") && !account_probe(""));
   static_assert(!account_job("com.apple.xpc.amsaccountsd") && !account_job("com.apple.adid.other"));
   static_assert(!account_job("com.apple.akd.helper") && !account_job("com.apple.accountsd"));
   assert(settings_front(&tasks[0],second,2*second));
@@ -466,8 +472,10 @@ static void settings_discovery() {
   assert(!settings_front(&tasks[0],second+1,second));
   assert(!settings_front(&tasks[1],second,second));
   uint64_t ids[2]{42,51};
+  assert(settings_owner(tasks,ids)==1 && !settings_owner(tasks,nullptr));
   assert(settings_group(tasks[0],tasks,ids));
   tasks[1].coalition[0]=ids[0]=66;
+  assert(!settings_owner(tasks,ids));
   assert(!settings_group(tasks[0],tasks,ids));
   const auto eligible=[&](unsigned kind, unsigned available=224) {
     return account_room(kind,&tasks[0],tasks,[&](unsigned cost){return cost<=available;});
@@ -475,11 +483,17 @@ static void settings_discovery() {
   assert(!eligible(0) && !eligible(10) && eligible(1,96) && !eligible(1,95));
   assert(!eligible(6)); // general Settings window alone
   tasks[1].path=account_app.data();
+  assert(settings_owner(tasks,ids)==2);
+  for (unsigned i=0;i<std::size(probe_jobs);++i) {
+    const auto n=account_probe(probe_jobs[i]);
+    assert(n==last_account_job+i+1 && !eligible(n,640) && !account_job(probe_jobs[i]));
+  }
   assert(settings_group(tasks[0],tasks,ids));
   for (unsigned kind=6;kind<=9;++kind) assert(eligible(kind) && !eligible(kind,223));
   assert(!eligible(account_job("com.apple.biometrickitd"),640)); // observe only, even with a live pane
   assert(!account_room(6,static_cast<const Client*>(nullptr),tasks,[](unsigned){return true;}));
   ++tasks[1].coalition[1];
+  assert(!settings_owner(tasks,ids));
   assert(!eligible(6));
   --tasks[1].coalition[1];
   tasks[1].coalition[0]=2;
@@ -499,6 +513,7 @@ static void settings_discovery() {
   assert(!settings_group(tasks[0],tasks,ids) && !eligible(6));
   tasks[1].exited=false;
   tasks[1].cred.euid=0;
+  assert(!settings_owner(tasks,ids));
   assert(!settings_group(tasks[0],tasks,ids) && !eligible(7));
   tasks[1].cred.euid=501;
   struct Entry { int pid,slot; uint64_t time; };

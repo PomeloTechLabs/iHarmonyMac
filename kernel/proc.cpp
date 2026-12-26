@@ -3931,6 +3931,9 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
          (unsigned long long)(launch_us() - start_dyld));
 
 #if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+#if defined(MINE_ACCOUNT_WAITS)
+  if (loader::macos_profile()) ipc::account_wait_image(path_buf);
+#endif
   if (self().gui_client && strcmp(path_buf,"/usr/libexec/xpcproxy"))
     ipc::watch_service_sleep();
 #endif
@@ -4849,12 +4852,18 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         login_retries.request(argv[1],scope_now(),sample_time,
             preview_login::retry_fits(usage_now(),g->procs,kTrialStart-2,scope_now()!=0));
     const bool account_setup = login_burst || dependency || login_retry;
-    const unsigned account_kind=local_services && window_reserve && elastic_request &&
+    const bool account_proxy=local_services && window_reserve && elastic_request &&
         limit==kDesktopServices && self().pid==1 && argv && argv[0] && argv[1] &&
-        !strcmp(gpath,"/usr/libexec/xpcproxy") ? system_jobs::account_job(argv[1]) : 0;
+        !strcmp(gpath,"/usr/libexec/xpcproxy");
+    const unsigned account_kind=account_proxy ? system_jobs::account_job(argv[1]) : 0;
+#if defined(MINE_ACCOUNT_WAITS)
+    const unsigned observed=account_proxy ? system_jobs::account_probe(argv[1]) : 0;
+#else
+    constexpr unsigned observed=0;
+#endif
     const Proc* settings=nullptr;
 #if defined(MINE_TRIAL_WEB_RECOVERY) || defined(MINE_TECH_PREVIEW)
-    if ((account_kind || pane_job==pane_dependency::SetStoreUpdate) && window_reserve) {
+    if ((account_kind || observed || pane_job==pane_dependency::SetStoreUpdate) && window_reserve) {
       const auto& focus=g->content_restart;
       const auto* app=by_pid(focus.front_pid);
       if (system_jobs::settings_front(app,focus.front_seen,sample_time)) settings=app;
@@ -4874,6 +4883,25 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       return settings_slot>=0 &&
              system_jobs::settings_budget(g->procs,g->service_memory,u,sample_time,page_mib,cost);
     };
+#if defined(MINE_ACCOUNT_WAITS)
+    // Only fixed, original launchd labels have a diagnostic number. Never
+    // emit argv, IPC payloads, identities or paths. Per-job sampling keeps
+    // a noisy background job from hiding a single missed foreground retry.
+    const auto observe_slot=[&](bool granted) {
+      if (!observed) return;
+      // Per-client helpers share their label. Count a pane's first attempt
+      // even if the same job has been retrying on behalf of a background app.
+      const unsigned group=system_jobs::settings_owner(g->procs,ids);
+      static unsigned counts[system_jobs::probe_count+1][4][2]{};
+      const auto n=++counts[observed][group][granted];
+      if (!n || (n&(n-1))) return;
+      const auto u=usage_now();
+      const bool pane_active=settings && system_jobs::has_account_pane(*settings,g->procs);
+      ILOG(kLoad,"macOS account probe job=%u slotOk=%d seen=%u focused=%d pane=%d group=%u live=%u measured=%u spareMiB=%u",
+           observed,int(granted),n,int(settings!=nullptr),int(pane_active),group,u.live,u.measured,
+           room && ipc::host_memory_normal() ? page_mib : 0);
+    };
+#endif
     bool settings_store=false;
     if (pane_job==pane_dependency::SetStoreUpdate && !account_setup && !initial_proxy &&
         window_reserve && reserve_memory() && service_memory_ready.load(std::memory_order_acquire)) {
@@ -4882,6 +4910,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
                      system_jobs::settings_group(*settings,g->procs,ids);
       if (!settings_store && pane_dependency::defer_store_update(g->procs,
           {usage.kib,usage.measured,usage.live,usage.pending_kib,usage.newest_ns},sample_time,growth)) {
+#if defined(MINE_ACCOUNT_WAITS)
+        observe_slot(false);
+#endif
         static uint64_t reported=0;
         if (!reported || sample_time-reported>=10000000000ull) {
           reported=sample_time;
@@ -5432,6 +5463,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     // A slot is only a scheduling decision. Correlate it with the
     // separate exec events. Never export arbitrary labels or arguments.
+#if defined(MINE_ACCOUNT_WAITS)
+    observe_slot(pslot>=0);
+#endif
     if (account_kind) {
       static unsigned misses[system_jobs::last_account_job+1]{};
       const auto n=pslot<0 ? ++misses[account_kind] : 0;

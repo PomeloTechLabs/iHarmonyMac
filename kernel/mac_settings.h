@@ -30,6 +30,47 @@ inline constexpr unsigned last_account_job=10;
 // nine helpers may use Settings' foreground launch budget.
 inline constexpr unsigned last_settings_helper=9;
 
+// Diagnostic-only launchd requests. These numbers never enter account_room.
+// Keep the two CoreAuthentication launch domains distinct even though both
+// use the same executable. The list is independent of Mach wait roles.
+inline constexpr std::string_view probe_jobs[]={
+  "com.apple.SetStoreUpdateService", "com.apple.CoreAuthentication.agent",
+  "com.apple.CoreAuthentication.daemon", "com.apple.LocalAuthentication.UIAgent",
+  "com.apple.LocalAuthentication.userauthd", "com.apple.mobileactivationd",
+  "com.apple.identityservicesd", "com.apple.imagent", "com.apple.apsd",
+  "com.apple.applekeystored", "com.apple.appleaccounttransparencyd",
+  "com.apple.accountsd", "com.apple.devicecheckd", "com.apple.amsengagementd",
+  "com.apple.storeaccountd", "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+  "com.apple.AppSSOAgent", "com.apple.secd", "com.apple.cloudd", "com.apple.trustd",
+  "com.apple.ViewBridgeAuxiliary", "com.apple.pluginkit.pkd", "com.apple.linkd",
+  "com.apple.cfprefsd.xpc.agent", "com.apple.distnoted.xpc.agent", "com.apple.trustd.agent",
+  "com.apple.nsurlsessiond", "com.apple.AppSSODaemon", "com.apple.familycircled",
+  "com.apple.itunescloudd", "com.apple.storekitagent"
+};
+inline constexpr unsigned probe_count=last_account_job+std::size(probe_jobs);
+constexpr unsigned account_probe(std::string_view label) {
+  if (auto n=account_job(label)) return n;
+  for (unsigned i=0;i<std::size(probe_jobs);++i)
+    if (label==probe_jobs[i]) return last_account_job+1+i;
+  return 0;
+}
+
+// An XPC helper can have a distinct resource group from its window.
+// Report only a matching pair of live groups, regardless of current focus.
+// Never infer a caller or grant a slot from this observation.
+template<class Process,size_t N>
+unsigned settings_owner(const Process (&table)[N],const uint64_t* ids) {
+  if (!ids || ids[0]<=2 || ids[1]<=2) return 0;
+  unsigned owner=0;
+  for (const auto& p:table) {
+    if (!p.used || p.exited || p.pid<=1 || p.ppid!=1 || p.host_pid<=0 || !p.start_ticks ||
+        p.cred.euid!=501 || p.coalition[0]!=ids[0] || p.coalition[1]!=ids[1]) continue;
+    if (p.gui_client && settings_app==p.path) owner|=1;
+    if (!p.gui_client && account_app==p.path) owner|=2;
+  }
+  return owner;
+}
+
 template<class Process>
 bool settings_front(const Process* app,uint64_t seen,uint64_t now) {
   return app && app->used && !app->exited && app->gui_client && app->pid>1 &&

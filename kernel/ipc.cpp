@@ -17,6 +17,10 @@
 #include "mac_drag.h"
 #include "mac_ready_hooks.h"
 #include "mac_fileport.h"
+#if defined(MINE_ACCOUNT_WAITS)
+#include "host_memory.h"
+#include "mac_account_wait.h"
+#endif
 #if defined(__OHOS__) && !defined(NDEBUG)
 #include "mac_fault_trace.h"
 #endif
@@ -205,6 +209,9 @@ struct Port {
   uint32_t incarnation;       // unchanged on MOVE_RECEIVE, in LP64 padding
   uint64_t hook_cookie;
   bool hook_posted;           // it is in that task's ring, not yet taken out by the watcher
+#if defined(MINE_ACCOUNT_WAITS)
+  uint16_t account_job;       // launchd service category, in LP64 padding
+#endif
   uint64_t deadline;
   bool armed;
   uint32_t pd_version, ns_version;
@@ -284,6 +291,9 @@ struct Task {
   std::atomic<uint32_t> waiters; // watch_main threads currently sleeping on &events
   bool ipc_watch_ready;
   bool reap_clients;
+#if defined(MINE_ACCOUNT_WAITS)
+  uint8_t account_role;
+#endif
   RemoteMap remote_map;
   std::atomic<uint32_t> map_changed;
   uint32_t ring[kRing];         // ports whose watcher must be told (by port id), each once
@@ -310,6 +320,33 @@ struct BatteryInterest {
   bool active;
 };
 
+#if defined(MINE_ACCOUNT_WAITS)
+// Per-process send history. A collision loses a sample, never matches a
+// different receive right. Keep no message IDs, contents or pointers.
+struct AccountTransfer {
+  RegisteredPort moved, carrier;
+  uint32_t epoch;
+  bool matches(uint32_t id, const Port& p) const {
+    return moved.id==id && moved.incarnation==p.incarnation && epoch==p.receiver_epoch;
+  }
+};
+struct AccountRoute {
+  uint32_t reply, incarnation, epoch, sequence;
+  unsigned target;
+  RegisteredPort destination;
+  AccountTransfer transfer;
+  bool matches(uint32_t id, const Port& p) const {
+    return reply==id && incarnation==p.incarnation && epoch==p.receiver_epoch && sequence==p.seqno;
+  }
+};
+AccountRoute account_routes[64]{};
+struct AccountWait {
+  std::atomic<uint64_t> ticket;
+  uint64_t owner, start, next;
+  AccountRoute route;
+};
+#endif
+
 struct Ipc {
   shm::Lock lock;
   // Only the original process owns the pressure channel. Interactive
@@ -332,6 +369,12 @@ struct Ipc {
   pane_dependency::Binding pane_bindings[pane_dependency::Count][4];
   pane_dependency::Binding calendar_request;
   pane_dependency::CalendarActivity calendar_activity;
+#if defined(MINE_ACCOUNT_WAITS)
+  uint64_t wait_serial;
+  AccountWait account_waits[32];
+  AccountTransfer account_transfers[256];
+  bool service_registered;
+#endif
 };
 
 Ipc* g;                // shared
@@ -1953,8 +1996,173 @@ static void note_pane_request(const Msg& m, std::string_view image) {
 }
 #endif
 
+#if defined(MINE_ACCOUNT_WAITS)
+// All capture and sampling use the existing IPC lock. A split send /
+// receive is common, and XPC can carry the reply in an inline descriptor.
+void clear_account_waits(const Task& task) {
+  if (account_wait::observe(task.account_role))
+    for (auto& w:g->account_waits)
+      if (w.owner==task.identity) w.ticket.store(0,std::memory_order_relaxed);
+}
+
+void account_request(uint32_t dest, const Msg& m) {
+  if (!account_wait::observe(g->tasks[g_task].account_role)) return;
+  const RegisteredPort destination{dest,g->ports[dest].incarnation};
+  const auto& transfer=g->account_transfers[dest%256];
+  const int peer=g->ports[dest].recv_task;
+  const unsigned target=peer>=0 && peer<kMaxTasks && g->tasks[peer].used ?
+      g->tasks[peer].account_role : 0;
+  auto note=[&](uint32_t id, unsigned right) {
+    if (right!=R_SEND_ONCE || !id || id>=kMaxPorts) return;
+    const auto& p=g->ports[id];
+    if (p.recv_task==g_task && !p.head)
+      account_routes[id%64]={id,p.incarnation,p.receiver_epoch,p.seqno,target,destination,
+                             transfer.matches(dest,g->ports[dest]) ? transfer : AccountTransfer{}};
+  };
+  note(m.reply_port,m.reply_right);
+  for (unsigned i=0; i<m.ndesc && i<16; ++i) {
+    const auto& d=m.descs[i];
+    if (d.type!=0 && d.type!=4) continue;
+    note(d.port,d.right);
+    if (d.right==R_RECEIVE && d.port && d.port<kMaxPorts)
+      g->account_transfers[d.port%256]={{d.port,d.incarnation},destination,g->ports[d.port].receiver_epoch};
+  }
+}
+
+struct AccountPark {
+  AccountWait* slot{};
+  uint64_t ticket{};
+  void begin(uint32_t id, const Port& p) {
+    const auto& task=g->tasks[g_task];
+    if (slot || !account_wait::observe(task.account_role)) return;
+    const auto& route=account_routes[id%64];
+    if (!route.matches(id,p)) return;
+    for (auto& w:g->account_waits) {
+      if (w.ticket.load(std::memory_order_relaxed)) continue;
+      w.owner=task.identity;
+      w.route=route;
+      w.start=drag_meter::nanos(CLOCK_MONOTONIC);
+      w.next=w.start+2000000000ull;
+      slot=&w;
+      ticket=++g->wait_serial;
+      w.ticket.store(ticket,std::memory_order_relaxed);
+      break;
+    }
+  }
+  ~AccountPark() {
+    // No lock on return, including timeout, port death and copyout errors.
+    // A simultaneous exec or task teardown can already have reused this slot.
+    if (slot) slot->ticket.compare_exchange_strong(ticket,0,std::memory_order_relaxed);
+  }
+};
+
+struct AccountSamples {
+  enum State : unsigned { NoName, LocalOnly, OneRemote, Multiple, Partial };
+  enum Destination : unsigned { Gone, Moving, Self, Peer, Invalid };
+  enum Queue : unsigned { Empty, Found, NotFound, Incomplete };
+  struct Row {
+    unsigned role,target,holder,state;
+    uint64_t ms;
+    unsigned dest,current,queued,carrier,transit,job,registered;
+  };
+  Row rows[4];
+  unsigned count{};
+  // Inspect only already copied right metadata. Do not dereference OOL
+  // payloads or follow an unbounded queue under the shared lock.
+  static Queue queued(const Port& p, RegisteredPort needle, unsigned right) {
+    if (!p.head) return Empty;
+    bool incomplete=false;
+    unsigned n=0;
+    for (auto* m=p.head; m; m=m->next) {
+      if (++n>8) return Incomplete;
+      if (m->reply_right==right && m->reply_port==needle.id &&
+          m->reply_incarnation==needle.incarnation) return Found;
+      incomplete|=m->ndesc>16;
+      for (unsigned i=0; i<m->ndesc && i<16; ++i) {
+        const auto& d=m->descs[i];
+        incomplete|=d.type==2;
+        if ((d.type==0 || d.type==4) && d.right==right && d.port==needle.id &&
+            d.incarnation==needle.incarnation) return Found;
+      }
+    }
+    return incomplete ? Incomplete : NotFound;
+  }
+  static void destination(Row& row, const AccountRoute& route, int owner) {
+    row.registered=g->service_registered;
+    // MOVE_RECEIVE changes receiver_epoch, but keeps the port incarnation.
+    const auto id=route.destination.live(g->ports);
+    if (!id) return;
+    const auto& p=g->ports[id];
+    row.job=p.account_job;
+    row.queued=queued(p,{route.reply,route.incarnation},R_SEND_ONCE);
+    const int peer=p.recv_task;
+    if (peer>=0) {
+      if (peer>=kMaxTasks || !g->tasks[peer].used) { row.dest=Invalid; return; }
+      row.dest=peer==owner ? Self : Peer;
+      row.current=g->tasks[peer].account_role;
+      return;
+    }
+    row.dest=Moving;
+    const auto& transfer=route.transfer.matches(id,p) ? route.transfer : g->account_transfers[id%256];
+    if (!transfer.matches(id,p)) return;
+    row.transit=NotFound;
+    const auto carrier=transfer.carrier.live(g->ports);
+    if (!carrier) return;
+    const auto& via=g->ports[carrier];
+    if (via.account_job) row.job=via.account_job;
+    const int receiver=via.recv_task;
+    if (receiver>=0 && receiver<kMaxTasks && g->tasks[receiver].used)
+      row.carrier=g->tasks[receiver].account_role;
+    const auto status=queued(via,transfer.moved,R_RECEIVE);
+    if (status!=Empty) row.transit=status;
+  }
+  void collect(uint64_t now) {
+    for (auto& w:g->account_waits) {
+      if (count==4) break;
+      if (!w.ticket.load(std::memory_order_relaxed) || now<w.next || !w.start) continue;
+      const int owner=int(uint32_t(w.owner));
+      const auto& task=g->tasks[owner];
+      const auto& p=g->ports[w.route.reply];
+      if (!task.used || task.identity!=w.owner || !p.used || !p.alive || p.recv_task!=owner ||
+          !w.route.matches(w.route.reply,p) || p.head || !p.waiters.load(std::memory_order_relaxed)) {
+        w.ticket.store(0,std::memory_order_relaxed);
+        continue;
+      }
+      // Only installed names count. A request in transit (including a
+      // forwarded one) may have none. Never substitute the original target.
+      int remote=-1;
+      State state=NoName;
+      unsigned visited=0;
+      for (auto key=p.once_head; key; key=once_entry(key).once_next) {
+        if (++visited>8) { state=Partial; break; }
+        const int peer=int(key>>16);
+        if (peer>=kMaxTasks || !g->tasks[peer].used) { state=Partial; break; }
+        if (peer==owner) {
+          if (remote<0) state=LocalOnly;
+        } else if (remote>=0 && remote!=peer) {
+          state=Multiple;
+          break;
+        } else {
+          remote=peer;
+          state=OneRemote;
+        }
+      }
+      const unsigned holder=state==OneRemote ? g->tasks[remote].account_role : 0;
+      const uint64_t ms=(now-w.start)/1000000;
+      auto& row=rows[count++];
+      row={task.account_role,w.route.target,holder,state,ms,Gone,0,Empty,0,Empty,0,0};
+      destination(row,w.route,owner);
+      w.next=ms<10000 ? w.start+10000000000ull : now+30000000000ull;
+    }
+  }
+};
+#endif
+
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
                  uint32_t* out_size, [[maybe_unused]] int receive_tid = 0, PortEvent* event = nullptr) {
+#if defined(MINE_ACCOUNT_WAITS)
+  AccountPark account_park{};
+#endif
 #if defined(__OHOS__)
   unsigned route_delay_ms = 0;
 #endif
@@ -2082,6 +2290,9 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
         waiting_on = e->port;
         waiting_epoch = waitp.receiver_epoch;
+#if defined(MINE_ACCOUNT_WAITS)
+        if (!e->pset) account_park.begin(waiting_on,waitp);
+#endif
         waitp_ptr = &waitp;
         seq = waitp.seq.load(std::memory_order_relaxed);
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
@@ -2369,9 +2580,16 @@ void* pressure_main(void*) {
     // Update the sequence under the IPC lock, then wake outside it. A
     // recycled slot can get a harmless extra wake, never an old note.
     std::atomic<uint32_t>* wakes[kMaxTasks];
+#if defined(MINE_ACCOUNT_WAITS)
+    AccountSamples accounts;
+    const auto account_now=tick ? drag_meter::nanos(CLOCK_MONOTONIC) : 0;
+#endif
     {
       shm::Hold hold(g->lock);
       if (tick) {
+#if defined(MINE_ACCOUNT_WAITS)
+        accounts.collect(account_now);
+#endif
         for (uint32_t i=0; i<g->task_hi; ++i) occupied+=g->tasks[i].used;
         local.tick(occupied,footprint,trim.active);
       }
@@ -2431,6 +2649,15 @@ void* pressure_main(void*) {
     }
     for (unsigned i = 0; i < sleeping; ++i) shm::futex_wake_all(wakes[i]);
     if (tick) {
+#if defined(MINE_ACCOUNT_WAITS)
+      for (unsigned i=0; i<accounts.count; ++i) {
+        const auto& r=accounts.rows[i];
+        ILOG(kLoad,"macOS account wait role=%u target=%u holder=%u state=%u ms=%llu "
+             "dest=%u current=%u queued=%u carrier=%u transit=%u job=%u registered=%u",
+             r.role,r.target,r.holder,r.state,(unsigned long long)r.ms,
+             r.dest,r.current,r.queued,r.carrier,r.transit,r.job,r.registered);
+      }
+#endif
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
       if (surface.sole_kib>=128*1024 && (surface_warned || local.ticks%40==0))
         ILOG(kLoad,"macOS surface pressure guestPid=%d soleKiB=%llu activeKiB=%llu subscribed=%d warned=%d",
@@ -2826,6 +3053,18 @@ pane_dependency::Caller queued_pane_client(pane_dependency::Service kind, uint64
   return caller;
 }
 
+#if defined(MINE_ACCOUNT_WAITS)
+void account_wait_image(std::string_view image) {
+  const auto role=account_wait::role(image);
+  shm::Hold hold(g->lock);
+  auto& task=g->tasks[g_task];
+  clear_account_waits(task);
+  if (account_wait::observe(role))
+    for (auto& route:account_routes) route={};
+  task.account_role=role;
+}
+#endif
+
 bool watch_pressure(PressureHook hook) {
   shm::Hold hold(g->lock);
   start_watch();
@@ -2981,6 +3220,9 @@ void task_destroy(int t, int32_t expected_pid) {
   // has been recycled. Guest PIDs are unique for this session. Check
   // the owner while holding the same IPC lock used by new_task().
   if (!tk.used || tk.pid != expected_pid) return;
+#if defined(MINE_ACCOUNT_WAITS)
+  clear_account_waits(tk);
+#endif
   drop_send(tk.remote_map.object_port);
   tk.remote_map = {};
   shm::wake_all(&tk.map_changed);
@@ -3800,9 +4042,33 @@ uint32_t port_allocate(uint32_t right, int* kr_out) {
   return name;
 }
 
+#if defined(MINE_ACCOUNT_WAITS)
+// macOS 26.1 SDK mach/port.h: LP64 mach_port_options.service_port_info at +8,
+// pointing to a 255-byte name and one domain byte. Never retain the name.
+static unsigned launchd_service_job(uint64_t options, uint32_t flags, bool& registered) {
+  if ((flags & 0x1dc00u)!=0x400u || proc::self_pid()!=1 || !loader::macos_profile() ||
+      strcmp(g_exe_path,"/sbin/launchd") || !vm::range_in_guest(options,16)) return 0;
+  uint64_t info=0;
+  char name[255];
+  if (copy_local(&info,reinterpret_cast<const void*>(options+8),sizeof info)!=sizeof info ||
+      !vm::range_in_guest(info,sizeof name) ||
+      copy_local(name,reinterpret_cast<const void*>(info),sizeof name)!=sizeof name) return 0;
+  const auto len=strnlen(name,sizeof name);
+  if (!len || len==sizeof name) return 0;
+  registered=true;
+  return account_wait::endpoint({name,len});
+}
+#endif
+
 uint32_t port_construct(uint64_t options_ptr, uint64_t context, int* kr_out) {
   uint32_t flags = 0;
   if (options_ptr) memcpy(&flags, reinterpret_cast<void*>(options_ptr), 4);
+#if defined(MINE_ACCOUNT_WAITS)
+  const int saved=errno;
+  bool registered=false;
+  const auto job=launchd_service_job(options_ptr,flags,registered);
+  errno=saved;
+#endif
   IpcHold h;
   int result = 0;
   const uint32_t n = new_port_locked(Kind::kNormal, result);
@@ -3811,6 +4077,12 @@ uint32_t port_construct(uint64_t options_ptr, uint64_t context, int* kr_out) {
   Entry* e = entry(n);
   const uint32_t id = e->port;
   g->ports[id].context = context;
+#if defined(MINE_ACCOUNT_WAITS)
+  if (registered) {
+    g->service_registered=true;
+    g->ports[id].account_job=job;
+  }
+#endif
   if (flags & 0x10 /*MPO_INSERT_SEND_RIGHT*/) {
     e->send_urefs = 1;
     g->ports[id].srights++;
@@ -4377,6 +4649,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                 g_sender_times.record(reinterpret_cast<uintptr_t>(m),entering,call.epoch,worker);
             }
             record_request(dest_id,*m);
+#endif
+#if defined(MINE_ACCOUNT_WAITS)
+            account_request(dest_id,*m);
 #endif
             enqueue(dest_id, m);
           } else {
