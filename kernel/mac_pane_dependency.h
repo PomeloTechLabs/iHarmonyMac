@@ -61,6 +61,16 @@ inline constexpr std::string_view control_center=
     "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter";
 inline constexpr std::string_view finder=
     "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder";
+inline constexpr std::string_view activity_monitor=
+    "/System/Applications/Utilities/Activity Monitor.app/Contents/MacOS/Activity Monitor";
+inline constexpr std::string_view maps_app="/System/Applications/Maps.app/Contents/MacOS/Maps";
+inline constexpr std::string_view chess_app="/System/Applications/Chess.app/Contents/MacOS/Chess";
+inline constexpr std::string_view phone_app="/System/Applications/Phone.app/Contents/MacOS/Phone";
+inline constexpr std::string_view facetime_app="/System/Applications/FaceTime.app/Contents/MacOS/FaceTime";
+constexpr bool game_or_call_client(Service kind, std::string_view image) {
+  return kind==CallHistory ? (image==phone_app || image==facetime_app) :
+         (kind==ChessPolicy || kind==ChessGame) && image==chess_app;
+}
 inline constexpr std::string_view calendar_app="/System/Applications/Calendar.app/Contents/MacOS/Calendar";
 inline constexpr std::string_view calendar_agent=
     "/System/Library/PrivateFrameworks/CalendarDaemon.framework/Support/calaccessd";
@@ -91,11 +101,16 @@ inline Service endpoint(const uint8_t* bytes, size_t n, bool application=false,
     if (end == body.npos) break;
     auto name = body.substr(0,end);
     auto hit = interface_name(name);
+    // Preserve the original lookup result for every other client.
+    if (game_or_call(hit) && (application || !image.empty()) &&
+        (!application || !game_or_call_client(hit,image))) hit=Unknown;
+    if ((hit==MapsSync || hit==GeoAnalytics) && application && image!=maps_app) return Unknown;
     // Finder uses the same agent as the Storage pane at login. Only
     // Finder can sponsor its non-public lookup from a GUI process.
     // This observes the original request. No port or right is created.
     if (application && hit==Cache && name!="com.apple.cache_delete.public" && image!=finder)
       return Unknown;
+    if (hit==Sysmond && application && image!=activity_monitor) return Unknown;
     if (hit && result) return Unknown;
     if (hit) result = hit;
     body.remove_prefix(end+1);
@@ -213,18 +228,21 @@ struct Binding {
   int task;
   uint32_t port, incarnation, epoch;
   uint64_t bound_ns;
-  bool desktop_cache{}, desktop_local{};
-  template<class Table>
-  Caller queued(const Table& table, int launchd, bool require_work=false) const {
+  bool desktop_cache{}, desktop_local{}, rechecked{};
+  // Called under the IPC lock. A false return means the visitor stopped
+  // early or the bounded scan could not establish uniqueness.
+  template<class Table,class Visit>
+  bool handshakes(const Table& table, int launchd, Visit visit) const {
     if (!identity || task < 0 || size_t(task) >= std::size(table.tasks) ||
-        !port || port >= std::size(table.ports)) return {};
+        !port || port >= std::size(table.ports)) return true;
     const auto& client = table.tasks[task];
     const auto& service = table.ports[port];
     if (!client.used || client.identity != identity || client.pid <= 1 ||
         !service.used || !service.alive || service.recv_task != launchd ||
-        service.incarnation != incarnation || service.receiver_epoch != epoch) return {};
+        service.incarnation != incarnation || service.receiver_epoch != epoch) return true;
     unsigned visited = 0;
-    for (auto* m = service.head; m && visited++ < 32; m = m->next) {
+    auto* m = service.head;
+    for (; m && visited++ < 32; m = m->next) {
       if (m->sender_pid != client.pid || m->sender_uid != 501 || !m->sender_asid) continue;
       for (unsigned i = 0; i < m->ndesc && i < 8; ++i) {
         const auto& d = m->descs[i];
@@ -233,14 +251,23 @@ struct Binding {
         const auto& channel = table.ports[d.port];
         if (channel.used && channel.alive && channel.recv_task == -1 &&
             channel.incarnation == d.incarnation &&
-            (!require_work || (channel.head && channel.head->sender_pid==client.pid &&
-                               channel.head->sender_uid==501 && channel.head->sender_asid==m->sender_asid)))
-          return {client.pid, task, m->sender_asid, bound_ns,0,0,0,
-                  require_work ? QueuedWork{identity,port,incarnation,epoch,d.port,d.incarnation}
-                               : QueuedWork{}};
+            !visit(client.pid,m->sender_asid,d,channel)) return false;
       }
     }
-    return {};
+    return !m;
+  }
+  template<class Table>
+  Caller queued(const Table& table, int launchd, bool require_work=false) const {
+    Caller result{};
+    handshakes(table,launchd,[&](int pid,uint32_t session,const auto& d,const auto& channel) {
+      if (require_work && (!channel.head || channel.head->sender_pid!=pid ||
+          channel.head->sender_uid!=501 || channel.head->sender_asid!=session)) return true;
+      result={pid,task,session,bound_ns,0,0,0,
+              require_work ? QueuedWork{identity,port,incarnation,epoch,d.port,d.incarnation}
+                           : QueuedWork{}};
+      return false;
+    });
+    return result;
   }
 };
 
@@ -294,6 +321,53 @@ Caller unique_client(const Table& table, int launchd, const Binding (&bindings)[
   return result;
 }
 
+// launchd may try to spawn between a move-receive handshake and the
+// first application message. Only these exact-client jobs get one
+// observation of that gap. An empty channel never authorizes a launch.
+constexpr bool check_first_message(Service kind) {
+  return kind==MapsSync || kind==GeoAnalytics || kind==Sysmond || game_or_call(kind);
+}
+struct FirstMessage {
+  int pid{}, task{};
+  uint32_t session{}, channel_epoch{};
+  uint64_t bound_ns{};
+  QueuedWork link{};
+  bool operator==(const FirstMessage&) const = default;
+  static constexpr uint64_t fresh_ns=5000000ull;
+  template<class Table,size_t N>
+  static FirstMessage snapshot(const Table& table,int launchd,Binding (&bindings)[N],
+                               uint64_t now,bool initial) {
+    FirstMessage only{};
+    Binding* owner=nullptr;
+    for (auto& b:bindings) {
+      if (!b.identity) continue;
+      const bool complete=b.handshakes(table,launchd,[&](int pid,uint32_t session,
+                                                       const auto& d,const auto& channel) {
+        if (owner || b.desktop_cache || b.desktop_local || !b.bound_ns ||
+            now<b.bound_ns || now-b.bound_ns>fresh_ns ||
+            (initial && (b.rechecked || channel.head))) return false;
+        owner=&b;
+        only={pid,b.task,session,channel.receiver_epoch,b.bound_ns,
+              {b.identity,b.port,b.incarnation,b.epoch,d.port,d.incarnation}};
+        return true;
+      });
+      if (!complete) return {};
+    }
+    if (owner && initial) owner->rechecked=true;
+    return only;
+  }
+  template<class Table,size_t N>
+  Caller finish(const Table& table,int launchd,Binding (&bindings)[N],uint64_t now) const {
+    if (!pid || snapshot(table,launchd,bindings,now,false)!=*this) return {};
+    // Keep the original work check, including uid, audit session and
+    // both port generations. Never transfer a wait to a new binding.
+    const auto client=unique_client(table,launchd,bindings,now,true);
+    if (client.pid!=pid || client.task!=task || client.session!=session ||
+        client.bound_ns!=bound_ns || client.work!=link) return {};
+    return client;
+  }
+};
+
 constexpr bool retry_local(Service kind) {
   return kind==Calendar || kind==Timers || kind==Reminders || kind==CommunicationTrust;
 }
@@ -316,7 +390,7 @@ Caller queued_work(const Table& table,int launchd,const Binding (&bindings)[N],C
 // The caller is a budgeting hint, never a recipient for another reply.
 template<class Table, size_t N>
 Caller service_client(const Table& table,int launchd,const Binding (&bindings)[N],uint64_t now,Service kind) {
-  const auto unique=unique_client(table,launchd,bindings,now,kind==SpotlightIndex || user_provider(kind));
+  const auto unique=unique_client(table,launchd,bindings,now,kind==SpotlightIndex || queued_provider(kind));
   if (kind!=Reminders && kind!=Calendar && kind!=Timers) return unique;
   if (unique.pid) return queued_work(table,launchd,bindings,unique);
   Caller best{};
@@ -432,6 +506,12 @@ struct AppWindow {
       default: return kind<Count && catalog[kind].restore ? 96 : 0;
     }
   }
+  // translationd is not a restored agent. Charge it like an unmeasured
+  // job without admitting it through the local-agent fallback or extending
+  // the original handshake. Keep this amount for the spawn ledger too.
+  static constexpr uint16_t claim_mib(Service kind) {
+    return kind==Translation ? 96 : local_mib(kind);
+  }
   static uint64_t mem_limit(uint64_t base_kib) {
     return base_kib + pressure::DesktopUsage::extra_ceiling_kib();
   }
@@ -487,8 +567,10 @@ struct AppWindow {
   static constexpr uint16_t media_mib=96;
   static constexpr uint16_t retry_mib(Service kind) {
     switch (kind) {
+      case ChessPolicy: case ChessGame: case CallHistory:
+      case Sysmond: return 96;
       case MediaAccounts: return media_mib;
-      case ContentLinks: case AdPrivacy: case GeoUser: return 96;
+      case ContentLinks: case AdPrivacy: case GeoUser: case MapsSync: case GeoAnalytics: return 96;
       case Timers: case Calendar: case Reminders: return local_mib(kind);
       case CommunicationTrust: case AuthenticationAgent: return Interaction::cost(kind);
       case SetStoreUpdate: return store_mib;
@@ -515,7 +597,7 @@ struct AppWindow {
     const bool media=kind==MediaAccounts;
     // These shared agents have no UI slots of their own. Require work
     // from a launching system app and leave all UI positions untouched.
-    if (user_provider(kind) && (ordinary<0 || usage.live>task_limit(174) ||
+    if (queued_provider(kind) && (ordinary<0 || usage.live>task_limit(174) ||
         input.spare_mib!=640 || now<caller.bound_ns || now-caller.bound_ns>10500000000ull))
       return -1;
     // A new job leaves a window reserve. Only the second half of an
@@ -542,8 +624,19 @@ struct AppWindow {
           caller.bound_ns<launch.time || caller.bound_ns-launch.time>demand.interval ||
           (!local && now-launch.time>30000000000ull)) continue;
       const auto& app=table[launch.slot];
+      if (kind==Sysmond && (!caller.work.identity || !caller.work.channel || !app.used || app.exited ||
+                            std::string_view(app.path)!=activity_monitor)) return -1;
       const bool interactive=process_service(kind) || kind==AuthenticationAgent || kind==DeviceCheck;
       if (kind==DeviceCheck && now-launch.time>demand.interval) return -1;
+      // The first window can be waiting for its store before Finder
+      // gives up focus. Require the same live Maps client and queued work.
+      // Recheck the owner at grant time. Never charge an unrelated
+      // app or a lookup without a queued XPC message. Use the existing
+      // ordinary slot, launch headroom and shared three-grant limit.
+      if (game_or_call(kind) && (!app.used || app.exited || !game_or_call_client(kind,app.path) ||
+          !caller.work.identity || !caller.work.port || !caller.work.channel)) return -1;
+      if ((kind==MapsSync || kind==GeoAnalytics) && (!app.used || app.exited || std::string_view(app.path)!=maps_app ||
+          !caller.work.identity || !caller.work.port || !caller.work.channel)) return -1;
       if (!app.used || app.exited || !app.gui_client || app.ppid!=1 || app.pid!=caller.pid ||
           app.host_pid<=0 || !app.start_ticks || app.task!=caller.task || app.cred.euid!=501 ||
           (!interactive && !mac_apps::system_application(app.path)) ||
@@ -664,7 +757,7 @@ struct AppWindow {
             Service kind=MediaAccounts, const uint64_t* groups=nullptr, Interaction input={},
             int32_t next_pid=0, uint64_t pending=0, unsigned ordinary_limit=0) {
     // An ordinary desktop provider may only borrow through client_retry().
-    if (kind==DeviceCheck || user_provider(kind) || !matches_client(kind,true) || !room || size_t(ordinary)>=N || table[ordinary].used ||
+    if (kind==DeviceCheck || queued_provider(kind) || !matches_client(kind,true) || !room || size_t(ordinary)>=N || table[ordinary].used ||
         caller.pid<=1 || caller.task<0 || !caller.session ||
         (session && session->info.session!=caller.session) ||
         !usage.live || !usage.kib || usage.kib>=pressure::DesktopUsage::active_ceiling_kib())
@@ -686,6 +779,7 @@ struct AppWindow {
       const bool focused=input.front==caller.pid && input.since>=launch.time && input.seen>=input.since &&
           input.seen<=now && now-input.seen<=1000000000ull;
       const pressure::DesktopUsage raw{usage.kib,usage.measured,usage.live,pending};
+      if (kind==Translation && !raw.fits_launch(input.spare_mib,claim_mib(kind))) continue;
       if (kind==CommunicationTrust && !raw.fits_launch(input.spare_mib,Interaction::cost(kind))) continue;
       const bool launch_fits=Interaction::cost(kind) && recent &&
           (input.cold(caller,kind,launch.time,now) || focused) && raw.fits_launch(input.spare_mib,providers);

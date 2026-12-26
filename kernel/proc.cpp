@@ -51,6 +51,8 @@
 #include "mac_abi.h"
 #include "../sdk/include/mine/kinfo_abi.h"
 #include "mac_process_list.h"
+#include "mac_task_metrics.h"
+#include "mac_proc_identity.h"
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -2904,6 +2906,7 @@ struct Proc {
   task_memory::ServiceBudget<kMaxProcs>::Parent cow_parent;
   std::atomic<uint64_t> cow_text_kib;
 #endif
+  std::atomic<uint32_t> workqueue_count;
   uint64_t content_owner, content_birth;
   bool used;
   bool exited;
@@ -2963,6 +2966,11 @@ struct BundleRead {
 struct Table {
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
   task_memory::ServiceBudget<kMaxProcs> service_memory;
+#if defined(MINE_TECH_PREVIEW)
+  using Reports = TaskReports<task_memory::ServiceBudget<kMaxProcs>>;
+  Reports reports;
+  Reports::Snapshot report[kMaxProcs];
+#endif
 #endif
   BundleRead bundle_reads[32];
   shm::Lock lock;
@@ -3127,8 +3135,8 @@ uint64_t parse_start_ticks(const char* record) {
   return !errno && *end == ' ' ? value : 0;
 }
 
-uint64_t host_start_ticks(pid_t pid) {
-  char path[64], record[1024];
+uint64_t read_host_stat(pid_t pid, char (&record)[1024]) {
+  char path[64];
   snprintf(path, sizeof path, "/proc/%d/stat", pid);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return 0;
@@ -3138,6 +3146,11 @@ uint64_t host_start_ticks(pid_t pid) {
   if (n <= 0) return 0;
   record[n] = 0;
   return parse_start_ticks(record);
+}
+
+uint64_t host_start_ticks(pid_t pid) {
+  char record[1024];
+  return read_host_stat(pid, record);
 }
 
 void bind_host_pid(Proc& process, pid_t pid) {
@@ -4185,6 +4198,13 @@ static int resolve_program(const char* requested, char* host, char* absolute, co
   const bool relative = loader::macos_profile() && requested[0] != '/';
   if (int e = path::resolve(requested, true, host, relative ? absolute : nullptr)) return e;
   image = relative ? absolute : requested;
+  if (const char* alternate = mac_apps::alternate_program(loader::macos_profile(), requested, [&] {
+        struct stat st{};
+        return path::lstat(host, &st) < 0 && errno == ENOENT;
+      })) {
+    if (int e = path::resolve(alternate, true, host)) return e;
+    image = alternate;
+  }
   if (loader::macos_profile() && strlen(image) >= sizeof(g_exe_path)) return d::ENAMETOOLONG_;
   return 0;
 }
@@ -4976,7 +4996,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 #endif
         // Reserve the full provider cost. No shared-page credit for interactive agents.
         bool paired=false;
-        const auto local=pane_dependency::AppWindow::local_mib(pane_job);
+        const auto local=pane_dependency::AppWindow::claim_mib(pane_job);
         const auto app_usage=(local || pane_job==pane_dependency::DeviceCheck || pane_dependency::Interaction::cost(pane_job) || pane_dependency::process_service(pane_job)) ? usage : foreground_usage(usage,ordinary);
         {
           shm::Hold audit_hold(g->audit_lock);
@@ -6514,6 +6534,16 @@ bool bsd_state(int32_t pid, BsdState& result) {
   return true;
 }
 
+trap::Sys kern_procargs2(int32_t pid, uint64_t buffer, uint64_t length) {
+  mac_process::ProcArgs<sizeof(g_exe_path)> args{};
+  auto snapshot = [](auto& record, int32_t target) {
+    shm::Hold hold(g->lock);
+    return record.capture(by_pid(target), cred().euid);
+  };
+  const int error = args.query(pid, buffer, length, snapshot, extension_copy);
+  return error ? trap::Sys::fail(error) : trap::Sys::ok();
+}
+
 trap::Sys kern_proc(unsigned n, int selector, int id, uint64_t buffer, uint64_t length) {
   using namespace mac_process;
   if (!valid(n, selector)) return trap::Sys::fail(d::EINVAL_);
@@ -6625,12 +6655,13 @@ void publish_service_memory() {
   const int host=getpid();
   DesktopBudget::Key key{};
   const auto now=service_clock_ns();
-  bool probe=false;
+  bool probe=false, counters=false;
   {
     shm::Hold h(g->lock);
     const auto& p=self();
     if (!p.used || p.exited || p.host_pid!=host || !p.start_ticks) return;
     key=DesktopBudget::key(p);
+    counters=g->reports.active(now);
 #if defined(MINE_TRIAL_WEB_RECOVERY)
     // Use the existing staggered self-reports. Never scan other processes
     // or read smaps while holding a shared lock or on the input path.
@@ -6645,8 +6676,15 @@ void publish_service_memory() {
   if (!task_memory::read_status(host,sample)) return;
   probe=probe && sample.swap>=(1ull<<20);
   const auto shared=probe ? task_memory::self_shared_swap(sample.swap) : 0;
+  TaskMetrics metrics{sample.size, sample.rss, sample.footprint()};
+  if (counters) {
+    char stat[1024];
+    if (read_host_stat(host, stat) == key.start)
+      metrics.counters(stat, sysconf(_SC_CLK_TCK), commpage::frequency());
+  }
   shm::Hold h(g->lock);
-  g->service_memory.record(g_self,self(),key,now,sample,probe,shared);
+  if (g->service_memory.record(g_self,self(),key,now,sample,probe,shared))
+    g->report[g_self] = {key, now, sample, metrics};
 }
 #endif
 
@@ -6773,12 +6811,12 @@ pressure::PoolOwner sample_service_memory(pressure::DesktopUsage& footprint,bool
 }
 #endif
 
-uint32_t task_memory_info(int32_t pid, int flavor, int32_t* out, uint32_t cap) {
-  if (pid <= 0 || !task_memory::count(flavor, cap)) return 0;
-  task_memory::Sample sample{};
-  const int32_t caller = self_pid();
-  if (pid == caller) {
-    if (!task_memory::read_status(getpid(), sample)) return 0;
+// Keep the stat record already used to check the native PID when BSD also
+// needs CPU and thread totals. No extra remote procfs reads or shared cache.
+static bool task_sample(int32_t pid, task_memory::Sample& sample, char (*stat)[1024]) {
+  if (pid == self_pid()) {
+    if (!task_memory::read_status(getpid(), sample)) return false;
+    if (stat && !read_host_stat(getpid(), *stat)) (*stat)[0] = 0;
   } else {
     // Avoid holding the shared table lock over procfs I/O. Reject exit,
     // exec or native PID reuse while the snapshot was in flight.
@@ -6788,18 +6826,26 @@ uint32_t task_memory_info(int32_t pid, int flavor, int32_t* out, uint32_t cap) {
     {
       shm::Hold h(g->lock);
       auto* p = by_pid(pid);
-      if (!p || p->exited || !p->start_ticks || p->host_pid <= 0) return 0;
+      if (!p || p->exited || !p->start_ticks || p->host_pid <= 0) return false;
       host = p->host_pid;
       start = p->start_ticks;
       execs = p->execs.load();
     }
-    if (host_start_ticks(host) != start || !task_memory::read_status(host, sample) ||
-        host_start_ticks(host) != start) return 0;
+    if (host_start_ticks(host) != start || !task_memory::read_status(host, sample)) return false;
+    if ((stat ? read_host_stat(host, *stat) : host_start_ticks(host)) != start) return false;
     shm::Hold h(g->lock);
     auto* p = by_pid(pid);
     if (!p || p->exited || p->host_pid != host || p->start_ticks != start ||
-        p->execs.load() != execs) return 0;
+        p->execs.load() != execs) return false;
   }
+  return true;
+}
+
+uint32_t task_memory_info(int32_t pid, int flavor, int32_t* out, uint32_t cap) {
+  if (pid <= 0 || !task_memory::count(flavor, cap)) return 0;
+  task_memory::Sample sample{};
+  if (!task_sample(pid, sample, nullptr)) return 0;
+  const int32_t caller = self_pid();
   // A fork inherits static variables. Key the first-use trace by caller.
   static std::atomic<int32_t> last[4]{};
   if (log_on(Log::kLoad) && last[flavor-20].load() != caller &&
@@ -6815,19 +6861,78 @@ uint64_t stats_ticket(int32_t pid) {
   return p ? mac_process::ticket(self(), *p, cred().euid) : 0;
 }
 
+// Called under the local worker lock on successful registration, retirement
+// or reset. Never take the shared process lock in the worker creation path.
+void publish_workqueue_count(uint32_t count) {
+  if (g && g_self >= 0) self().workqueue_count.store(count, std::memory_order_relaxed);
+}
+
+bool read_workqueue_info(uint64_t ticket, WorkqueueInfo& out) {
+  if (!ticket) return false;
+  shm::Hold hold(g->lock);
+  const auto* p = by_pid(int32_t(ticket));
+  if (!p || ticket != mac_process::ticket(self(), *p, cred().euid)) return false;
+  out = {p->workqueue_count.load(std::memory_order_relaxed)};
+  return true;
+}
+
+// Some OHOS releases expose procfs only to the process itself. Preserve
+// the original authorization for every read, including a transferred task
+// name. Never use a cached sample for self or after exit, exec or slot reuse.
+static bool reported_metrics(uint64_t ticket, TaskMetrics& out, task_memory::Sample* memory) {
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+  const auto pid = int32_t(ticket);
+  if (!ticket || pid == self_pid()) return false;
+  shm::Hold hold(g->lock);
+  const auto* p = by_pid(pid);
+  if (!p || ticket != mac_process::ticket(self(), *p, cred().euid)) return false;
+  const auto* report = g->reports.read(g->report[p - g->procs], *p, service_clock_ns());
+  if (!report) return false;
+  out = report->metrics;
+  if (memory) *memory = report->memory;
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool read_task_metrics(uint64_t ticket, TaskMetrics& out) {
+  if (reported_metrics(ticket, out, nullptr)) return true;
+  const int32_t pid = int32_t(ticket);
+  if (!ticket || ticket != stats_ticket(pid)) return false;
+  task_memory::Sample sample{};
+  char stat[1024];
+  if (!task_sample(pid, sample, &stat)) return false;
+  TaskMetrics m{sample.size, sample.rss, sample.footprint()};
+  m.counters(stat, sysconf(_SC_CLK_TCK), commpage::frequency());
+  if (ticket != stats_ticket(pid)) return false;
+  out = m;
+  return true;
+}
+
 unsigned read_stats(uint64_t ticket, int flavor, int32_t* out, unsigned cap) {
   const int pid = int32_t(ticket);
   if (!ticket || ticket != stats_ticket(pid)) return 0;
   unsigned count = 0;
+  TaskMetrics metrics{};
+  task_memory::Sample memory{};
+  const bool reported = reported_metrics(ticket, metrics, &memory);
+  if (reported && metrics.threads && flavor == 3)
+    return metrics.times(commpage::frequency(), out, cap);
+  if (reported && metrics.threads && flavor == 21) return metrics.power(out, cap);
   if (flavor == 18 || flavor == 20) {
     int32_t basic[12]{};
-    if (task_memory_info(pid, 20, basic, 12) != 12) return 0;
+    if (reported) task_memory::pack(memory, 20, basic, 12);
+    else if (task_memory_info(pid, 20, basic, 12) != 12) return 0;
     if (flavor == 18) count = mac_process::basic(basic, out, cap);
     else if (cap >= 12) {
       memcpy(out, basic, sizeof basic);
       count = 12;
     }
-  } else if (flavor == 3) {
+  } else if (flavor == 23) {  // TASK_VM_INFO_PURGEABLE via task_read_for_pid
+    count = reported ? task_memory::pack(memory, flavor, out, cap) : task_memory_info(pid, flavor, out, cap);
+  } else if (flavor == 3 || flavor == 21) {
+    if (flavor == 21 && cap < 12) return 0;
     int host;
     uint64_t start;
     {
@@ -6837,17 +6942,15 @@ unsigned read_stats(uint64_t ticket, int flavor, int32_t* out, unsigned cap) {
       host = p->host_pid;
       start = p->start_ticks;
     }
-    char path[64], stat[1024];
-    snprintf(path, sizeof path, "/proc/%d/stat", host);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    ssize_t n;
-    do { n = read(fd, stat, sizeof stat - 1); } while (n < 0 && errno == EINTR);
-    close(fd);
-    if (n <= 0) return 0;
-    stat[n] = 0;
-    if (parse_start_ticks(stat) != start) return 0;
-    count = mac_process::times(stat, sysconf(_SC_CLK_TCK), out, cap);
+    char stat[1024];
+    if (read_host_stat(host, stat) != start) return 0;
+    if (flavor == 3) {
+      count = mac_process::times(stat, sysconf(_SC_CLK_TCK), out, cap);
+    } else {
+      TaskMetrics m{};
+      if (!m.counters(stat, sysconf(_SC_CLK_TCK), commpage::frequency())) return 0;
+      count = m.power(out, cap);
+    }
   }
   return count && ticket == stats_ticket(pid) ? count : 0;
 }

@@ -444,6 +444,7 @@ void start_worker(const Request& rq) {
     logf("ikernel: workqueue: thread failed %d", err);
     return;
   }
+  if (loader::macos_profile()) proc::publish_workqueue_count(g_nworkers);
   ILOG(kTrap, "  workq: new worker port %#x flags %#x", w->port, rq.upcall_flags);
 }
 
@@ -517,6 +518,7 @@ bool park_until_request(Worker* w) {
     *link = w->next_idle;
     g_workers[i] = g_workers[--g_nworkers];
     g_workers[g_nworkers] = nullptr;
+    if (loader::macos_profile()) proc::publish_workqueue_count(g_nworkers);
     return false;
   }
   return true;
@@ -600,6 +602,7 @@ void reset_after_fork() {
   g_peer_activity.store(0, std::memory_order_relaxed);
   g_serving_coop = false;
   g_nworkers = 0;
+  if (loader::macos_profile()) proc::publish_workqueue_count(0);
   g_constrained = 0;
   g_narrow_calls = g_narrow_yes = 0;
   g_npending = 0;

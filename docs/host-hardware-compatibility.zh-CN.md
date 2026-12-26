@@ -40,6 +40,8 @@
 
 [MacHostDevices](../harmony/entry/src/main/ets/runtime/MacHostDevices.ets) 复用会话定时器，正常每 5 秒在任务池采样。一次读取超过 10 秒会失效，最多保留两个未返回的任务。单个提供方失败按未知处理。默认网络切换会使未完成的旧查询失效，无法注册事件时保留轮询。
 
+[鸿蒙 Wi-Fi 信息](../harmony/entry/src/main/ets/components/HostWifiInfo.ets)在运行配置和会话设置中显示。仅在面板可见且默认网络为 Wi-Fi 时读当前连接，间隔 5 秒。鸿蒙允许时显示名称、频率及信号强度。网络切换时清空旧值，隐藏或被系统脱敏的名称留空。此版本新增 `GET_WIFI_INFO`，不读取已保存网络、扫描、选网或控制开关。网络名只留在可见组件，不写日志、持久化或传给来宾。
+
 [共享状态](../kernel/mac_host_devices.h) 在每次桌面启动时创建。来宾只读映射一个 64 位原子值，含单调时钟时间戳，超过 30 秒失效。断开清空旧会话。新通道不携带网络名、硬件标识或凭据。网络地址和 DNS 继续走既有 configd 通道。无法创建状态通道时保留原启动路径，只有子进程明确拒绝参数且没有有效 PID 时才退回原描述符列表重试一次。
 
 [音频驱动](../guest/audio/output_controls.patch) 复用固定版本的 iDroid 源文件和时钟补丁。旧卷仅在原版驱动长度、SHA-256、清单、文件类型、权限和目录内容满足检查后才升级。[安装逻辑](../kernel/mac_audio_install.h) 原子交换同级目录，并保留旧版在 HAL 目录的 `.mine-speaker.pre-controls`。备份冲突或目录交换不受支持时不覆盖已有文件，若旧驱动仍完整则保留旧音频路径。日志 `macOS local desktop PCM ready=1 controls=1` 表示新驱动已准备好，不能据此判断实际播放成功。

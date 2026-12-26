@@ -3052,7 +3052,9 @@ class Host {
       const auto waiting = std::chrono::steady_clock::now();
       const auto deadline = waiting + std::chrono::milliseconds(budget_ms);
       const auto complete = [&] { return presents_.find(id) == presents_.end(); };
+      bool saw_compile = false;
       if (!panel_done_.wait_until(hold, waiting + std::chrono::milliseconds(40), complete)) {
+        saw_compile = rvg_ohos_compiling && rvg_ohos_compiling() > 0;
         // Never hold present_lock_ across a device callback. The service
         // thread must be able to retire this exact ID during the recheck.
         hold.unlock();
@@ -3061,18 +3063,16 @@ class Host {
       }
       answered = panel_done_.wait_until(hold, deadline, complete) &&
                  id == panel_sequence_ && panel_accepted_;
-      if (!answered && !complete() && rvg_ohos_compiling && rvg_ohos_compiling() > 0) {
-        // A driver VkPipeline compile is actively running on this device.
-        // Extend the single-frame present deadline so first-time shader
-        // compiles do not falsely trigger CPU readback fallback.
+      if (!answered && !complete() && rvg_ohos_compiling && (saw_compile || rvg_ohos_compiling() > 0)) {
+        // Device-wide activity is only a hint to wait. A compile may have
+        // ended between the progress check and the normal deadline. Only
+        // this request's accepted reply and a real swap can avoid readback.
         constexpr int kCompileGraceMs = 450;
         const auto max_deadline = waiting + std::chrono::milliseconds(kCompileGraceMs);
-        while (!complete() && std::chrono::steady_clock::now() < max_deadline &&
-               rvg_ohos_compiling() > 0) {
-          const auto step = std::min(max_deadline,
-                                     std::chrono::steady_clock::now() + std::chrono::milliseconds(40));
-          if (panel_done_.wait_until(hold, step, complete)) break;
-        }
+        idroid::mac_gpu::wait_for_compile_reply(
+            max_deadline, [] { return std::chrono::steady_clock::now(); },
+            [] { return rvg_ohos_compiling() > 0; },
+            [&](auto until) { return panel_done_.wait_until(hold, until, complete); });
         answered = complete() && id == panel_sequence_ && panel_accepted_;
         if (answered) {
           effective_budget_ms = kCompileGraceMs;

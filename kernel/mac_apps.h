@@ -4,6 +4,18 @@
 #include <string_view>
 
 namespace idroid::mac_apps {
+// 26B131 com.apple.bluetoothuiservice.plist spells the binary as a
+// flat bundle. Keep normal stat/open behavior and never search other
+// bundles. The caller resolves the selected image and checks X_OK.
+inline constexpr char bluetooth_flat[] =
+    "/System/Library/CoreServices/BluetoothUIService.app/BluetoothUIService";
+inline constexpr char bluetooth_image[] =
+    "/System/Library/CoreServices/BluetoothUIService.app/Contents/MacOS/BluetoothUIService";
+template<class Missing>
+const char* alternate_program(bool desktop, std::string_view requested, Missing missing) {
+  return desktop && requested == bluetooth_flat && missing() ? bluetooth_image : nullptr;
+}
+
 // Input is a logical guest path. The caller handles Data aliases. Only the
 // single-user Applications directory is eligible, never a user's whole home.
 inline std::string_view user_relative(std::string_view path) {

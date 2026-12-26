@@ -202,6 +202,7 @@ def check_permissions(module, bundle):
                 "ohos.permission.FILE_ACCESS_PERSIST"}
     if bundle == "com.pomelotech.hsm":
         expected.add("ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY")
+        expected.add("ohos.permission.GET_WIFI_INFO")
     names = [p["name"] for p in module.get("requestPermissions", [])]
     actual = set(names)
     require(len(actual) == len(names), "duplicate permission declaration")

@@ -6,6 +6,21 @@
 
 namespace idroid::mac_gpu {
 
+// Called only after a compile was observed during the normal present wait.
+// The compiler can drop its busy count before the queue posts the answer.
+// Allow one final wait for that answer, within the original hard deadline.
+template<class Time, class Now, class Compiling, class Wait>
+void wait_for_compile_reply(Time deadline, Now now, Compiling compiling, Wait wait) {
+  using namespace std::chrono_literals;
+  for (;;) {
+    const auto start = now();
+    if (start >= deadline) return;
+    const bool active = compiling();
+    const auto step = start + (active ? 40ms : 20ms);
+    if (wait(step < deadline ? step : deadline) || !active) return;
+  }
+}
+
 // Only the serial swap stream changes the retry policy. Readback threads
 // can report a completed GPU transfer, never present a saved frame.
 class PanelRecovery {

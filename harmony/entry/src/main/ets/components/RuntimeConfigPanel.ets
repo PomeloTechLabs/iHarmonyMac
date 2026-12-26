@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { TECH_PREVIEW } from '../runtime/MacStorage';
 import { common } from '@kit.AbilityKit';
+import { HostWifiInfo } from './HostWifiInfo';
 import { EnvironmentStatus, LaunchPreferences } from '../model/MacModels';
 import { MacPreferences } from '../runtime/MacPreferences';
 import { MacRuntimeManager } from '../runtime/MacRuntimeManager';
@@ -34,7 +35,6 @@ export struct RuntimeConfigPanel {
 
   @State private diagnosticsExpanded: boolean = false;
   @StorageLink('macHostNetwork') private network: string = '检测中';
-  @StorageLink('macHostWifi') private wifi: string = '检测中';
   @StorageLink('macHostBluetooth') private bluetooth: string = '检测中';
   @StorageLink('macHostPower') private power: string = '检测中';
   @StorageLink('macHostAudio') private audioOutput: string = '检测中';
@@ -202,13 +202,13 @@ export struct RuntimeConfigPanel {
       Column({ space: 12 }) {
         Text('鸿蒙宿主硬件').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.mac_text'))
         this.deviceRow('默认网络', () => this.network)
-        this.deviceRow('Wi-Fi', () => this.wifi)
+        HostWifiInfo()
         this.deviceRow('蓝牙', () => this.bluetooth)
         this.deviceRow('首选媒体输出', () => this.audioOutput)
         this.deviceRow('电池', () => this.power)
         HostInputStatus()
         Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
-        Text('macOS 共享鸿蒙的网络和音频输出。请在鸿蒙控制中心切换网络、配对蓝牙设备或选择耳机。')
+        Text('macOS 共享鸿蒙的音频输出。请在鸿蒙控制中心配对蓝牙设备或选择耳机。')
           .fontSize(12).fontColor($r('app.color.mac_muted')).lineHeight(18)
       }
       .width('100%').padding(20).borderRadius(18)

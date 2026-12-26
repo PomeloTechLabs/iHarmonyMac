@@ -35,7 +35,9 @@ inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
     "telephonyutilities.callservicesd", "sidecar-relay", "rapportd-user",
     "sharingd", "cmfsyncagent",
     "CallHistorySyncHelper", "chronod",
-    "sociallayerd", "routined", "CoreLocationAgent", "Maps.mapssyncd",
+    // Keep CoreLocationAgent and Maps.mapssyncd available on demand.
+    // Their stock 26B131 plists have neither RunAtLoad nor KeepAlive.
+    "sociallayerd", "routined",
     "biomesyncd", "BiomeAgent", "ContextStoreAgent", "knowledge-agent",
     "suggestd", "triald", "replicatord", "Siri.agent",
     "amp.mediasharingd", "appplaceholdersyncd",

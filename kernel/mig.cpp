@@ -10,6 +10,7 @@
 #include <sys/uio.h>
 #include "host_memory.h"
 #include "mac_host_memory.h"
+#include "mac_host_cpu.h"
 #include "loader.h"
 #include <unistd.h>
 
@@ -472,14 +473,54 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.ports(&name, &disp, 1);
       return 0;
     }
+    case gen::MIG_host_processor_info: {
+      // Host request 204: header, NDR, flavor. ReplySpec serializes one
+      // OOL descriptor followed by NDR, processor count and word count.
+      if (!loader::macos_profile() || (kind != Kobj::kHost && kind != Kobj::kHostPriv)) {
+        n = r.simple(MIG_BAD_ID);
+        return 0;
+      }
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 36) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      // The synchronous kernel_send copies this payload after serve returns.
+      static thread_local std::vector<uint32_t> words;
+      const int count = ncpu();
+      if (!host_cpu::fill(words, count, arg<uint32_t>(rq, 0), host_cpu::sample)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      ReplySpec sp;
+      sp.has_ool = true;
+      sp.ool = words.data();
+      sp.ool_len = uint32_t(words.size() * sizeof(uint32_t));
+      sp.u32(uint32_t(count));
+      sp.u32(uint32_t(words.size()));
+      n = r.spec(sp);
+      return 0;
+    }
     case gen::MIG_host_info: case gen::MIG_host_statistics64_from_user: case gen::MIG_host_statistics_from_user: {
+      const bool stats = loader::macos_profile() && rq.id != gen::MIG_host_info;
+      if (stats && ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 40)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
       if (cnt > 128) cnt = 128;
       uint32_t got;
-      if (loader::macos_profile() && rq.id != gen::MIG_host_info && (flavor == 2 || flavor == 4)) {
-        if ((flavor == 4 && rq.id != gen::MIG_host_statistics64_from_user) ||
-            (rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 40) {
+      if (stats && flavor == 3) {  // HOST_CPU_LOAD_INFO, not HOST_SCHED_INFO
+        std::vector<uint32_t> words;
+        if ((kind != Kobj::kHost && kind != Kobj::kHostPriv) || cnt < host_cpu::kLoadWords ||
+            !host_cpu::fill(words, ncpu(), host_cpu::kLoad, host_cpu::sample)) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+        host_cpu::total(words, buf);
+        got = host_cpu::kLoadWords;
+      } else if (stats && (flavor == 2 || flavor == 4)) {
+        if (flavor == 4 && rq.id != gen::MIG_host_statistics64_from_user) {
           n = r.simple(KERN_INVALID_ARGUMENT);
           return 0;
         }

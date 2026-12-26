@@ -524,6 +524,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   // CTL_NET, PF_ROUTE, protocol 0, address family, NET_RT_IFLIST, interface index.
   if (n == 6 && name[0] == 4 && name[1] == 17 && name[2] == 0 && name[4] == 3)
     return route_iflist(name[3], name[5], a);
+  if (loader::macos_profile() && n == 3 && name[0] == 1 && name[1] == 49) {
+    if (a[4]) return Sys::fail(d::EPERM_);
+    return proc::kern_procargs2(name[2], a[2], a[3]);
+  }
   if (loader::macos_profile() && n >= 2 && name[0] == 1 && name[1] == 14) {
     if (a[4]) return Sys::fail(d::EPERM_);
     return proc::kern_proc(n, n > 2 ? name[2] : -1, n == 4 ? name[3] : 0, a[2], a[3]);

@@ -1,0 +1,86 @@
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -280,6 +280,10 @@
+     planes: [bool; 2],
+     /// The push constant bytes the current segment's command buffer holds.
+     pushed: Pushed,
++    /// A command-wide proof, unlike host_written which resets per segment.
++    /// None means no ordinary draw seen yet. A disqualification is sticky.
++    #[cfg(target_env = "ohos")]
++    readonly_draws: Option<bool>,
+     /// The current segment wrote memory the host may read: its end barrier reaches the host.
+     host_written: bool,
+     /// The vertex buffers bound in the current segment's command buffer: binding, buffer and
+@@ -550,6 +554,8 @@
+                         drawn: None,
+                         planes: [false; 2],
+                         pushed: Pushed::default(),
++                        #[cfg(target_env = "ohos")]
++                        readonly_draws: None,
+                         host_written: false,
+                         vertex: Vec::new(),
+                         tally: Tally::default(),
+@@ -577,6 +583,15 @@
+     fn building<R>(&self, f: impl FnOnce(&mut Building) -> Result<R, Error>) -> Result<R, Error> {
+         let mut state = self.state();
+         f(state.open()?)
++    }
++
++    /// Whether the recorded draws prove shader buffer bindings read-only.
++    /// The consumer still accounts for all non-binding uses, aliases and escapes.
++    /// An open encoder or unavailable recording never authorizes an elision.
++    #[cfg(target_env = "ohos")]
++    pub fn ohos_readonly_draws(&self) -> bool {
++        self.building(|b| Ok(b.readonly_draws == Some(true)))
++            .unwrap_or(false)
+     }
+ 
+     /// Takes what is being recorded for an encoder, until [`close_encoder`](Self::close_encoder).
+@@ -1472,6 +1487,11 @@
+         &mut self.gpu.fences
+     }
+ 
++    #[cfg(target_env = "ohos")]
++    pub(crate) fn ohos_note_draw(&mut self, readonly: bool) {
++        self.readonly_draws = Some(readonly && self.readonly_draws != Some(false));
++    }
++
+     /// A dispatch wrote memory the host may read: the segment's end barrier reaches the host.
+     pub(crate) fn wrote_host(&mut self) {
+         self.host_written = true;
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1598,6 +1598,8 @@
+                     }
+                 }
+             }
++            #[cfg(target_env = "ohos")]
++            building.ohos_note_draw(false);
+             let wrote = building.dispatch_hazards(self.serial, interface, &accesses)?;
+             let written = accesses.overs(interface, true, true);
+             building.overs_after(written, interface.writes_unbound);
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3901,6 +3901,22 @@
+                     .is_some_and(|state| state.inner.compiled.draws.reads_unbound));
+         let building = (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
++        // Use the actual lowered variant, after pass/texture specialization.
++        // Any indirect execution, unknown memory target or possible shader
++        // store keeps the consumer's original conservative synchronization.
++        #[cfg(target_env = "ohos")]
++        building.ohos_note_draw(
++            !commands
++                && !patches
++                && !self.facts.host
++                && matches!(&call, Call::Direct { .. } | Call::Indexed { .. })
++                && self.pipeline.as_ref().is_some_and(|state| {
++                    let d = &state.inner.compiled.draws;
++                    !d.writes_memory
++                        && !d.writes_unbound
++                        && !d.buffers.iter().any(|(_, _, access)| access.writes())
++                }),
++        );
+         if unslotted {
+             building.count(Metric::UnslottedAttachmentReads);
+         }

@@ -1,0 +1,308 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -558,6 +558,10 @@
+     /// The bytes its uses can write: a blit's destinations' ranges, or every byte for any other
+     /// use that can write it; none where its uses can only read it.
+     writes: Ranges,
++    /// All tentative writes came from render buffer bindings. Other writers
++    /// (including escaped copies) rule out the read-only path.
++    #[cfg(target_env = "ohos")]
++    only_render_bindings: bool,
+ }
+ 
+ /// The most byte ranges of a copy a command buffer's uses keep apart ([`Ranges`]): a range apart
+@@ -653,6 +657,10 @@
+         self.note(copied, |u| {
+             u.reads = Ranges::All;
+             if writes {
++                #[cfg(target_env = "ohos")]
++                {
++                    u.only_render_bindings = false;
++                }
+                 u.writes = Ranges::All;
+             }
+         });
+@@ -669,6 +677,8 @@
+                     copied: Arc::clone(copied),
+                     reads: Ranges::EMPTY,
+                     writes: Ranges::EMPTY,
++                    #[cfg(target_env = "ohos")]
++                    only_render_bindings: false,
+                 };
+                 note(&mut use_);
+                 if !use_.reads.is_empty() || !use_.writes.is_empty() {
+@@ -706,6 +716,10 @@
+         ranges: impl IntoIterator<Item = Range<u64>>,
+     ) {
+         self.note(copied, |u| {
++            #[cfg(target_env = "ohos")]
++            if writes {
++                u.only_render_bindings = false;
++            }
+             let used = if writes { &mut u.writes } else { &mut u.reads };
+             for bytes in ranges {
+                 if *used == Ranges::All {
+@@ -731,6 +745,23 @@
+         self.add(buffer.copied(), true);
+     }
+ 
++    /// Render shader bindings alone tentatively count as full writes. A
++    /// separate writer, even a small blit or an escaped use, wins permanently.
++    pub(super) fn render_buffer(&self, buffer: &RtBuffer) {
++        #[cfg(not(target_env = "ohos"))]
++        self.buffer(buffer);
++        #[cfg(target_env = "ohos")]
++        if let Some(copied) = buffer.copied() {
++            self.note(copied, |u| {
++                if u.writes.is_empty() {
++                    u.only_render_bindings = true;
++                }
++                u.reads = Ranges::All;
++                u.writes = Ranges::All;
++            });
++        }
++    }
++
+     /// The command buffer's work reads `buffer` alone (as indices, as an indirect or tessellation
+     /// factor buffer): its copy, where it lies over one.
+     pub(super) fn buffer_read(&self, buffer: &RtBuffer) {
+@@ -775,6 +806,33 @@
+     /// The copies used, taken: none is used since.
+     pub(super) fn take(&self) -> Vec<CopyUse> {
+         std::mem::take(&mut *self.0.lock())
++    }
++}
++
++/// Register every potential writer before PartSync folds parts and before
++/// submission. Keep all ranges intact: uploads, dependency handling, deferred
++/// write-back and completion lifetimes follow their original paths. A writer
++/// on another queue may be submitted after a reader commits, yet run first.
++#[cfg(target_env = "ohos")]
++pub(super) fn register_writers(uses: &[CopyUse], commands: &rt::CommandBuffer) {
++    use std::sync::OnceLock;
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    let mut readonly = None;
++    for u in uses {
++        if u.copied.kind != Kind::Merges || u.writes.is_empty() {
++            continue;
++        }
++        if u.only_render_bindings
++            && *readonly.get_or_insert_with(|| {
++                *ENABLED.get_or_init(|| {
++                    std::env::var_os("MINE_PANEL_READONLY").as_deref()
++                        != Some(std::ffi::OsStr::new("0"))
++                }) && commands.ohos_readonly_draws()
++            })
++        {
++            continue;
++        }
++        u.copied.require_merge();
+     }
+ }
+ 
+@@ -1078,9 +1136,10 @@
+                 skipped += 1;
+                 continue;
+             }
+-            Kind::Merges => u
+-                .copied
+-                .merge_back(u.writes.chunks(&Ranges::EMPTY, u.copied.len)),
++            Kind::Merges => u.copied.merge_back_use(
++                u.writes.chunks(&Ranges::EMPTY, u.copied.len),
++                Some(u),
++            ),
+             Kind::Drops => continue,
+             Kind::Unchanging { .. } => (u.copied.copy_whole(), u.copied.len.to_u64()),
+         };
+@@ -1293,6 +1352,10 @@
+     block: Option<rt::Block>,
+     /// What runs as the copy goes, after it stopped syncing ([`import`]'s `release`).
+     release: Mutex<Option<NoCopyDeallocator>>,
++    /// Sticky for the lifetime of a merging copy, across queues and parts.
++    /// A possible GPU write or a failed baseline promotion requires scans.
++    #[cfg(target_env = "ohos")]
++    force_merge: AtomicBool,
+     /// For [`Kind::Drops`]: whether a command buffer whose uses can write the copy was committed
+     /// since the copy was last written whole with none in flight ([`Self::copy_drops`]).
+     gpu_dirty: AtomicBool,
+@@ -1329,6 +1392,13 @@
+ }
+ 
+ impl Copied {
++    /// A write outside the normal upload path can invalidate the baseline
++    /// even without a command buffer. Announce it before touching the copy.
++    #[cfg(target_env = "ohos")]
++    pub(super) fn require_merge(&self) {
++        self.force_merge.store(true, Ordering::SeqCst);
++    }
++
+     /// The block of rt's that holds the copy; `None` in the tests, whose memory is their own.
+     pub(super) fn block(&self) -> Option<&rt::Block> {
+         self.block.as_ref()
+@@ -1374,6 +1444,8 @@
+             len,
+             block,
+             release: Mutex::new(None),
++            #[cfg(target_env = "ohos")]
++            force_merge: AtomicBool::new(false),
+             gpu_dirty: AtomicBool::new(false),
+             writers_in_flight: AtomicUsize::new(0),
+         })
+@@ -1415,6 +1487,10 @@
+                     }
+                     // Reserve/prepare the promoted baseline page fallibly BEFORE mutating `copy`.
+                     let next = base.try_page_for(&now);
++                    #[cfg(target_env = "ohos")]
++                    if next.is_none() {
++                        self.require_merge();
++                    }
+                     for (i, &w) in now.iter().enumerate() {
+                         if w != old {
+                             // SAFETY: the word lies in the copy's first bytes, 8-aligned.
+@@ -1504,8 +1580,31 @@
+ 
+     /// Writes into the pages the bytes of the copy that differ from the base where the pages'
+     /// still are the base's, and the base takes the copy's: the bytes written.
++    #[cfg(test)]
+     fn merge_back(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
++        self.merge_back_use(chunks, None)
++    }
++
++    /// Elide only the final page scan. Check under the baseline lock so that
++    /// a concurrent failed promotion also pins this copy to full merging.
++    fn merge_back_use(
++        &self,
++        chunks: impl Iterator<Item = Range<usize>>,
++        _use: Option<&CopyUse>,
++    ) -> (u64, u64) {
+         let mut base = self.base.lock();
++        #[cfg(target_env = "ohos")]
++        if _use.is_some_and(|u| u.only_render_bindings)
++            && !self.force_merge.load(Ordering::SeqCst)
++        {
++            drop(base);
++            static FIRST: std::sync::Once = std::sync::Once::new();
++            FIRST.call_once(|| {
++                log::info!(target: "reims_vgpu::startup",
++                    "readonly render binding bytes={}", self.len);
++            });
++            return (0, 0);
++        }
+         let (mut gpu, mut cpu) = ([0_u64; WORDS], [0_u64; WORDS]);
+         let mut written = 0;
+         let mut scanned = 0;
+@@ -1530,6 +1629,10 @@
+                     }
+                     // Reserve/prepare the promoted baseline page fallibly BEFORE mutating `home`.
+                     let next = base.try_page_for(&gpu);
++                    #[cfg(target_env = "ohos")]
++                    if next.is_none() {
++                        self.require_merge();
++                    }
+                     // SAFETY: the chunk lies in the pages, mapped until the copy goes.
+                     unsafe { read_chunk(self.home.as_ptr().add(at), &mut cpu) };
+                     for (i, (&g, &c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -1278,6 +1278,10 @@
+     let Some(contents) = buffer.rt().contents() else {
+         return;
+     };
++    #[cfg(target_env = "ohos")]
++    if let Some(copy) = buffer.copied() {
++        copy.require_merge();
++    }
+     // SAFETY: `HostRange::new`'s contract keeps the `length` bytes at `first` mapped and readable
+     // for the call; the buffer's contents are `length` bytes of a block the platform took for it
+     // alone, mapped for the block's life, so the two do not overlap. The copy is made through raw
+@@ -1420,6 +1424,13 @@
+         Storage::Managed => return None,
+     };
+     let (block, offset) = known_at(device, pin, length, class, None)?;
++    // A pinned buffer can zero part of another object's copy in place.
++    #[cfg(target_env = "ohos")]
++    if zero_from.is_some_and(|from| from < length)
++        && let Some(copy) = super::copied::of(block.id)
++    {
++        copy.require_merge();
++    }
+     match device.rt().new_buffer(block.id, offset, length, zero_from) {
+         // In a copy's block, the buffer holds the copy and syncs it, as the copy's own buffer
+         // does (the module's docs, "A copy at the refusal point").
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -3077,6 +3077,10 @@
+         if len == 0 {
+             return true;
+         }
++        #[cfg(target_env = "ohos")]
++        if let Some(copy) = buffer.copied() {
++            copy.require_merge();
++        }
+         if let Some(ptr) = rt_buf.contents() {
+             unsafe {
+                 std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.as_ptr(), len as usize);
+@@ -3193,6 +3197,10 @@
+         }
+         if total == 0 {
+             return true;
++        }
++        #[cfg(target_env = "ohos")]
++        if let Some(copy) = texture.copied() {
++            copy.require_merge();
+         }
+         let rt = self.rt();
+         let alloc_len = (total.max(4096) + 4095) & !4095;
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+@@ -1853,6 +1853,11 @@
+                 refused_as(REPLACE, RtRefusal::Refused, &why);
+                 return Ok(());
+             };
++            // A texture over a shared buffer can replace its bytes directly.
++            #[cfg(target_env = "ohos")]
++            if let Some(copy) = self.copied() {
++                copy.require_merge();
++            }
+             if level == 0
+                 && let Some(tiled) = self.tiled()
+             {
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -1137,7 +1137,7 @@
+             buffer.iter().for_each(|b| used.buffer_read(b));
+         }
+         RenderCmd::SetFragmentBuffer { buffer, .. } | RenderCmd::SetVertexBuffer { buffer, .. } => {
+-            buffer.iter().for_each(|b| used.buffer(b));
++            buffer.iter().for_each(|b| used.render_buffer(b));
+         }
+         RenderCmd::DrawIndexedPrimitives {
+             index_buffer: buffer,
+@@ -1162,7 +1162,7 @@
+         RenderCmd::SetFragmentBuffers { buffers, .. }
+         | RenderCmd::SetVertexBuffersAttributeStrides { buffers, .. }
+         | RenderCmd::SetVertexBuffers { buffers, .. } => {
+-            buffers.iter().flatten().for_each(|b| used.buffer(b));
++            buffers.iter().flatten().for_each(|b| used.render_buffer(b));
+         }
+         RenderCmd::UseHeaps { heaps } | RenderCmd::UseHeapsStages { heaps, .. } => {
+             heaps.iter().flatten().for_each(|h| used.heap(h));
+@@ -1271,7 +1271,7 @@
+             if key != last {
+                 last = key;
+                 buffer = draw.buffer.map(|b| b.rt());
+-                draw.buffer.iter().for_each(|b| used.buffer(b));
++                draw.buffer.iter().for_each(|b| used.render_buffer(b));
+             }
+             let bound = small(draw.index).and_then(|index| {
+                 encoder
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -1378,6 +1378,7 @@
+             let copies = self.kept.copies().take();
+             #[cfg(target_env = "ohos")]
+             let (copies_in, copies_merge) = {
++                super::copied::register_writers(&copies, &self.rt);
+                 let defer = self.cut.load(Ordering::Relaxed)
+                     && !self.signaled_event.load(Ordering::Relaxed);
+                 let (to_in, to_merge, keep) = self.part_sync.filter(copies, defer);

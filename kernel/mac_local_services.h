@@ -61,7 +61,8 @@ enum Service : unsigned {
   Calendar, Reminders, Timers, Notifications, Focus, Activity,
   Contacts, Translation, ServicesMenu, Recents, AddressBook, Help,
   Thumbnails, SafariPlatform, AuthenticationAgent, StorageKit, CommunicationTrust,
-  SetStoreUpdate, SpotlightIndex, DeviceCheck, ContentLinks, AdPrivacy, GeoUser, NamedData, Count
+  SetStoreUpdate, SpotlightIndex, DeviceCheck, ContentLinks, AdPrivacy, GeoUser, NamedData, Sysmond, MapsSync,
+  ChessPolicy, ChessGame, CallHistory, GeoAnalytics, Count
 };
 struct Agent {
   std::string_view label;
@@ -123,10 +124,28 @@ inline constexpr Agent catalog[Count] = {
       "com.apple.ap.adprivacyd.attribution", "com.apple.ap.adprivacyd.opt-out"}},
   {"com.apple.geod", false, {"com.apple.geod"}},
   // CarbonCore publishes an implicit user-domain XPC endpoint.
-  {"com.apple.carboncore.csnameddata", false, {"com.apple.carboncore.csnameddata"}}
+  {"com.apple.carboncore.csnameddata", false, {"com.apple.carboncore.csnameddata"}},
+  // Existing system job. Only budget a queued request from Activity Monitor.
+  {"com.apple.sysmond", false, {"com.apple.sysmond"}},
+  // Only the four Maps client interfaces, never the APS delegate.
+  {"com.apple.Maps.mapssyncd", false, {"com.apple.Maps.MapsSync.cache",
+      "com.apple.Maps.MapsSync.service", "com.apple.Maps.MapsSync.store",
+      "com.apple.Maps.MapsSync.xpc"}},
+  // Existing Aqua clients only. No Game Center push, notifications, call
+  // control, camera or history sync endpoints are included.
+  {"com.apple.GamePolicyAgent", false, {"com.apple.GamePolicyAgent.daemon"}},
+  {"com.apple.gamed", false, {"com.apple.gamed"}},
+  {"com.apple.CallHistoryPluginHelper", false, {"com.apple.CallHistoryPluginHelper"}},
+  {"com.apple.geoanalyticsd", false, {"com.apple.geoanalyticsd"}}
 };
+constexpr bool game_or_call(Service kind) {
+  return kind==ChessPolicy || kind==ChessGame || kind==CallHistory;
+}
 constexpr bool user_provider(Service kind) {
-  return kind==ContentLinks || kind==AdPrivacy || kind==GeoUser;
+  return kind==ContentLinks || kind==AdPrivacy || kind==GeoUser || kind==MapsSync || kind==GeoAnalytics || game_or_call(kind);
+}
+constexpr bool queued_provider(Service kind) {
+  return kind==Sysmond || user_provider(kind);
 }
 constexpr bool discover(std::string_view file) {
   if (!file.ends_with(".plist")) return false;

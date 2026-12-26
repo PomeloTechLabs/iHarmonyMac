@@ -25,6 +25,7 @@ namespace idroid::proc {
 void init_first(int32_t pid);
 int32_t self_pid();
 void note_cow_text_kib(uint64_t kib);
+void publish_workqueue_count(uint32_t count);
 int32_t child_pid(int host);
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
 void note_service_connect(uint64_t stamp);
@@ -46,6 +47,7 @@ struct BsdState {
 bool bsd_state(int32_t pid, BsdState& state);
 uint64_t stats_ticket(int32_t pid);
 unsigned read_stats(uint64_t ticket, int flavor, int32_t* out, unsigned cap);
+trap::Sys kern_procargs2(int32_t pid, uint64_t buffer, uint64_t length);
 trap::Sys kern_proc(unsigned n, int selector, int id, uint64_t buffer, uint64_t length);
 int signal_terminal_job(int32_t session, int32_t group, uint64_t inode, int sig);
 trap::Sys set_group(int32_t pid, int32_t group, bool session);

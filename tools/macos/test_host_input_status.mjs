@@ -83,7 +83,9 @@ function rowReaders(code, row, state, count) {
   return readers
 }
 const device = { power: '检测中' }
-const hostRows = rowReaders(readFileSync(new URL('RuntimeConfigPanel.ets', ui), 'utf8'), 'deviceRow', device, 5)
+const config = readFileSync(new URL('RuntimeConfigPanel.ets', ui), 'utf8')
+assert.match(config, /HostWifiInfo\(\)/)
+const hostRows = rowReaders(config, 'deviceRow', device, 4)
 device.power = '85%'
 assert.equal(hostRows.get('电池')(), '85%')
 const uiStatus = make(camera, audio, () => !unsupported)

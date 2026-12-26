@@ -1,10 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "mac_launch_jobs.h"
+#include "mac_apps.h"
 #include <cassert>
 
 using namespace idroid::pane_dependency;
 
 int main() {
+  {
+    using namespace idroid::mac_apps;
+    unsigned probes=0;
+    const auto absent=[&] { ++probes; return true; };
+    assert(!alternate_program(false,bluetooth_flat,absent));
+    assert(!alternate_program(true,bluetooth_image,absent));
+    assert(!alternate_program(true,"/Applications/BluetoothUIService.app/BluetoothUIService",absent));
+    assert(!alternate_program(true,"/System/Library/CoreServices/BluetoothUIService.app/other",absent));
+    assert(probes==0);
+    assert(!alternate_program(true,bluetooth_flat,[] {return false;}));
+    assert(alternate_program(true,bluetooth_flat,absent)==bluetooth_image && probes==1);
+  }
   // Both domains are needed. One akd or cloudd is not a substitute for the other.
   for (bool local : {false, true}) {
     for (bool backdrop : {false, true}) {
@@ -56,6 +69,17 @@ int main() {
                         "com.apple.gamepolicyd.plist"})
         assert(!hidden(file, true));
       for (bool push : {false, true}) {
+        for (bool extra : {false, true}) {
+          auto omitted = [=](std::string_view file, bool daemon = false) {
+            return omit_desktop_job(file, daemon, local, backdrop, push, extra);
+          };
+          assert(!omitted("com.apple.CoreLocationAgent.plist"));
+          assert(!omitted("com.apple.Maps.mapssyncd.plist"));
+          assert(!omitted("com.apple.locationd.plist", true));
+          assert(omitted("com.apple.routined.plist"));
+          assert(omitted("com.apple.sociallayerd.plist"));
+          assert(omitted("com.apple.apsd.plist", true) == !push);
+        }
         auto extended = [=](std::string_view file, bool daemon) {
           return omit_desktop_job(file, daemon, local, backdrop, push, true);
         };

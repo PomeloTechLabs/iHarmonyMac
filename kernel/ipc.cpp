@@ -21,6 +21,7 @@
 #endif
 
 #include <atomic>
+#include <bit>
 #include <climits>
 #include <cstddef>
 #include <cstdio>
@@ -111,6 +112,7 @@ struct Msg {
   bool owns_dest_send;  // Ordinary COPY/MOVE/MAKE_SEND only. Timer messages are synthetic.
   // Internal origin only. Never copied from message bits, body or an app.
   bool lifecycle_notice;
+  bool packed;  // In padding. Only the arena owns the trailing descriptors and body.
   uint32_t ndesc;
   Desc* descs;
   uint8_t* body;
@@ -127,6 +129,45 @@ struct Msg {
 // Keep the shared allocator's 128-byte class, including its block header.
 static_assert(sizeof(Msg) <= 112);
 #endif
+
+// Match shm.cpp's Block and class_of for the small allocations below.
+// LP64 Msg stays in the same 128-byte class with and without drag timing.
+static_assert(sizeof(void*) == 8 && sizeof(Msg) <= 112 && sizeof(Msg) % alignof(Desc) == 0);
+static constexpr size_t message_bucket(size_t bytes) {
+  return bytes <= 16 ? 32 : std::bit_ceil(bytes + 16);
+}
+
+// tail is the wire size after the Mach header and optional descriptor count.
+// Read each descriptor type only once, during copyin. Reserve for 12-byte
+// descriptors but compare against the cheapest separate allocation (16-byte
+// descriptors). Out-of-line data and port arrays always own their allocations.
+static Msg* message_storage(uint32_t tail, uint32_t count = 0) {
+  if (tail && count <= 4 && tail >= 12 * count && tail - 12 * count <= 512) {
+    const size_t descriptors = sizeof(Desc) * count;
+    const size_t least = tail > 16 * count ? tail - 16 * count : 0;
+    const size_t separate = message_bucket(sizeof(Msg)) +
+        (count ? message_bucket(descriptors) : 0) + (least ? message_bucket(least) : 0);
+    const size_t bytes = sizeof(Msg) + descriptors + (tail - 12 * count);
+    if (message_bucket(bytes) <= separate) {
+      auto* m = static_cast<Msg*>(shm::alloc(bytes));
+      m->packed = true;
+      if (count) m->descs = reinterpret_cast<Desc*>(m + 1);
+      if (tail > 12 * count) m->body = reinterpret_cast<uint8_t*>(m + 1) + descriptors;
+      return m;
+    }
+  }
+  return shm::make<Msg>();
+}
+
+// The number of successfully carried rights can be smaller than the
+// descriptor capacity on error. Ownership never depends on that count.
+static void free_message_block(Msg* m) {
+  if (!m->packed) {
+    if (m->descs) shm::free(m->descs);
+    if (m->body) shm::free(m->body);
+  }
+  shm::free(m);
+}
 
 struct Port {
   // Preserved atomically across LIFO port reuse: a thread waking from shm::wait(&seq)
@@ -703,8 +744,10 @@ void enqueue(uint32_t port_id, Msg* m);
 
 // Only guest-kernel lifecycle paths may use this allocation. Mach sends
 // from an application use copyin_msg, regardless of the message number.
-static Msg* lifecycle_message(uint32_t id, uint32_t destination_right) {
-  Msg* m = shm::make<Msg>();
+static Msg* lifecycle_message(uint32_t id, uint32_t destination_right, uint32_t body = 0) {
+  Msg* m = message_storage(body);
+  m->body_len = body;
+  if (body && !m->packed) m->body = static_cast<uint8_t*>(shm::alloc(body));
   m->lifecycle_notice = true;
   m->id = id;
   m->dest_right = destination_right;
@@ -715,9 +758,7 @@ static Msg* lifecycle_message(uint32_t id, uint32_t destination_right) {
 void notify(uint32_t notify_port, uint32_t msgid, uint32_t value) {
   if (!notify_port || notify_port == kDead || !g->ports[notify_port].used ||
       !g->ports[notify_port].alive) return;
-  Msg* m = lifecycle_message(msgid, R_SEND_ONCE);
-  m->body_len = 12;
-  m->body = static_cast<uint8_t*>(shm::alloc(12));
+  Msg* m = lifecycle_message(msgid, R_SEND_ONCE, 12);
   static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
   memcpy(m->body, kNdr, 8);
   memcpy(m->body + 8, &value, 4);
@@ -802,9 +843,7 @@ void destroy_msg(Msg* m) {
       shm::free(d.rights);
     }
   }
-  shm::free(m->descs);
-  shm::free(m->body);
-  shm::free(m);
+  free_message_block(m);
 }
 
 void enqueue(uint32_t id, Msg* m) {
@@ -1387,46 +1426,56 @@ struct DeallocList {
 
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
                     Msg** out, DeallocList& deallocs) {
-  Msg* m = shm::make<Msg>();
   if (!local) g->owner_site.store(__LINE__, std::memory_order_relaxed);
+  const auto sender = g->tasks[g_task].pid;
+  const auto credentials = proc::cred();
+  if (!local) g->owner_site.store(__LINE__, std::memory_order_relaxed);
+  const bool mac = loader::macos_profile();
+  const auto audit = mac ? proc::audit_info() : proc::AuditInfo{};
+  const auto version = mac ? proc::self_pidversion() : 0;
+  if (!local) g->owner_site.store(__LINE__, std::memory_order_relaxed);
+  const uint32_t local_disp = (bits >> 8) & 0x1F;
+  uint32_t reply = 0;
+  uint8_t right = R_NONE;
+  if (local && !copyin(local, local_disp, &reply, &right)) return MACH_SEND_INVALID_RIGHT;
+  const bool complex = bits & 0x80000000u;
+  const uint32_t header = complex ? 28 : 24;
+  uint32_t count = 0;
+  if (complex && size >= header) memcpy(&count, buf + 24, 4);
+  Msg* m = message_storage(size >= header ? size - header : 0, count);
   m->lifecycle_notice = false;
   m->bits = bits & 0x80000000u;
   m->id = id;
-  m->sender_pid = g->tasks[g_task].pid;
-  const auto credentials = proc::cred();
-  if (!local) g->owner_site.store(__LINE__, std::memory_order_relaxed);
+  m->sender_pid = sender;
   m->sender_uid = credentials.euid;
   m->sender_gid = credentials.egid;
   m->sender_ruid = credentials.ruid;
   m->sender_rgid = credentials.rgid;
-  if (loader::macos_profile()) {
-    const auto audit = proc::audit_info();
-    m->sender_pidversion = proc::self_pidversion();
-    m->sender_auid = audit.audit_uid;
-    m->sender_asid = audit.session;
+  m->sender_pidversion = version;
+  m->sender_auid = audit.audit_uid;
+  m->sender_asid = audit.session;
+  m->reply_port = reply;
+  m->reply_right = local && right == R_NONE ? result_type(local_disp) : right;
+  m->reply_incarnation = port_version(reply);
+  if (size < header || count > 1024) {
+    destroy_msg(m);
+    return MACH_SEND_INVALID_DATA;
   }
-  if (!local) g->owner_site.store(__LINE__, std::memory_order_relaxed);
-  uint32_t local_disp = (bits >> 8) & 0x1F;
-  if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
-    shm::free(m);
-    return MACH_SEND_INVALID_RIGHT;
-  }
-  m->reply_incarnation = port_version(m->reply_port);
-  if (local && m->reply_right == R_NONE) m->reply_right = result_type(local_disp);
-  const uint8_t* p = buf + 24;
+  const uint8_t* p = buf + header;
   const uint8_t* end = buf + size;
-  if (bits & 0x80000000u) {
-    uint32_t count;
-    memcpy(&count, p, 4);
-    p += 4;
-    if (count > 1024) {
-      destroy_msg(m);
-      return MACH_SEND_INVALID_DATA;
-    }
-    m->descs = shm::make<Desc>(count ? count : 1);
+  if (count) {
+    if (!m->packed) m->descs = shm::make<Desc>(count);
     for (uint32_t i = 0; i < count; ++i) {
       Desc& d = m->descs[i];
+      if (end - p < 12) {
+        destroy_msg(m);
+        return MACH_SEND_INVALID_DATA;
+      }
       d.type = p[11];
+      if (d.type && end - p < 16) {
+        destroy_msg(m);
+        return MACH_SEND_INVALID_DATA;
+      }
       if (d.type == 0) {
         uint32_t name;
         memcpy(&name, p, 4);
@@ -1486,14 +1535,13 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
       m->ndesc = i + 1;
     }
   }
-  if (p > end) {
-    destroy_msg(m);
-    return MACH_SEND_INVALID_DATA;
-  }
   m->body_len = static_cast<uint32_t>(end - p);
-  if (m->body_len) {
+  if (!m->body_len) {
+    m->body = nullptr;
+  } else {
     if (!local) g->owner_site.store(__LINE__, std::memory_order_relaxed);
-    m->body = shm::copy_payload(p, m->body_len);
+    if (m->packed) memcpy(m->body, p, m->body_len);
+    else m->body = shm::copy_payload(p, m->body_len);
   }
   *out = m;
   return MACH_MSG_SUCCESS;
@@ -1511,9 +1559,7 @@ void free_msg_storage(Msg* m) {
       shm::free(d.rights);
     }
   }
-  if (m->descs) shm::free(m->descs);
-  if (m->body) shm::free(m->body);
-  shm::free(m);
+  free_message_block(m);
 }
 
 struct CopyoutMeta {
@@ -1846,7 +1892,7 @@ static void note_pane_request(const Msg& m, std::string_view image) {
 #endif
 
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
-                 uint32_t* out_size, [[maybe_unused]] int receive_tid = 0) {
+                 uint32_t* out_size, [[maybe_unused]] int receive_tid = 0, PortEvent* event = nullptr) {
 #if defined(__OHOS__)
   unsigned route_delay_ms = 0;
 #endif
@@ -1875,6 +1921,9 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       IpcHold h;
       bool bad;
       uint32_t id = ready_port(name, &bad);
+      // A stale knote, a dead port or a competing receiver taking the
+      // message all mean no event, as in a readiness-only peek.
+      if (event && !id) return MACH_RCV_TIMED_OUT;
       if (bad) return waiting_on ? MACH_RCV_PORT_DIED : MACH_RCV_INVALID_NAME;
       Entry* e = entry(name);
       Port& waitp = g->ports[e->port];
@@ -1894,6 +1943,11 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
               uint32_t idx = rev(g_task)[id];
               uint32_t on = idx ? name_of(idx) : 0;
               memcpy(buf + 12, &on, 4);
+            }
+            if (event) {
+              const uint32_t idx = rev(g_task)[id];
+              event->member = idx ? name_of(idx) : name;
+              event->more = true;
             }
             *out_size = need;
             return MACH_RCV_TOO_LARGE;
@@ -1949,7 +2003,16 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         }
         record_delivery(id,*m);
 #endif
+        if (event && event->address) {
+          // Use the actual trailer length from the admission check.
+          // The caller excluded any unaligned prefix from the capacity.
+          event->address = (event->address - need) & ~uint64_t{7};
+          buf = reinterpret_cast<uint8_t*>(event->address);
+        }
         meta = prepare_copyout_msg(m, id);
+        // A port set can have a second ready member. Later arrivals
+        // still activate the knote through the normal hook.
+        if (event) event->more = ready_port(name, &bad) != 0;
         *out_size = meta.size;
         got = m;
       } else {
@@ -2022,7 +2085,7 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
   if (!p.armed) return true;
   if (p.deadline <= now) {
     p.armed = false;
-    Msg* m = shm::make<Msg>();
+    Msg* m = message_storage(24);
 #if defined(__OHOS__) && !defined(NDEBUG)
     // Record lateness at the timer scan. The tiny interval from scan to
     // enqueue is not attributed to timer oversleep. Do not change message
@@ -2032,7 +2095,7 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
     m->timing_ns = late >= UINT64_MAX ? UINT64_MAX : uint64_t(late)+1;
 #endif
     m->body_len = 24;  // mk_timer_expire_msg_t: header + 3 x uint64
-    m->body = static_cast<uint8_t*>(shm::alloc(24));
+    if (!m->packed) m->body = static_cast<uint8_t*>(shm::alloc(24));
     m->dest_right = R_SEND;
     enqueue(id, m);
   } else if (p.deadline < *next) {
@@ -2608,6 +2671,27 @@ uint32_t memory_pressure_level() {
 // requestors fall back to ordinary launchd scheduling.
 pane_dependency::Caller queued_pane_client(pane_dependency::Service kind, uint64_t now) {
   if (!kind || kind>=pane_dependency::Count) return {};
+  if (pane_dependency::check_first_message(kind)) {
+    auto& links=g->pane_bindings[kind];
+    pane_dependency::FirstMessage pending{};
+    {
+      shm::Hold hold(g->lock);
+      const auto client=pane_dependency::service_client(*g,g_task,links,now,kind);
+      if (client.pid) return client;
+      pending=pane_dependency::FirstMessage::snapshot(*g,g_task,links,now,true);
+    }
+    if (!pending.pid) return {};
+    // Neither the IPC nor the process lock is held. No polling or
+    // renewed deadline. An interruption leaves scheduling to launchd.
+    const timespec delay{0,1000000L};
+    if (nanosleep(&delay,nullptr)) return {};
+    shm::Hold hold(g->lock);
+    timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC,&ts)) return {};
+    const auto after=uint64_t(ts.tv_sec)*1000000000ull+ts.tv_nsec;
+    if (after<now) return {};
+    return pending.finish(*g,g_task,links,after);
+  }
   shm::Hold hold(g->lock);
   const auto& bindings=g->pane_bindings[kind];
   const auto caller=kind==pane_dependency::CommunicationTrust
@@ -3135,9 +3219,7 @@ void coalition_empty(uint64_t id) {
   const Port& p = g->ports[dest];
   if (!p.used || !p.alive || p.recv_task < 0 || p.recv_task >= kMaxTasks ||
       !g->tasks[p.recv_task].used || g->tasks[p.recv_task].pid != 1) return;
-  Msg* m = lifecycle_message(5300, R_SEND);
-  m->body_len = 20;
-  m->body = static_cast<uint8_t*>(shm::alloc(m->body_len));
+  Msg* m = lifecycle_message(5300, R_SEND, 20);
   pack_coalition_notice(m->body, id);
   enqueue(dest, m);
 }
@@ -4187,8 +4269,17 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
   return true;
 }
 
-uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size) {
-  return receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size);
+uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, PortEvent& event,
+                      uint64_t stack_top) {
+  event = {};
+  if (stack_top) {
+    const uint64_t prefix = (-buf) & 7;
+    if (stack_top <= buf || stack_top - buf <= prefix) size = 0;
+    else if (stack_top - buf - prefix < size) size = uint32_t(stack_top - buf - prefix);
+    event.address = stack_top;
+  }
+  return receive(name, options | 0x4 /* MACH_RCV_LARGE */, reinterpret_cast<uint8_t*>(buf),
+                 size, 0, &event.size, 0, &event);
 }
 
 bool set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie,
