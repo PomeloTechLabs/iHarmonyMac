@@ -57,7 +57,7 @@ struct Gate {
 // A new image resets all limits. Waking up after the first hint stops
 // further paging of that image, even if the service goes idle again.
 struct Watch {
-  uint64_t since{}, cpu_base{}, last{}, cursor{}, initial_swap{}, peak_swap{};
+  uint64_t since{}, cpu_base{}, last{}, cursor{}, initial_swap{}, peak_swap{}, empty_at{};
   size_t sent{};
   bool done{};
   bool observe(uint64_t now,uint64_t cpu,uint64_t swap,bool idle) {
@@ -66,6 +66,7 @@ struct Watch {
         cpu<cpu_base || cpu-cpu_base>second/10) {
       if (sent) done=true;
       since=last=idle && cpu ? now : 0;
+      empty_at=0;
       cpu_base=cpu;
       return false;
     }
@@ -78,6 +79,14 @@ struct Watch {
         done=true;
     }
     return !done && now-since>=60*second;
+  }
+  // A dormant IPC connection can retain send rights indefinitely. For a
+  // reversible hint, require two consecutive empty queues rather than
+  // treating an outstanding reference as active work.
+  bool drained(uint64_t now,bool empty) {
+    const auto prior=empty_at;
+    empty_at=empty ? now : 0;
+    return empty && prior && now>prior && now-prior<6*second;
   }
   void result(Gate& gate,size_t bytes,uint64_t swap,bool ok,uint64_t elapsed) {
     gate.attempts.fetch_add(1,std::memory_order_relaxed);
@@ -100,14 +109,14 @@ struct Watch {
 // Snapshot the range and the mapping generation together. mincore neither
 // faults in absent pages nor proves ownership. Do it outside the spinlock.
 struct Candidate {
+  static constexpr size_t scan=16*chunk;
   uint64_t address{}, generation{};
   size_t bytes{};
   bool find(Watch& w,uint64_t lo,uint64_t end) {
     if (w.done || w.sent>=maximum || !lo || lo>=end || !reuse::enabled ||
         reuse::busy.test_and_set(std::memory_order_acquire)) return false;
     if (w.cursor<lo) w.cursor=lo;
-    const auto left=maximum-w.sent;
-    bytes=reuse::writers ? 0 : reuse::ranges.next_writable(w.cursor,end,left<chunk ? left : chunk);
+    bytes=reuse::writers ? 0 : reuse::ranges.next_writable(w.cursor,end,scan);
     address=w.cursor;
     generation=reuse::serial;
     reuse::busy.clear(std::memory_order_release);
@@ -115,12 +124,23 @@ struct Candidate {
     if (!bytes && w.cursor>=end) w.done=true;
     return bytes && !((address|bytes)&4095);
   }
-  bool resident(long page) const {
-    unsigned char vec[chunk/4096]{};
-    if ((page!=4096 && page!=16384) || !bytes || bytes>chunk ||
+  // One mincore per turn. Skip untouched holes without waiting a full
+  // reporting period per 64 KiB. Only submit contiguous resident pages.
+  bool resident(Watch& w,long page) {
+    unsigned char vec[scan/4096]{};
+    if ((page!=4096 && page!=16384) || !bytes || bytes>scan || w.sent>=maximum ||
         (address|bytes)%page || mincore(reinterpret_cast<void*>(address),bytes,vec)) return false;
-    for (size_t i=0;i<bytes/page;++i) if (vec[i]&1) return true;
-    return false;
+    const auto pages=bytes/page;
+    size_t first=0;
+    while (first<pages && !(vec[first]&1)) ++first;
+    if (first==pages) return false;
+    size_t run=0;
+    const auto limit=(maximum-w.sent<chunk ? maximum-w.sent : chunk)/page;
+    while (run<limit && first+run<pages && (vec[first+run]&1)) ++run;
+    address+=first*page;
+    bytes=run*page;
+    w.cursor=address+bytes;
+    return bytes!=0;
   }
   template<class Hint>
   bool submit(Hint hint) const {

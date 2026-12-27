@@ -50,6 +50,11 @@ static void gates() {
 static void idle() {
   Gate gate;
   Watch w;
+  assert(!w.drained(second,true));
+  assert(!w.drained(5*second,false));
+  assert(!w.drained(9*second,true));
+  assert(!w.drained(15*second,true));
+  assert(w.drained(19*second,true));
   for (unsigned i=0;i<=60;i+=4)
     assert(w.observe((100+i)*second,second+i*1000000,0,true)==(i==60));
   auto test=w;
@@ -85,6 +90,34 @@ static void idle() {
   assert(w.done && w.sent==maximum);
 }
 
+static void sparse() {
+  reuse::reset();
+  reuse::enabled=true;
+  constexpr size_t len=Candidate::scan*2;
+  void* raw=mmap(nullptr,len,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(raw!=MAP_FAILED);
+  assert(reuse::map(raw,len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0,true)==raw);
+  madvise(raw,len,MADV_NOHUGEPAGE);
+  auto* base=static_cast<unsigned char*>(raw);
+  const auto lo=reinterpret_cast<uintptr_t>(raw);
+  const size_t page=sysconf(_SC_PAGESIZE);
+  const auto first=Candidate::scan+5*chunk;
+  base[first]=9;
+  memset(base+first+2*page,7,chunk+page);
+  Candidate c;
+  Watch w;
+  assert(c.find(w,lo,lo+len) && c.bytes==Candidate::scan && !c.resident(w,page));
+  assert(c.find(w,lo,lo+len) && c.resident(w,page));
+  assert(c.address==lo+first && c.bytes==page && w.cursor==lo+first+page);
+  assert(c.find(w,lo,lo+len) && c.resident(w,page));
+  assert(c.address==lo+first+2*page && c.bytes==chunk);
+  w.sent=maximum-page;
+  assert(c.find(w,lo,lo+len) && c.resident(w,page) && c.bytes==page);
+  assert(!reuse::unmap(raw,len));
+  reuse::reset();
+  reuse::enabled=false;
+}
+
 static void mappings() {
   reuse::reset();
   reuse::enabled=true;
@@ -103,7 +136,7 @@ static void mappings() {
   Watch w;
   Candidate c;
   assert(c.find(w,lo+chunk,lo+4*chunk) && c.address==lo+3*chunk && c.bytes==chunk);
-  assert(!c.resident(0) && c.resident(page));
+  assert(!c.resident(w,0) && c.resident(w,page));
   auto unexpected=[](void*,size_t) { assert(false);return true; };
   // Same address, different mapping generation. Do not submit a stale hint.
   assert(!reuse::protect(base+3*chunk,chunk,PROT_READ));
@@ -117,7 +150,7 @@ static void mappings() {
   }
   // mincore must not populate a second, untouched range.
   Candidate hole;
-  assert(hole.find(w,lo+4*chunk,lo+len) && !hole.resident(page));
+  assert(hole.find(w,lo+4*chunk,lo+len) && !hole.resident(w,page));
   assert(!hole.find(w,lo,lo+len) && w.done);
 #ifdef MADV_PAGEOUT
   bool attempted=false;
@@ -138,5 +171,6 @@ static void mappings() {
 int main() {
   gates();
   idle();
+  sparse();
   mappings();
 }

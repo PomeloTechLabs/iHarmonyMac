@@ -67,8 +67,8 @@ int prepare(Nodes& nodes, int& pack) {
   return slot;
 }
 
-// Build a private dictionary per request. Charge and the virtual pack's
-// capacity use the same percentage scale, independent of physical mAh.
+// Build a private dictionary per request. The source reports percentages.
+// Raw pack capacities use basis points, independent of physical mAh.
 template<class Value, class Sample>
 Value properties(const Sample& s, bool pack = false) {
   Value result;
@@ -95,26 +95,30 @@ Value properties(const Sample& s, bool pack = false) {
   };
   using Health = mac_hardware::BatteryHealth;
   const bool normal = s.health == Health::unknown || s.health == Health::good;
-  constexpr int capacity = 100;
   Value data;
   data.t = Value::kDict;
   data.dict.reserve(pack ? (normal ? 9 : 4) : 1);
   data.dict.emplace_back("StateOfCharge", number(s.percent));
   if (pack) {
+    // 26B131 powerd's raw estimator adds ceil(200 * 100 / design)
+    // percentage points, including on first use when the Mac-specific
+    // nominal estimator is unavailable. A 100-unit pack thus yields 300%
+    // and trips its 150% limit. Keep all raw fields on the same scale.
+    constexpr int units_per_percent = 100;
+    constexpr int capacity = 100 * units_per_percent;
     result.dict.reserve(7);
     result.dict.emplace_back("IOClass", text(pack_service));
     result.dict.emplace_back("IOProviderClass", text(service));
     result.dict.emplace_back("ID", number(0));
     result.dict.emplace_back("BankCount", number(0));
-    data.dict.emplace_back("RemainingCapacity", number(s.percent));
+    data.dict.emplace_back("RemainingCapacity", number(s.percent * units_per_percent));
     data.dict.emplace_back("MaxCapacity", number(capacity));
     data.dict.emplace_back("FullyCharged", number(s.full));
     if (normal) {
       // 26B131 powerd computes Battery Service State from this pack. It
       // rejects missing IDs, capacity ratios or cycle counts. Use a
       // non-identifying virtual pack with no simulated wear. FeatureFlags
-      // bit 10 selects nominal/design capacity on Mac, avoiding the raw
-      // estimator's fixed 200-unit correction on a 0..100 scale.
+      // bit 10 selects nominal/design capacity on Mac.
       result.dict.emplace_back("FeatureFlags", number(1 << 10));
       data.dict.emplace_back("Serial", text("iHarmonyMac-Virtual"));
       data.dict.emplace_back("DesignCapacity", number(capacity));
@@ -151,7 +155,7 @@ Value properties(const Sample& s, bool pack = false) {
   // when the first charging sample still reports the old low percentage.
   result.dict.emplace_back("AtCriticalLevel", flag(!s.external && s.percent <= 1));
   result.dict.emplace_back("CurrentCapacity", number(s.percent));
-  result.dict.emplace_back("MaxCapacity", number(capacity));
+  result.dict.emplace_back("MaxCapacity", number(100));
   result.dict.emplace_back("BatteryData", std::move(data));
   return result;
 }

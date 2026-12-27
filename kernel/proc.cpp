@@ -6914,12 +6914,12 @@ void pageout_idle_service(idle_pageout::Gate& gate,const std::atomic<uint32_t>& 
 
   gate.allowed.fetch_add(1,std::memory_order_relaxed);
   const auto q=ipc::service_queues(task,owner.pid,1024);
-  if (!q.valid || q.pending || q.client || q.unresolved) return;
+  if (!watch.drained(now,q.valid && !q.pending)) return;
   gate.drained.fetch_add(1,std::memory_order_relaxed);
   uint64_t lo,end;
   if (!vm::try_pointer_heap(lo,end)) return;
   idle_pageout::Candidate c;
-  if (!c.find(watch,lo,end) || !c.resident(sysconf(_SC_PAGESIZE))) return;
+  if (!c.find(watch,lo,end) || !c.resident(watch,sysconf(_SC_PAGESIZE))) return;
   gate.resident.fetch_add(1,std::memory_order_relaxed);
   {
     shm::Hold lock(g->lock);

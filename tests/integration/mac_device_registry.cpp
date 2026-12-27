@@ -27,6 +27,43 @@ static void round_trip(const Value& value) {
   assert(equal(parsed(std::string(bytes.begin(), bytes.end())), value));
 }
 
+static void device_tree_options() {
+  constexpr char path[] = "IODeviceTree:/options";
+  // A registry.bin can have a separate device tree and non-sequential IDs.
+  add_node(parsed("<dict><key>children</key><array><dict>"
+                  "<key>name</key><string>device-tree</string>"
+                  "<key>planes</key><integer>2</integer><key>id</key><integer>77</integer>"
+                  "</dict></array></dict>"), -1);
+  assert(g_dt_root == 1 && from_path(path) < 0);
+  add_macos_options();
+  const int empty = from_path(path);
+  assert(empty == 2 && g_nodes[empty].id == 78 && path_of(empty, "IODeviceTree") == path);
+  assert(g_nodes[empty].planes == 2 && g_nodes[empty].parent == g_dt_root);
+  Value snapshot;
+  const auto& props = properties(empty, snapshot);
+  assert(props.t == Value::kDict && props.dict.empty());
+  round_trip(props);
+  for (int id : {2828, 2821, 2862}) {
+    assert(reject_registry_write(empty, id));
+    assert(!reject_registry_write(g_dt_root, id) && !reject_registry_write(-1, id));
+  }
+  assert(!reject_registry_write(empty, 2889));
+  add_macos_options();
+  assert(g_nodes.size() == 3 && from_path(path) == empty);
+  g_nodes.clear();
+  g_dt_root = g_empty_options = -1;
+
+  add_node(parsed("<dict><key>name</key><string>device-tree</string><key>planes</key><integer>2</integer>"
+                  "<key>children</key><array><dict><key>name</key><string>options</string>"
+                  "<key>planes</key><integer>2</integer><key>id</key><integer>80</integer>"
+                  "<key>props</key><dict><key>fixture</key><true/></dict></dict></array></dict>"), -1);
+  add_macos_options();
+  assert(g_nodes.size() == 2 && from_path(path) == 1 && g_empty_options < 0);
+  assert(g_nodes[1].id == 80 && g_nodes[1].props.get("fixture")->b);
+  g_nodes.clear();
+  g_dt_root = -1;
+}
+
 static void network() {
   // Use Linux's packet records without consulting the machine's adapters.
   char names[][IFNAMSIZ] = {"wlan0", "eth1", "wlan0", "wlan01", "wifi2"};
@@ -170,7 +207,7 @@ static void battery() {
   Value child;
   const auto& pack = properties(g_battery_pack, child);
   assert(pack.get("ID")->num == 0 && pack.get("FeatureFlags")->num == (1 << 10));
-  assert(pack.get("BatteryData")->get("NominalChargeCapacity")->num == 100);
+  assert(pack.get("BatteryData")->get("NominalChargeCapacity")->num == 10000);
   assert(pack.get("BatteryData")->get("StateOfCharge")->num == 67);
   assert(next.get("BatteryData")->get("StateOfCharge")->num == 67);
   assert(snapshot.get("BatteryData")->get("StateOfCharge")->num == 38);
@@ -204,10 +241,14 @@ static void battery() {
 
 int main() {
   using namespace idroid::iokit;
+  device_tree_options();
   auto& root = g_nodes.emplace_back();
   root.name = "Root";
   root.cls = "IORegistryEntry";
   root.planes = 3;
+  g_dt_root = 0;
+  add_macos_options();
+  assert(from_path("IODeviceTree:/options") == 1 && from_path("IOService:/options") < 0);
   network();
   interest_requests();
   battery();

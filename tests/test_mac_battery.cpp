@@ -84,9 +84,10 @@ static void check_pack(const Value& snapshot, bool normal, hw::Sample sample = h
   assert(snapshot.get("BatteryPackCount")->num == 1 && !snapshot.get("FeatureFlags"));
   const auto* pack = child.get("BatteryData");
   assert(pack && pack->t == Value::kDict);
-  assert(pack->get("StateOfCharge")->num == snapshot.get("CurrentCapacity")->num);
-  assert(pack->get("RemainingCapacity")->num == snapshot.get("CurrentCapacity")->num);
-  assert(pack->get("MaxCapacity")->num == snapshot.get("MaxCapacity")->num);
+  const auto percent = snapshot.get("CurrentCapacity")->num;
+  assert(snapshot.get("MaxCapacity")->num == 100 && pack->get("StateOfCharge")->num == percent);
+  assert(pack->get("MaxCapacity")->num == 10000);
+  assert(pack->get("RemainingCapacity")->num * 100 == percent * pack->get("MaxCapacity")->num);
   assert(pack->get("FullyCharged")->t == Value::kNumber &&
          pack->get("FullyCharged")->num == snapshot.get("FullyCharged")->b);
   for (auto key : {"Serial", "DesignCapacity", "AppleRawMaxCapacity", "NominalChargeCapacity", "CycleCount"}) {
@@ -103,8 +104,15 @@ static void check_pack(const Value& snapshot, bool normal, hw::Sample sample = h
   assert(pack->get("CycleCount")->t == Value::kNumber && pack->get("CycleCount")->num == 0);
   for (auto key : {"DesignCapacity", "AppleRawMaxCapacity", "NominalChargeCapacity"}) {
     const auto* capacity = pack->get(key);
-    assert(capacity->t == Value::kNumber && capacity->bits == 32 && capacity->num == 100);
+    assert(capacity->t == Value::kNumber && capacity->bits == 32 && capacity->num == pack->get("MaxCapacity")->num);
   }
+  // Check both 26B131 estimators. The raw path applies a fixed allowance
+  // even to a normalized virtual pack, then rejects values outside 1..150.
+  const auto design = pack->get("DesignCapacity")->num;
+  const auto ratio = [design](uint64_t value) { return (value * 100 + design - 1) / design; };
+  assert(ratio(pack->get("NominalChargeCapacity")->num) == 100);
+  const auto raw = ratio(pack->get("AppleRawMaxCapacity")->num) + ratio(200);
+  assert(raw >= 80 && raw <= 150);
 }
 
 static void health_readings(hw::Publisher& publisher) {
@@ -181,6 +189,14 @@ int main() {
   assert(fd >= 0 && hw::attach(fd));
   assert(reading().t == Value::kNone);  // registry precedes first host reading
   health_readings(publisher);
+  // Low charge on an adapter is independent of the pack's health.
+  for (bool active : {false, true}) {
+    publisher.publish({10, true, active});
+    auto low = reading();
+    assert(low.get("ExternalConnected")->b && low.get("IsCharging")->b == active);
+    assert(low.get("CurrentCapacity")->num == 10 && !low.get("AtCriticalLevel")->b);
+    check_pack(low, true);
+  }
   publisher.publish({0, false, false, false});
   auto empty = reading();
   check_pack(empty, true);

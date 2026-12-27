@@ -432,12 +432,17 @@ struct Node {
 };
 
 std::vector<Node> g_nodes;
-int g_dt_root = -1, g_battery = -1, g_battery_pack = -1;
+int g_dt_root = -1, g_empty_options = -1, g_battery = -1, g_battery_pack = -1;
 std::atomic<bool> g_loaded{};
 std::mutex g_registry_lock;
 int setup_drive = -1, setup_driver = -1, setup_medium = -1;
 bool battery_node(int i) {
   return i >= 0 && (i == g_battery || i == g_battery_pack);
+}
+bool reject_registry_write(int node, int32_t request) {
+  // No setters or hardware user client for these read-only entries.
+  return node >= 0 && (node == g_empty_options || battery_node(node)) &&
+         (request == 2828 || request == 2821 || request == 2862);
 }
 bool published(int i) {
   if (g_battery >= 0) {
@@ -972,14 +977,19 @@ void build_registry() {
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
+void add_macos_options();
+
 // A second caller must not see a partial registry or nodes still moving.
 void load() {
   if (g_loaded.load(std::memory_order_acquire)) return;
   std::lock_guard lock(g_registry_lock);
   if (!g_loaded.load(std::memory_order_relaxed)) {
     build_registry();
-    // The source and its pack retain their IDs across host samples.
-    if (loader::macos_profile()) g_battery = mac_battery::prepare(g_nodes, g_battery_pack);
+    if (loader::macos_profile()) {
+      // The source and its pack retain their IDs across host samples.
+      g_battery = mac_battery::prepare(g_nodes, g_battery_pack);
+      add_macos_options();
+    }
     g_loaded.store(true, std::memory_order_release);
   }
 }
@@ -1081,6 +1091,29 @@ int from_path(const std::string& path) {
     cur = found;
   }
   return cur;
+}
+
+// powerd treats a missing /options as a storage failure, but an absent
+// property as an empty history. Never supply values or replace firmware.
+void add_macos_options() {
+  if (g_nodes.empty()) return;
+  if (g_dt_root < 0) {
+    g_dt_root = 0;
+    g_nodes[0].planes |= 2;
+  }
+  if (from_path("IODeviceTree:/options") >= 0) return;
+  uint64_t top = 0;
+  for (const auto& n : g_nodes) top = std::max(top, n.id);
+  if (top == UINT64_MAX) return;
+  g_empty_options = static_cast<int>(g_nodes.size());
+  g_nodes[g_dt_root].children.push_back(g_empty_options);
+  auto& node = g_nodes.emplace_back();
+  node.name = "options";
+  node.cls = "IORegistryEntry";
+  node.id = top + 1;
+  node.planes = 2;
+  node.parent = g_dt_root;
+  node.props.t = Value::kDict;
 }
 
 std::string path_of(int i, const std::string& plane) {
@@ -2577,15 +2610,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   Reader rd(rq);
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
+  if (reject_registry_write(node, rq.id)) {
+    out.ret = kIOReturnUnsupported;
+    return true;
+  }
   if (battery_node(node)) {
     // A stale send right must not expose a fabricated gauge. Property and
     // matching requests take their own complete snapshot below.
     switch (rq.id) {
       case 2805: case 2811: case 2812: case 2844: case 2855:
       case 2878: case 2879: case 2882: case 2888: case 2889: break;
-      case 2828: case 2821: case 2862:  // No setters or hardware user client.
-        out.ret = kIOReturnUnsupported;
-        return true;
       default:
         if (!published(node)) { out.ret = kIOReturnNoDevice; return true; }
     }

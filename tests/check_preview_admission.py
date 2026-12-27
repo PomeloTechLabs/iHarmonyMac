@@ -329,9 +329,10 @@ void verify() {
   ipc::normal=false;step();ipc::normal=true;
   assert(gate.idle==1 && !gate.allowed);
   g->action_ns=tick-second;step();
+  ipc::q.client=ipc::q.unresolved=true;
+  step();
   ipc::q.pending=true;step();ipc::q.pending=false;
-  ipc::q.client=true;step();ipc::q.client=false;
-  ipc::q.unresolved=true;step();ipc::q.unresolved=false;
+  step();
   assert(gate.allowed==3 && !gate.drained);
   wake=true;step();wake=false;
   assert(gate.resident==1 && !calls && !gate.attempts);
@@ -342,10 +343,10 @@ void verify() {
   assert(calls==1);
   ++task.execs;
   activity={};
-  for (unsigned i=0;i<15;++i) step();
+  for (unsigned i=0;i<16;++i) step();
   replace=true;step();replace=false;
   assert(calls==1 && gate.resident==3);
-  for (unsigned i=0;i<16;++i) step();
+  for (unsigned i=0;i<17;++i) step();
   assert(calls==2 && gate.attempts==2);
   assert(!reuse::unmap(raw,4*chunk));
   reuse::reset();
