@@ -18,6 +18,7 @@ def main():
     build = root / "build/host-tests"
     build.mkdir(parents=True, exist_ok=True)
     proc = (kernel / "proc.cpp").read_text(encoding="utf-8")
+    ipc = (kernel / "ipc.cpp").read_text(encoding="utf-8")
     parts = {
         "limits": "\n".join(re.findall(
             r"^constexpr int k(?:MaxProcs|DesktopBudget|DesktopApps|DesktopWeb|DesktopServices|"
@@ -32,6 +33,10 @@ def main():
         "fork_sample": section(proc, "  const bool user_child=pressure::DesktopUsage::sample_child("
                                      "self().pid,self().cred.euid);\n  const auto capacity_time", "#endif"),
         "fork": section(proc, "    if (pslot<0 && pressure::DesktopUsage::extra_slots() && capacity &&", "#endif"),
+        "window": section(proc, "  if (self().gui_client && self().launch_reserve.waiting_window() &&",
+                          "#endif"),
+        "watch": section(ipc, "    int64_t timeout=observe ? 5000000000LL : -1;",
+                         "  }\n  return nullptr;"),
     }
     code = TEST
     for name, source in parts.items():
@@ -44,6 +49,7 @@ def main():
 
 TEST = r'''
 #include <cassert>
+#include <unistd.h>
 #include "mac_pane_dependency.h"
 using namespace idroid;
 using Usage=pressure::DesktopUsage;
@@ -103,6 +109,142 @@ int claim(bool forked,bool queue_proxy=false,bool socket_child=false) {
     if (pslot>=0) assert(overflow_hold.mib==320 && !overflow_hold.max_exec);
   }
   return pslot;
+}
+// Run the actual parked xpcproxy loop. There is no timer or parent /proc
+// scanner publishing the child until it enters the guest.
+namespace queue_test {
+constexpr uint64_t second=1000000000ull, start=40*second, mib=1<<20;
+struct Proc {
+  bool used=true, exited=false, gui_client=true, content_worker=false;
+  int pid=17, host_pid=23;
+  uint64_t start_ticks=1;
+  std::atomic<unsigned> execs{}, suspend_seq{};
+  Reserve launch_reserve{};
+};
+struct Desktop {
+  int lock{};
+  Proc procs[2];
+  task_memory::ServiceBudget<2> service_memory;
+};
+Desktop* g;
+Proc& self() { return g->procs[1]; }
+bool locked, report, refresh;
+unsigned cost;
+void sample(unsigned i,unsigned mb) {
+  assert(!locked);
+  auto& p=g->procs[i];
+  auto& ledger=g->service_memory;
+  task_memory::Sample s{0,mb*mib,0,(mb-1)*mib,0,0,mib};
+  assert(ledger.record(i,p,ledger.key(p),tick,s));
+}
+void publish_service_memory() { if (report) sample(1,cost); }
+namespace shm {
+struct Hold {
+  explicit Hold(int) { assert(!locked); locked=true; }
+  ~Hold() { locked=false; }
+};
+void wait(std::atomic<unsigned>*,unsigned,uint64_t ns) {
+  assert(ns && ns<=second/2 && !locked);
+  tick+=ns;
+  if (refresh) sample(0,3340);
+}
+}
+namespace ipc {
+bool host_memory_normal() { return true; }
+bool pace_new_window(uint64_t) { return false; }
+}
+void on_exit(int status) { assert(!locked && status==(75<<8)); throw status; }
+void run() {
+  const char* path_buf="/usr/libexec/xpcproxy";
+  @window@
+}
+void check(bool child,bool other,unsigned mb,bool succeeds) {
+  Desktop desktop{};
+  g=&desktop;
+  tick=start;
+  report=child; refresh=other; cost=mb;
+  self().pid++; self().host_pid++;
+  self().launch_reserve=Reserve::queued_window(start);
+  // Slot 0 represents all existing jobs. Hold 128 MiB for 12 s in the
+  // refresh cases. Without refresh, leave room from the start so the
+  // proxy alone would incorrectly make a stale desktop look current.
+  if (refresh) g->procs[0].launch_reserve=Reserve::agent(start,3340+128,false);
+  sample(0,3340);
+  try {
+    run();
+    assert(succeeds && tick==start+12*second);
+    assert(!self().launch_reserve.waiting_window() && self().launch_reserve.mib==128);
+  } catch (int) {
+    assert(!succeeds && tick==start+14*second);
+  }
+}
+void verify() {
+  available=8500*1024;
+  Usage::configure_for_ram(24ull<<20);
+  check(true,true,16,true);
+  check(false,true,16,false);
+  check(true,false,16,false);
+  check(true,true,117,false); // 3457 MiB with the waiting proxy
+  Usage::reset_runtime_limits();
+}
+}
+// Replay the tail of the real watcher with a continuously busy ring.
+// The notification dispatch may never reach a blocking wait.
+namespace watch_test {
+struct State {
+  std::atomic<bool> trim_active{};
+  std::atomic<uint64_t> volatile_advised{};
+  std::atomic<unsigned> events{}, waiters{};
+} t, *g=&t;
+struct Pending { bool latest(unsigned) const { return warned; } bool warned=false; } pending;
+namespace inherited_text {
+struct { std::atomic<uint64_t> deadline{}; void expire(uint64_t) {} } slot;
+uint64_t now() { return tick; }
+}
+unsigned reports, polls, sleeps;
+uint64_t report_at;
+namespace vm { unsigned purge_volatile() { return 1; } }
+namespace proc { void publish_service_memory() { ++reports; } }
+namespace trap { void net_poll_link() { ++polls; } }
+namespace drag_meter { uint64_t nanos(int) { return tick; } }
+namespace shm {
+void wait(std::atomic<unsigned>*,unsigned,int64_t timeout) {
+  assert(timeout>0 && uint64_t(timeout)==report_at-tick);
+  ++sleeps;
+}
+}
+void step(bool sleep_now,bool report=true) {
+  const bool observe=false;
+  const unsigned seq=0;
+  if (sleep_now) ++t.waiters;
+#define __OHOS__ 1
+#define MINE_TECH_PREVIEW 1
+#define NDEBUG 1
+@watch@
+#undef NDEBUG
+#undef MINE_TECH_PREVIEW
+#undef __OHOS__
+}
+void verify() {
+  tick=queue_test::start;
+  step(false,false);
+  assert(!reports && !polls);
+  t.trim_active=true;
+  const uint64_t period=3500000000ull+(getpid()%1000)*1000000ull;
+  for (unsigned i=0;i<5;++i) {
+    pending.warned=i==1;
+    step(false);
+    assert(reports==i+1 && polls==reports && report_at==tick+period);
+    tick+=period-1;
+    step(false);
+    assert(reports==i+1 && !sleeps);
+    ++tick;
+  }
+  assert(t.volatile_advised==4);
+  t.trim_active=false;
+  step(true);
+  assert(reports==6 && polls==6 && sleeps==1 && !t.waiters && t.volatile_advised==4);
+}
 }
 int main() {
       assert(service_capacity("MemTotal: 24449524 kB\nMemFree: 353752 kB\nMemAvailable: 8525824 kB\n"));
@@ -186,7 +328,9 @@ int main() {
     table.procs[i].used=true;
   }
   assert(claim(false)<0 && claim(true)<0);
-  puts("First-run capacity, spawn and fork guards, cached readings and 64 overflow slots passed");
+  queue_test::verify();
+  watch_test::verify();
+  puts("First-run capacity, spawn and fork guards, busy watcher, queued GUI and 64 overflow slots passed");
 }
 '''
 

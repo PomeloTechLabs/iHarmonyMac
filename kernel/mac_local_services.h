@@ -44,6 +44,8 @@ constexpr bool omit_container_idle_job(std::string_view file, bool daemon) {
     return false;
   }
   constexpr std::string_view skip_agents[] = {
+    // Keep 26B131's dmd.agent visible. It is the only provider of
+    // com.apple.dmd.policy, a lookup declared by Safari.
     "findmy.findmylocateagent", "dmd", "ManagedSettingsAgent",
     "assessmentagent", "apfsuseragent", "XProtect.agent.scan.startup",
     "metadata.mdbulkimport",

@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <fcntl.h>
 
+#include <algorithm>
 #include <atomic>
+#include <memory>
 #include <new>
 #include <sys/mman.h>
 #include <charconv>
@@ -112,14 +114,23 @@ constexpr char kDecoderProfile[] =
 std::string g_decoder_profile;
 // Indexed once before launchd forks. Resolve only the final component so
 // every caller (exec, open, stat and file descriptor lookup) sees one inode.
-std::map<std::string, std::string, std::less<>> g_images;
-// Both views span entire, NUL-terminated strings owned by the forward map.
-// Its nodes are never erased or modified, including when adding aliases.
-std::map<std::string_view, std::string_view> g_image_names;
-// A directory batch can skip per-entry manifest and mount searches
-// if neither immutable index has any direct child in this directory.
-// Views refer to stable keys of g_images and are inherited across fork.
-std::set<std::string_view> g_image_parents;
+// Thousands of individually allocated strings and tree nodes would be
+// inherited by every service. Pack both names into stable blocks and sort
+// the views once. No lookup allocates or changes the backing storage.
+using ImagePaths = std::vector<std::pair<std::string_view, std::string_view>>;
+ImagePaths g_images, g_image_names;
+std::vector<std::string_view> g_image_parents;
+std::vector<std::unique_ptr<char[]>> g_image_blocks;
+const char* image_lookup(const ImagePaths& paths, std::string_view key) {
+  const auto it = std::lower_bound(paths.begin(), paths.end(), key,
+      [](const auto& item, auto name) { return item.first < name; });
+  return it != paths.end() && it->first == key ? it->second.data() : nullptr;
+}
+void finish_index(ImagePaths& paths) {
+  std::sort(paths.begin(), paths.end());
+  for (size_t i = 1; i < paths.size(); ++i)
+    if (paths[i-1].first == paths[i].first) fatal("duplicate native image");
+}
 std::set<std::string, std::less<>> g_mount_parents;
 std::string_view parent_key(std::string_view path) {
   const auto slash = path.rfind('/');
@@ -583,16 +594,36 @@ void configure_macos_images(const char* cache) {
   std::ifstream input(dir + "/images.txt");
   size_t count;
   if (!(input >> count) || count > 65536 || input.get() != '\n') fatal("invalid image count");
-  auto add = [](const std::string& guest, const std::string& host, uint64_t size) {
+  if (!g_images.empty()) fatal("native images already configured");
+  g_images.reserve(count + 1);
+  g_image_names.reserve(count);
+  g_image_parents.reserve(count + 1);
+  constexpr size_t block = 64 * 1024;
+  static_assert(kMax <= block);
+  size_t used = block;
+  auto store = [&](const std::string& name) -> std::string_view {
+    // Only called after the length and path checks below. Each view owns
+    // its trailing NUL so reverse lookup can return a persistent C string.
+    if (name.size() + 1 > block - used) {
+      g_image_blocks.emplace_back(new char[block]);
+      used = 0;
+    }
+    char* out = g_image_blocks.back().get() + used;
+    memcpy(out, name.c_str(), name.size() + 1);
+    used += name.size() + 1;
+    return {out, name.size()};
+  };
+  auto add = [&](const std::string& guest, const std::string& host, uint64_t size) {
     struct stat info{};
     if (guest.size() >= kMax || host.size() >= kMax || !absolute_components(guest) ||
         on_macos_data(guest.c_str()) || within(guest, "/dev") || !size ||
         ::lstat(host.c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
         uint64_t(info.st_size) != size)
       fatal("invalid native image %s", guest.c_str());
-    const auto [entry, inserted] = g_images.emplace(guest, host);
-    if (!inserted || !g_image_names.emplace(entry->second, entry->first).second)
-      fatal("invalid native image %s", guest.c_str());
+    const auto key = store(guest);
+    const auto value = store(host);
+    g_images.emplace_back(key, value);
+    g_image_names.emplace_back(value, key);
     // HDC extraction creates ordinary 0660 files. Match the imported mode,
     // including executable bits, without modifying the System volume.
     struct stat base{};
@@ -612,18 +643,23 @@ void configure_macos_images(const char* cache) {
         errno == ENOENT) continue;
     add(guest, dir + "/image" + std::to_string(i), size);
   }
-  if (input.peek() != EOF || !g_images.count("/sbin/launchd") ||
-      !g_images.count("/usr/libexec/xpcproxy") || !g_images.count("/usr/lib/dyld"))
+  finish_index(g_images);
+  finish_index(g_image_names);
+  if (input.peek() != EOF || !image_lookup(g_images, "/sbin/launchd") ||
+      !image_lookup(g_images, "/usr/libexec/xpcproxy") || !image_lookup(g_images, "/usr/lib/dyld"))
     fatal("incomplete native executable set");
-  constexpr char session_lib[] = "/usr/lib/libLaunchServicesSupport.dylib";
+  static constexpr char session_lib[] = "/usr/lib/libLaunchServicesSupport.dylib";
   const std::string original = std::string("/System/Volumes/Preboot/Cryptexes/OS") + session_lib;
-  auto entry = g_images.find(original);
-  if (entry != g_images.end() && !g_images.count(session_lib) &&
+  const char* entry = image_lookup(g_images, original);
+  if (entry && !image_lookup(g_images, session_lib) &&
       identical_imports(std::string(g_root) + session_lib, std::string(g_root) + original)) {
-    g_images.emplace(session_lib, entry->second);
+    const ImagePaths::value_type alias{session_lib, entry};
+    g_images.insert(std::lower_bound(g_images.begin(), g_images.end(), alias), alias);
     ILOG(kLoad, "native PAC session library: %s", session_lib);
   }
-  for (const auto& item : g_images) g_image_parents.emplace(parent_key(item.first));
+  for (const auto& item : g_images) g_image_parents.emplace_back(parent_key(item.first));
+  std::sort(g_image_parents.begin(), g_image_parents.end());
+  g_image_parents.erase(std::unique(g_image_parents.begin(), g_image_parents.end()), g_image_parents.end());
   ILOG(kLoad, "native PAC images: %zu", g_images.size());
 }
 
@@ -632,7 +668,7 @@ bool directory_has_images(const char* directory) {
   // The manifest indexes Preboot, not the visible alias. Resolve each
   // visible child normally, including the Cryptex mount point itself.
   if (within(key, "/System/Cryptexes")) return true;
-  return g_image_parents.find(key) != g_image_parents.end();
+  return std::binary_search(g_image_parents.begin(), g_image_parents.end(), key);
 }
 
 bool directory_has_mounts(const char* directory) {
@@ -657,14 +693,11 @@ const char* image_host_path(const char* guest) {
       break;
     }
   }
-  auto it = g_images.find(key);
-  return it == g_images.end() ? nullptr : it->second.c_str();
+  return image_lookup(g_images, key);
 }
 
 const char* image_guest_path(const char* host) {
-  if (g_image_names.empty()) return nullptr;
-  auto it = g_image_names.find(host);
-  return it == g_image_names.end() ? nullptr : it->second.data();
+  return image_lookup(g_image_names, host);
 }
 
 bool protected_resource(const char* host) {

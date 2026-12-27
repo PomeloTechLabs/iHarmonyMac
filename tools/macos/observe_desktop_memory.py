@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Read-only HSM desktop checks. Print aggregate JSON lines, never raw device output."""
+import argparse
+import json
+import re
+import subprocess
+import time
+
+
+BUNDLE = "com.pomelotech.hsm"
+DESKTOP = ("Finder", "Dock", "WindowServer")
+
+
+def read_footprint(shell, uid, group, selected):
+    # One read per process, batched into a single HDC call. Never sum RSS:
+    # every guest maps the same executable cache. This raw estimate still
+    # includes inherited anonymous pages, the host and any renderer workers.
+    keys = ("RssAnon", "VmPTE", "VmSwap")
+    status = shell("grep -hE '^(Pid|Uid|RssAnon|VmPTE|VmSwap):' "
+                   + " ".join(f"/proc/{pid}/status" for pid in group) + " 2>/dev/null")
+    samples = {}
+    for record in re.split(r"(?m)^Pid:", status)[1:]:
+        pid, _, rows = record.partition("\n")
+        pid = pid.strip()
+        owner = re.search(r"(?m)^Uid:[ \t]+([0-9]+)\b", rows)
+        if pid not in group or not owner or owner[1] != uid:
+            continue
+        fields = re.findall(r"(?m)^(RssAnon|VmPTE|VmSwap):[ \t]+([0-9]+)[ \t]+kB[ \t]*$", rows)
+        values = dict(fields)
+        if len(fields) == len(values) == len(keys):
+            samples[pid] = tuple(int(values[k]) for k in keys)
+    if not all(pid in samples for pid in selected.values()):
+        raise ValueError("incomplete status for tracked processes")
+    return {
+        "missingStatus": len(group) - len(samples),
+        "anonKiB": sum(v[0] for v in samples.values()),
+        "pageTablesKiB": sum(v[1] for v in samples.values()),
+        "swapKiB": sum(v[2] for v in samples.values()),
+        "trackedFootprintKiB": {name: sum(samples[pid]) for name, pid in selected.items()},
+    }
+
+
+def snapshot(shell, required, footprint=False):
+    host = shell("pidof " + BUNDLE)
+    if not host.isdecimal():
+        raise ValueError("expected one HSM host")
+    rows = {}
+    for line in shell("ps -A -o PID,UID,RSS,COMM").splitlines():
+        fields = line.split(None, 3)
+        if len(fields) == 4 and all(f.isdecimal() for f in fields[:3]):
+            pid, uid, rss, name = fields
+            if int(rss):
+                rows[pid] = (uid, name.strip("[]"))
+    if host not in rows:
+        raise ValueError("host absent from process table")
+    group = {pid: name for pid, (uid, name) in rows.items() if uid == rows[host][0]}
+    selected = {"host": host}
+    for app in (*DESKTOP, *required):
+        # Linux COMM is limited to 15 bytes, e.g. Activity Monito.
+        matches = [pid for pid, name in group.items() if name == app[:15]]
+        if len(matches) != 1:
+            raise ValueError(f"expected one live {app} process")
+        selected[app] = matches[0]
+    if len(set(selected.values())) != 1 + len(DESKTOP) + len(required):
+        raise ValueError("duplicate or ambiguous process name")
+
+    stats = read_footprint(shell, rows[host][0], group, selected) if footprint else {}
+    # Field 22 distinguishes PID reuse even with an identical name.
+    starts = {}
+    for line in shell("cat " + " ".join(f"/proc/{p}/stat" for p in selected.values())).splitlines():
+        pid, _, rest = line.partition(" (")
+        comm, _, data = rest.rpartition(") ")
+        fields = data.split()
+        if (pid in group and comm == group[pid] and len(fields) >= 20
+                and fields[0] not in ("Z", "X") and fields[19].isdecimal()):
+            starts[pid] = fields[19]
+    if starts.keys() != set(selected.values()):
+        raise ValueError("could not confirm live process identities")
+    return {name: (pid, starts[pid]) for name, pid in selected.items()}, set(group), stats
+
+
+def group_memory(dump, tracked, before, after):
+    # hidumper lists processes under several headings. SwapPss is included.
+    pattern = (r"^[ \t]*(\d+)[ \t]+(\d+)\([ \t]*(\d+) in SwapPss\)[^\n]*?[ \t]+"
+               + re.escape(BUNDLE) + r"(?::\S+)?[ \t]*$")
+    samples = {}
+    for pid, pss, swap in re.findall(pattern, dump, re.MULTILINE):
+        if pid in before or pid in after:
+            samples.setdefault(pid, (int(pss), int(swap)))
+    if not all(pid in samples for pid, _ in tracked.values()):
+        raise ValueError("incomplete hidumper output for tracked processes")
+    small = [p for p, _ in samples.values() if p < 50 * 1024]
+    return {
+        "sampled": len(samples), "missingStable": len((before & after) - samples.keys()),
+        "pssKiB": sum(p for p, _ in samples.values()),
+        "trackedPssKiB": {name: samples[pid][0] for name, (pid, _) in tracked.items()},
+        "swapPssKiB": sum(s for _, s in samples.values()),
+        "below50MiB": len(small), "below50MiBPssKiB": sum(small),
+    }
+
+
+def observe(shell, apps, seconds, interval, pss, footprint=False):
+    initial, before, stats = snapshot(shell, apps, footprint)
+    start = time.monotonic()
+    if pss:
+        dump = shell("hidumper --mem | grep -F " + BUNDLE)
+        current, after, _ = snapshot(shell, apps)
+        if current != initial:
+            raise ValueError("tracked process changed during hidumper")
+        stats = group_memory(dump, initial, before, after)
+        yield dict(stats, dumpSeconds=round(time.monotonic() - start, 1))
+        return
+
+    current, group = initial, before
+    while True:
+        if current != initial:
+            changed = [name for name in initial if current[name] != initial[name]]
+            raise ValueError("process restarted: " + ", ".join(changed))
+        elapsed = time.monotonic() - start
+        yield {"seconds": round(elapsed, 2), "tracked": len(current), "residentTasks": len(group), **stats}
+        if elapsed >= seconds:
+            return
+        time.sleep(min(interval, seconds - elapsed))
+        current, group, stats = snapshot(shell, apps, footprint)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", required=True, help="explicit HDC target")
+    parser.add_argument("--app", action="append", default=[], help="also track this process (repeatable)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--seconds", type=int, default=0, help="watch the same processes for this long")
+    mode.add_argument("--pss", action="store_true", help="one group PSS reading, may take a minute")
+    parser.add_argument("--footprint", action="store_true",
+                        help="sample group anonymous, page table and swap usage during the watch")
+    parser.add_argument("--interval", type=int, default=45)
+    args = parser.parse_args()
+    if args.pss and args.footprint:
+        parser.error("use --footprint separately from --pss")
+    if not args.target.strip() or args.target.startswith("-") or args.seconds < 0 or args.interval < 1:
+        parser.error("specify a target, nonnegative duration and positive interval")
+    if any(not name.isascii() or not name.isprintable() or not name.strip() for name in args.app):
+        parser.error("use ASCII process names as shown by ps")
+
+    def shell(command):
+        try:
+            timeout = 120 if command.startswith("hidumper") else 10
+            result = subprocess.run(["hdc", "-t", args.target, "shell", command],
+                                    capture_output=True, check=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("HDC command failed or timed out") from None
+        return result.stdout.decode("utf-8", "replace").replace("\r", "").strip()
+
+    try:
+        for row in observe(shell, args.app, args.seconds, args.interval, args.pss, args.footprint):
+            print(json.dumps(row), flush=True)
+    except ValueError as error:
+        parser.exit(1, str(error) + "\n")
+
+
+if __name__ == "__main__":
+    main()

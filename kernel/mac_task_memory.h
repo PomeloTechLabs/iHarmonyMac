@@ -379,7 +379,8 @@ struct ServiceBudget {
     return 0;
   }
   template<class P>
-  Total total(const P* procs,uint64_t now,const P* departing=nullptr) const {
+  Total total(const P* procs,uint64_t now,const P* departing=nullptr,
+              const P* waiting=nullptr) const {
     Total t;
     // smaps_rollup cannot identify individual shared pages. Exclude both
     // ends of a credited relationship from the resident retry discount,
@@ -399,7 +400,9 @@ struct ServiceBudget {
       }
       t.kib+=charge;
       if (missing==Gap::none) {
-        if (entry.time>t.newest_ns) t.newest_ns=entry.time;
+        // Charge a queued GUI proxy in full. Its own polling must not
+        // make the rest of the desktop look freshly sampled.
+        if (&p!=waiting && entry.time>t.newest_ns) t.newest_ns=entry.time;
         t.swap_kib+=entry.swap>>10;
         if constexpr (requires { p.cow_parent; }) {
           if (credit) {

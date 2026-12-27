@@ -173,18 +173,59 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   poll();
   assert(queries == 3);
   empty(network);
+  // A second DLIL subscription can appear after the radio or another
+  // network listener has already consumed the initial carrier change.
+  const int late_network = open_event();
+  *filter = {1,1,2};
+  assert(!net_event_filter(late_network, buffer, false).err);
+  poll();
+  assert(read(late_network,&l,sizeof l) == sizeof l && l.header.code == 13 && l.number == 12);
+  empty(network);
+  empty(radio);
+  assert(!net_event_filter(late_network, buffer, false).err);
+  poll();
+  empty(late_network);
+  // A full queue on just one subscriber must not suppress the change
+  // forever, or cause repeated notifications on the other socket.
+  auto block = [&](int reader) {
+    const int fd = link_events.lookup(reader)->writer;
+    unsigned count = 0;
+    while (send(fd,"x",1,MSG_DONTWAIT | MSG_NOSIGNAL) == 1) ++count;
+    assert(count && errno == EAGAIN);
+    return count;
+  };
+  auto unblock = [&](int reader, unsigned count) {
+    char marker;
+    while (count--) assert(recv(reader,&marker,1,MSG_TRUNC) == 1 && marker == 'x');
+    empty(reader);
+  };
+  auto filled = block(late_network);
   flags = IFF_UP;
   poll();
   assert(read(network,&l,sizeof l) == sizeof l && l.header.code == 12);
+  unblock(late_network,filled);
   poll();
+  assert(read(late_network,&l,sizeof l) == sizeof l && l.header.code == 12);
   empty(network);
+  filled = block(late_network);
   flags = running;
   poll();
   assert(read(network,&l,sizeof l) == sizeof l && l.header.code == 13);
+  unblock(late_network,filled);
   empty(radio);
   host.publish({-1,false,false,false,1,-1,4}); // VPN hides association.
   poll();
   empty(network);
+  empty(late_network);
+  host.publish({-1,false,false,false,1,-1,1,0,269});
+  poll();
+  assert(read(late_network,&l,sizeof l) == sizeof l && l.header.code == 13 && l.number == 12);
+  empty(network);
+  poll();
+  empty(late_network);
+  assert(!net_close_fd(late_network));
+  host.publish({-1,false,false,false,1,-1,4});
+  poll();
   flags = IFF_UP; // A verified carrier loss still matters while behind a VPN.
   poll();
   assert(read(network,&l,sizeof l) == sizeof l && l.header.code == 12);
@@ -351,32 +392,20 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
 
   // Fill one real datagram queue. Only the blocked subscriber should
   // retry, using the latest authorized signal at the time of retry.
-  auto block = [&] {
-    const int out = link_events.lookup(wifi)->writer;
-    unsigned count = 0;
-    while (send(out, "x", 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1) ++count;
-    assert(count && errno == EAGAIN);
-    return count;
-  };
-  auto unblock = [&](unsigned count) {
-    char marker;
-    while (count--) assert(recv(wifi, &marker, 1, MSG_TRUNC) == 1 && marker == 'x');
-    empty(wifi);
-  };
-  auto queued = block();
+  auto queued = block(wifi);
   host.publish(online, {4, "next", -61, 5180});
   poll();
   wireless(later, false);
-  unblock(queued);
+  unblock(wifi,queued);
   host.publish(online, {4, "next", -64, 5180});
   poll();
   wireless(wifi, false, "wifi12", -64);
   empty(later);
-  queued = block();
+  queued = block(wifi);
   host.publish(online, {4, "test", -61, 5180});
   poll();
   wireless(later, false);
-  unblock(queued);
+  unblock(wifi,queued);
   host.publish(online); // stop sharing, still physically connected
   poll();
   empty(initial);

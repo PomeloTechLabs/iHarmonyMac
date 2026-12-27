@@ -537,6 +537,42 @@ struct DesktopPressure {
     // next poll instead of waiting for a full turn through the service list.
     return (!c.sent && ticks-c.first==grace) || c.previous>=threshold(c);
   }
+  // Caller holds the IPC table lock. Keep at least half the read budget
+  // for the rotating cursor. No task can occur twice in the same batch.
+  template<class Task>
+  unsigned select_probes(const Task* tasks,unsigned limit,unsigned& cursor,ResidentProbe (&out)[8]) const {
+    if (!high || limit>Slots) return 0;
+    unsigned count=0, idle=limit;
+    auto add=[&](unsigned i) { out[count++]={i,tasks[i].pid,tasks[i].identity}; };
+    for (unsigned i=0;i<limit && count<4;++i) {
+      const auto& task=tasks[i];
+      if (!task.used || !task.memory_listener) continue;
+      if (follow_up(i,task.identity) || priority(i,task.identity)) {
+        add(i);
+        continue;
+      }
+      // One spare priority position after a full 3.5-4.5 s self-report
+      // period. select_probes runs just before the ninth 500 ms tick.
+      // Never count the old report twice or assume the service stayed
+      // idle. distinct() and sample() recheck both at delivery.
+      const auto& c=clients[i];
+      if (idle==limit && early && trimming && !c.sent && c.resident_stamp &&
+          ticks-c.sampled==8 && c.previous>=threshold(c,true) && eligible(i,task.identity))
+        idle=i;
+    }
+    if (idle<limit && count<4) add(idle);
+    const unsigned first=count;
+    for (unsigned n=0;n<limit && count<8;++n) {
+      if (cursor>=limit) cursor=0;
+      const unsigned i=cursor++;
+      const auto& task=tasks[i];
+      if (!task.used || !task.memory_listener || !eligible(i,task.identity)) continue;
+      unsigned j=0;
+      while (j<first && out[j].slot!=i) ++j;
+      if (j==first) add(i);
+    }
+    return count;
+  }
   // A self-report can cover several 500 ms ticks. Reusing it must never
   // confirm growth, trigger another trim or count as a post-trim reading.
   // The IPC identity was checked again after leaving the process lock.

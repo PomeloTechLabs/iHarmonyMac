@@ -103,7 +103,13 @@ inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
     // No guest automount maps, BLE accessories or physical Apple
     // sensors. Power and thermal management stay with HarmonyOS.
     "autofsd", "automountd", "PowerUIAgent", "thermalmonitord",
-    "icloud.searchpartyd"
+    "icloud.searchpartyd",
+    // The virtual display has no physical panel calibration endpoint.
+    // The 26B131 RunAtLoad job faults at address zero on every startup.
+    "iomfb_bics_daemon",
+    // No physical APFS media or cloud telemetry on the local desktop.
+    // Keep disk arbitration, StorageKit and cloud account jobs intact.
+    "apfsd", "cloudtelemetryd"
   };
   static constexpr auto background = sorted(optional);
   auto name = file.substr(10, file.size() - 16);

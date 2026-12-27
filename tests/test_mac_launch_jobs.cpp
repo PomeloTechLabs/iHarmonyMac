@@ -49,6 +49,19 @@ int main() {
       assert(hidden("com.apple.sharingd.plist") && !hidden("com.apple.sharingd.plist", true));
       assert(hidden("com.apple.wallpaper.plist") == (local && backdrop));
       assert(!hidden("com.apple.wallpaper.plist", true));
+      assert(hidden("com.apple.iomfb_bics_daemon.plist",true)==local);
+      assert(!hidden("com.apple.iomfb_bics_daemon.plist"));
+      assert(!hidden("com.apple.iomfb_fdr_loader.plist",true));
+      for (auto name : {"com.apple.apfsd.plist","com.apple.cloudtelemetryd.plist"}) {
+        assert(hidden(name,true)==local && !hidden(name));
+      }
+      assert(hidden("com.apple.dmd.plist")==local);
+      assert(!hidden("com.apple.dmd.agent.plist")); // Safari policy provider
+      assert(!hidden("com.apple.dmd.agent.plist",true));
+      assert(!hidden("com.apple.dmd.agent.extra.plist"));
+      for (auto name : {"com.apple.diskarbitrationd.plist","com.apple.storagekitd.plist",
+                        "com.apple.AirPlayXPCHelper.plist"})
+        assert(!hidden(name,true));
       for (auto file : {"com.apple.softwareupdated.plist", "com.apple.icloud.findmydeviced.plist",
                         "com.apple.AssetCache.builtin.plist", "com.apple.seld.plist"}) {
         assert(hidden(file, true) == local);

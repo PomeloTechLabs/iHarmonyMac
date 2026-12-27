@@ -2536,24 +2536,7 @@ void* pressure_main(void*) {
     if (tick && local.high) {
       {
         shm::Hold hold(g->lock);
-        // Keep at least half the read budget for the rotating cursor.
-        // Never use two reads in the same poll as independent evidence.
-        for (unsigned i=0;i<g->task_hi && count<4;++i) {
-          const auto& task=g->tasks[i];
-          if (task.used && task.memory_listener &&
-              (local.follow_up(i,task.identity) || local.priority(i,task.identity)))
-            probes[count++]={i,task.pid,task.identity,0};
-        }
-        const unsigned priority=count;
-        for (unsigned n=0;n<g->task_hi && count<8;++n) {
-          if (cursor>=g->task_hi) cursor=0;
-          const unsigned i=cursor++;
-          const auto& task=g->tasks[i];
-          if (!task.used || !task.memory_listener || !local.eligible(i,task.identity)) continue;
-          unsigned j=0;
-          while (j<priority && probes[j].slot!=i) ++j;
-          if (j==priority) probes[count++]={i,task.pid,task.identity,0};
-        }
+        count=local.select_probes(g->tasks,g->task_hi,cursor,probes);
       }
 #if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
       if (ledger) proc::pressure_samples(probes,count);
@@ -2899,26 +2882,26 @@ void* watch_main(void*) {
       }
     }
 #endif
-    if (sleep_now) {
 #if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
-      if (report) {
-        const uint64_t now=drag_meter::nanos(CLOCK_MONOTONIC);
-        if (now>=report_at) {
-          // Even tasks without an EVFILT_MEMORYSTATUS knote may own
-          // volatile objects. Reuse the staggered 3.5-4.5 s report timer,
-          // without a wake storm, callbacks or any IPC lock held.
-          if (g->trim_active.load(std::memory_order_acquire) &&
-              !pending.latest(pressure::warning | pressure::critical)) {
-            const auto bytes=vm::purge_volatile();
-            if (bytes) g->volatile_advised.fetch_add(bytes,std::memory_order_relaxed);
-          }
-          proc::publish_service_memory();
-          trap::net_poll_link();
-          report_at=now+3500000000ull+(getpid()%1000)*1000000ull;
+    // A busy notification ring can go longer than the 12 s sample
+    // lifetime without sleeping. Check the same staggered deadline after
+    // dispatch, outside the IPC lock, even if the next batch is ready.
+    if (report) {
+      const uint64_t now=drag_meter::nanos(CLOCK_MONOTONIC);
+      if (now>=report_at) {
+        if (g->trim_active.load(std::memory_order_acquire) &&
+            !pending.latest(pressure::warning | pressure::critical)) {
+          const auto bytes=vm::purge_volatile();
+          if (bytes) g->volatile_advised.fetch_add(bytes,std::memory_order_relaxed);
         }
-        if (timeout<0 || uint64_t(timeout)>report_at-now) timeout=report_at-now;
+        proc::publish_service_memory();
+        trap::net_poll_link();
+        report_at=now+3500000000ull+(getpid()%1000)*1000000ull;
       }
+      if (timeout<0 || uint64_t(timeout)>report_at-now) timeout=report_at-now;
+    }
 #endif
+    if (sleep_now) {
       shm::wait(&t.events, seq, timeout);
       t.waiters.fetch_sub(1, std::memory_order_relaxed);
     }

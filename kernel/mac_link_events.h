@@ -41,7 +41,7 @@ struct LinkState {
     return p;
   }
 
-  struct Carrier { unsigned down{}, up{}; };
+  struct Carrier { unsigned down{}, up{}; bool removed{}; };
   template<class Flags, class Emit>
   Carrier update(const mac_hardware::Sample& s, Flags get_flags, Emit emit) {
     Carrier verified{};
@@ -54,7 +54,7 @@ struct LinkState {
     if (!get_flags(p.name, flags) || (flags & (IFF_LOOPBACK | IFF_POINTOPOINT))) {
       // The driver may remove the BSD adapter when switching off. Do not
       // notify a missing interface, or suppress its next genuine link-up.
-      if (!s.wifi) { verified.down = active; active = 0; radio = 0; }
+      if (!s.wifi) { verified.down = active; verified.removed = true; active = 0; radio = 0; }
       return verified;
     }
     // Power reports and carrier transitions are independent. A delayed
@@ -63,28 +63,20 @@ struct LinkState {
     const bool up = associated(s, id, flags);
     if (selected && !up && selected != active) return {};
     if (s.wifi >= 0 && radio >= 0 && radio != s.wifi) emit(p);
-    auto link_event = [&](unsigned unit, bool up) {
-      if (!up) verified.down = unit;
-      // configd uses net_event_data and joins if_name with if_unit itself.
-      LinkEvent link{{sizeof link, 1, 1, 2, 0, up ? 13u : 12u}, 2, (unit - 1) & 255, {}};
-      memcpy(link.prefix, unit > 256 ? "wifi" : "wlan", 4);
-      emit(link);
-    };
     if (!up && active) {
-      link_event(active, false);
+      verified.down = active;
     } else if (up && selected != active) {
       // A new default alone does not prove that the previous adapter is down.
       if (active && get_flags(identity(active).name, flags) &&
           !(flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) && !running(flags))
-        link_event(active, false);
-      link_event(id, true);
+        verified.down = active;
     }
     active = up ? selected : 0;
     adapter = id;
     radio = s.wifi;
     // A late subscriber needs a fresh carrier check, even when DLIL
     // delivered the transition to another socket on a previous poll.
-    if (up && s.wifi == 1) verified.up = selected;
+    if (up) verified.up = selected;
     return verified;
   }
 };
@@ -101,7 +93,9 @@ struct LinkEvents {
     bool wireless{};
     unsigned reported{}, pending_down{};
     uint64_t generation{};
+    unsigned network_unit{}, network_down{};
     void subscribe(Filter next, bool airport) {
+      if (!next.matches(1, 2)) network_unit = network_down = 0;
       wireless = airport && next.matches(6, 1);
       if (!wireless) {
         reported = pending_down = 0;
@@ -184,6 +178,39 @@ struct LinkEvents {
     live.store(false);
   }
 
+  // configd and airportd can install a DLIL filter after a different socket
+  // already observed the carrier. Acknowledge each socket only on delivery.
+  // Retry an arrival only while both the default and the flags confirm it.
+  void network_events(LinkState::Carrier carrier) {
+    LinkEvent event{};
+    unsigned prepared = 0;
+    auto send_link = [&](Socket& s, unsigned unit, unsigned code) {
+      if (prepared != unit || event.header.code != code) {
+        // configd joins if_name with if_unit itself.
+        event = {{sizeof event, 1, 1, 2, ++serial, code}, 2, (unit - 1) & 255, {}};
+        memcpy(event.prefix, unit > 256 ? "wifi" : "wlan", 4);
+        prepared = unit;
+      }
+      return send(s.writer, &event, sizeof event, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof event;
+    };
+    for (auto& s : slots) {
+      if (!s.refs || !s.configured || !s.filter.matches(1, 2)) continue;
+      if (carrier.down && carrier.down == s.network_unit) {
+        if (carrier.removed) s.network_unit = s.network_down = 0;
+        else s.network_down = carrier.down;
+      }
+      if (s.network_down && (s.network_down == carrier.up ||
+          (s.owns_writer() && send_link(s, s.network_down, 12))))
+        s.network_unit = s.network_down = 0;
+    }
+    if (!carrier.up) return;
+    for (auto& s : slots) {
+      if (s.configured && s.filter.matches(1, 2) && !s.network_down &&
+          s.network_unit != carrier.up && s.owns_writer() && send_link(s, carrier.up, 13))
+        s.network_unit = carrier.up;
+    }
+  }
+
   // All aliases share one subscription. Retry a full socket without replaying
   // to an existing subscriber that already received this transition.
   unsigned wireless_events(LinkState::Carrier carrier) {
@@ -241,12 +268,14 @@ struct LinkEvents {
     bool subscribed = false;
     for (const auto& s : slots) if (s.refs && s.configured) subscribed = true;
     if (!subscribed) return 0;
-    const auto carrier = last.update(sample, flags, [&](auto& event) {
+    auto carrier = last.update(sample, flags, [&](PowerEvent& event) {
       event.header.id = ++serial;
       for (auto& s : slots)
         if (s.configured && s.filter.matches(event.header.group, event.header.subclass) && s.owns_writer())
           (void)send(s.writer, &event, sizeof event, MSG_DONTWAIT | MSG_NOSIGNAL);
     });
+    network_events(carrier);
+    if (sample.wifi != 1) carrier.up = 0;
     return wireless_events(carrier);
   }
 };

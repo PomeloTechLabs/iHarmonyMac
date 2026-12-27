@@ -3934,7 +3934,12 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
 #if defined(MINE_ACCOUNT_WAITS)
   if (loader::macos_profile()) ipc::account_wait_image(path_buf);
 #endif
-  if (self().gui_client && strcmp(path_buf,"/usr/libexec/xpcproxy"))
+  // On 26B131 the location service can stay single-threaded past the
+  // 12 s sample lifetime, before registering an IPC watch. An expired
+  // sample blocks unrelated jobs (including sysmond) on the local desktop.
+  // Reuse the ordinary staggered watcher without relaxing admission.
+  if ((self().gui_client && strcmp(path_buf,"/usr/libexec/xpcproxy")) ||
+      (self().ppid==1 && mac_container::geo_executable==path_buf))
     ipc::watch_service_sleep();
 #endif
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
@@ -3969,6 +3974,11 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
     const auto since=self().launch_reserve.since;
     for (;;) {
       const auto seq=self().suspend_seq.load();
+      // The normal first self-report runs after this loop. Release builds
+      // cannot rely on launchd reading this proxy's /proc entry. Report
+      // before taking the table lock, including on waits longer than the
+      // 12 s sample lifetime. A missing measurement still blocks admission.
+      publish_service_memory();
       unsigned spare=0;
       uint64_t checked=0;
       if (!recent_capacity(service_clock_ns(),nullptr,&spare,&checked)) spare=0;
@@ -3977,7 +3987,7 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
         shm::Hold hold(g->lock);
         const auto now=service_clock_ns();
         if (now>=since && now-since<Trim::window_timeout) {
-          const auto u=g->service_memory.total(g->procs,now);
+          const auto u=g->service_memory.total<Proc>(g->procs,now,nullptr,&self());
           const pressure::DesktopUsage usage{u.kib,u.measured,u.live,u.pending_kib,u.newest_ns};
           if (ipc::host_memory_normal() &&
               Trim::resume_window(usage,since,now,checked,spare,ipc::pace_new_window(now))) {

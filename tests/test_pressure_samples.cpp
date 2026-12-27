@@ -406,6 +406,78 @@ static void idle_service_trim() {
   assert(!sample(true) && sample(true));
   for (unsigned i=0;i<2*Policy::cooldown;++i) assert(!sample(true));
 }
+static void idle_service_recheck() {
+  constexpr unsigned n=170;
+  struct Listener { bool used=true, memory_listener=true; int32_t pid; uint64_t identity; } tasks[n]{};
+  pressure::DesktopPressure<n> hints{};
+  hints.early=true;
+  for (unsigned i=0;i<n;++i) {
+    tasks[i].pid=int(i)+10;
+    tasks[i].identity=i+1;
+  }
+  for (unsigned t=0;t<=Policy::settled;++t) {
+    hints.tick(n,{},true);
+    for (unsigned i=0;i<n;++i) assert(!hints.take(i,i+1));
+  }
+  // Eight reads per 500 ms poll. With 170 listeners a full turn takes
+  // over ten seconds, longer than a brief pretrim episode on Pro S.
+  Probe probes[8]{};
+  unsigned cursor=0;
+  auto batch=[&](unsigned first) {
+    cursor=first;
+    assert(hints.select_probes(tasks,n,cursor,probes)==8);
+    for (unsigned i=0;i<8;++i) for (unsigned j=0;j<i;++j)
+      assert(probes[i].slot!=probes[j].slot);
+  };
+  batch(0);
+  hints.tick(n,{},true);
+  for (unsigned i=0;i<8;++i) {
+    auto p=probes[i];
+    p.stamp=100*second;
+    assert(hints.distinct(p) && !hints.sample(i,p.identity,14880,nullptr,true));
+  }
+  for (unsigned t=1;t<9;++t) {
+    batch(cursor);
+    assert(probes[0].slot==8*t);
+    hints.tick(n,{},true);
+  }
+  const unsigned next=cursor;
+  batch(next);
+  assert(probes[0].slot==0 && probes[1].slot==next);
+  auto before=hints;
+  hints.trimming=false;
+  batch(next);
+  assert(probes[0].slot==next);
+  hints=before;
+  // New launches, large clients and follow-ups keep all four priority
+  // positions when needed, even if the quiet candidate has a lower slot.
+  hints.clients[151].first=hints.ticks-Policy::grace;
+  hints.clients[152].previous=300*1024;
+  hints.clients[153].sent=hints.ticks-Policy::duration+1;
+  hints.clients[154].previous=320*1024;
+  batch(next);
+  assert(probes[0].slot==151 && probes[1].slot==152 && probes[2].slot==153 &&
+         probes[3].slot==154 && probes[4].slot==next && cursor==next+4);
+  hints=before;
+  batch(0); // the favored slot also occurs in the normal cursor range
+  assert(cursor==8);
+  tasks[0].memory_listener=false;
+  tasks[1].identity=900;
+  batch(next);
+  assert(probes[0].slot==2 && probes[1].slot==next);
+  auto p=probes[0];
+  p.anon=14880;
+  p.stamp=100*second;
+  hints.tick(n,{},true);
+  assert(!hints.distinct(p));
+  p.stamp+=4*second;
+  auto busy=hints;
+  assert(busy.distinct(p) && !busy.sample(2,3,p.anon,nullptr,false));
+  uint8_t note=0;
+  assert(hints.distinct(p) && hints.sample(2,3,p.anon,&note,true) && note==pressure::warning);
+  batch(next);
+  assert(probes[0].slot==next);
+}
 static void settings_discovery() {
   using namespace pressure;
   using namespace system_jobs;
@@ -847,6 +919,7 @@ int main() {
   tier_boundaries();
   settings_expired_proxy();
   idle_service_trim();
+  idle_service_recheck();
   settings_discovery();
   session_trim();
   overflow_admission();

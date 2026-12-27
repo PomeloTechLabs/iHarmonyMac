@@ -154,7 +154,9 @@ export class MacRuntimeManager {
       MacHostDevices.clearLinkDetails();
     }
     MacRuntimeManager.wifiNetId = station;
-    AppStorage.setOrCreate('macHostWifiNetId', station);
+    if (AppStorage.get<number>('macHostWifiNetId') !== station) {
+      AppStorage.setOrCreate('macHostWifiNetId', station);
+    }
     MacRuntimeManager.publishLink(props, validated, unit > 0);
     if (AppStorage.get<number>('macHostWifiUnit') !== unit) {
       AppStorage.setOrCreate('macHostWifiUnit', unit);
