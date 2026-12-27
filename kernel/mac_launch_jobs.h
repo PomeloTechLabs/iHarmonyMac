@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <string_view>
+#include "mac_launch_demand.h"
 #include "mac_local_services.h"
 
 namespace idroid::pane_dependency {
@@ -12,7 +13,7 @@ namespace idroid::pane_dependency {
 // original endpoints, credentials and launch conditions. No synthetic replies.
 inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
                              bool static_backdrop = false, bool apple_push = false,
-                             bool extended = false) {
+                             bool extended = false, bool demand_ready = false) {
   if (file.size() <= 16 || !file.starts_with("com.apple.") || !file.ends_with(".plist")) return false;
   // Opt in to four jobs with startup or restart conditions on 26B131.
   // Keep APNs and remote sharing independent of these local clients.
@@ -21,6 +22,8 @@ inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
                              file == "com.apple.mediaremoted.plist")
                           : file == "com.apple.notificationcenterui.plist")) return false;
   if (local) {
+    // Unhide only with matching on-demand snapshots for both launchd views.
+    if (demand_ready && launch_demand::provider(file, daemon)) return false;
     // Keep the stock identity agent available independently of apsd.
     // Its per-process mds cache reference is handled in mac_cache_dir.h.
     if ((daemon && firmware_updater(file)) || omit_container_idle_job(file, daemon)) return true;

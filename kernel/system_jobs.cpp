@@ -10,7 +10,10 @@
 #include <dirent.h>
 #include <sys/stat.h>
 
+#include <array>
+#include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -18,8 +21,10 @@
 
 #include "log.h"
 #include "mac_audio.h"
+#include "mac_launch_demand.h"
 #include "mac_trust.h"
 #include "path.h"
+#include "proc.h"
 #if defined(MINE_TRIAL_XPC)
 #include "launchd_xpc.h"
 #endif
@@ -40,7 +45,7 @@ struct Job {
 };
 
 // Original, unmodified service configuration from the user's 26B131 restore.
-Job jobs[] = {
+constexpr Job originals[] = {
 #if defined(MINE_TRIAL_XPC)
     {"/System/Library/xpc/launchd.plist",
      "4b1277b303b8dcdc47980a8071f244e1b2d67fbca672ca8cb7fa834167de52ef", true},
@@ -58,6 +63,10 @@ Job jobs[] = {
      "VTDecoderXPCService.xpc/Contents/Resources/VTDecoderSandboxProfile.sb",
      "cf00f6a88cd95bfc7a99fd32f497c8a3fd43d093395339fa8e8c3eb9edc8e3ea"},
 };
+// All backing descriptors are protected by the same close, dup and stat
+// hooks. Prepare the additional group before PID 1, never after a fork.
+std::array<Job, std::size(originals) + 1 + std::size(launch_demand::providers)> jobs{};
+bool demand_active = false;
 bool have_jobs = false;
 Job roots{mac_trust::pem_path, mac_trust::pem_sha};
 struct stat original_pem{};
@@ -168,6 +177,30 @@ void load(Job& job, const char* scratch) {
 #endif
   publish(job, scratch, data.data(), data.size());
 }
+
+#if !defined(MINE_TRIAL_XPC)
+bool load_demand(const char* scratch) {
+  if (!getenv("MINE_TEST_VIRTUAL_DISPLAY") || !getenv("MINE_TEST_LOCAL_SERVICES")) return false;
+  size_t next = std::size(originals);
+  auto stage = [&](const launch_demand::Manifest& item) {
+    char host[path::kMax];
+    struct stat st{};
+    std::string bytes;
+    if (path::resolve(item.path, false, host) ||
+        !read_regular(host, item.pairs ? 16384 : 3 * 1024 * 1024, bytes, st) ||
+        !launch_demand::project(item, bytes, [](std::string& data, std::string_view hash) {
+          return verify(reinterpret_cast<uint8_t*>(data.data()), data.size(), hash);
+        })) return false;
+    auto& job = jobs[next++];
+    job = Job{item.path, item.original};
+    publish(job, scratch, bytes.data(), bytes.size());
+    return job.fd >= 0;
+  };
+  for (const auto& item : launch_demand::providers)
+    if (!stage(item)) return false;
+  return stage(launch_demand::cache);
+}
+#endif
 
 void index_settings() {
   constexpr auto folder = "/System/Library/ExtensionKit/Extensions";
@@ -414,8 +447,30 @@ void initialize(const char* scratch) {
 #if defined(__OHOS__)
   if (!scratch) return;
   index_settings();
-  for (auto& job : jobs) load(job, scratch);
+  for (size_t i = 0; i < std::size(originals); ++i) {
+    jobs[i] = originals[i];
+    load(jobs[i], scratch);
+  }
+#if !defined(MINE_TRIAL_XPC)
+  demand_active = load_demand(scratch);
+  if (!demand_active) {
+    for (size_t i = std::size(originals); i < jobs.size(); ++i) {
+      if (jobs[i].fd >= 0) close(jobs[i].fd);
+      jobs[i] = Job{};
+    }
+  }
+  ILOG(kLoad, "macOS Settings on-demand providers=%u",
+       demand_active ? unsigned(std::size(launch_demand::providers)) : 0u);
+#endif
   load_roots(scratch);
+#endif
+}
+
+bool demand_ready() {
+#if defined(__OHOS__)
+  return demand_active;
+#else
+  return false;
 #endif
 }
 
@@ -447,7 +502,16 @@ int open_file(const char* host_path, int flags, int mode) {
 #if defined(MINE_TRIAL_XPC)
       if (job->xpc_cache) ILOG(kLoad,"macOS XPC service cache opened");
 #endif
-      return reopen(*job, flags);
+      int fd = reopen(*job, flags);
+      if (fd >= 0 && demand_active && job >= jobs.data() + std::size(originals) &&
+          proc::self_pid() == 1) {
+        // Only record the first successful launchd open of each fixed file.
+        static std::atomic<unsigned> seen{};
+        const unsigned index = unsigned(job - jobs.data() - std::size(originals));
+        if (!(seen.fetch_or(1u << index, std::memory_order_relaxed) & (1u << index)))
+          ILOG(kLoad, "macOS Settings on-demand launchd open=%u", index);
+      }
+      return fd;
     }
   }
 #endif

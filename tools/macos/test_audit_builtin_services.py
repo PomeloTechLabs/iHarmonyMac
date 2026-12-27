@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from audit_builtin_services import Firmware, PROFILES, audit, system_path, visibility
+from audit_builtin_services import Firmware, PROFILES, audit, settings_demand, system_path, visibility
 
 
 class BuiltinAuditTests(unittest.TestCase):
@@ -45,7 +45,7 @@ class BuiltinAuditTests(unittest.TestCase):
             self.write(f"{ext}/Info.plist", {"CFBundleIdentifier": "com.apple." + name,
                                             "EXAppExtensionAttributes": {"EXExtensionPointIdentifier": point}})
             self.write(f"{ext}/MacOS/{name}", executable=True)
-        with patch("audit_builtin_services.visibility", side_effect=lambda rows: [
+        with patch("audit_builtin_services.visibility", side_effect=lambda rows, ready: [
                 {p: domain != "LaunchDaemons" or p == "standard" for p in PROFILES} for domain, _ in rows]):
             result = audit(Firmware(self.root, self.app))
         self.assertEqual(result["summary"]["applications"], 3)
@@ -116,6 +116,27 @@ class BuiltinAuditTests(unittest.TestCase):
         self.assertEqual(apsd, {p: p == "local_push" for p in PROFILES})
         self.assertEqual(ids, {p: True for p in PROFILES})
         self.assertFalse(any(unrelated.values()))
+
+    def test_settings_requires_verified_snapshots(self):
+        firmware = Firmware(self.root)
+        self.assertEqual(settings_demand(firmware), {})
+        cache = self.write("System/Library/xpc/launchd.plist", {"LaunchDaemons": {}})
+        self.assertEqual(settings_demand(firmware), {})
+        self.assertEqual(firmware.regular_bytes("/System/Library/xpc/launchd.plist", 1), b"")
+        cache.rename(cache.with_suffix(".orig"))
+        cache.symlink_to("launchd.orig")
+        self.assertEqual(firmware.regular_bytes("/System/Library/xpc/launchd.plist", 1000), b"")
+        entries = [("LaunchAgents", "com.apple.assistantd.plist"),
+                   ("LaunchAgents", "com.apple.intelligenceplatformd.plist"),
+                   ("LaunchDaemons", "com.apple.contextstored.plist"),
+                   ("LaunchAgents", "com.apple.intelligencecontextd.plist"),
+                   ("LaunchAgents", "com.apple.identityservicesd.plist"),
+                   ("LaunchDaemons", "com.apple.apsd.plist")]
+        baseline = visibility(entries)
+        verified = visibility(entries, True)
+        self.assertEqual(baseline[:3], [dict.fromkeys(PROFILES, False)] * 3)
+        self.assertEqual(verified[:3], [{p: p != "standard" for p in PROFILES}] * 3)
+        self.assertEqual(verified[3:], baseline[3:])
 
     def test_extended_services_use_real_labels_and_profile(self):
         # Filename drives filtering, while Label identifies the Mach service provider.

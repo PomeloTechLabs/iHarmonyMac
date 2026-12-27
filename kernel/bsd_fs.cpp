@@ -1863,6 +1863,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool apple_push = (compact_agents || virtual_daemons) && getenv("MINE_MAC_APPLE_PUSH");
       const bool extended = (compact_agents || virtual_daemons) && getenv("MINE_MAC_APP_SERVICES");
       const bool local_services = (compact_agents || virtual_daemons) && getenv("MINE_TEST_LOCAL_SERVICES");
+      const bool demand = local_services && system_jobs::demand_ready();
       const bool static_backdrop = compact_agents && local_services && getenv("MINE_TEST_STATIC_BACKDROP");
 #endif
       char dir_host[path::kMax];
@@ -1930,7 +1931,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           if ((apple_daemons && !strcmp(de->d_name, "com.apple.usbmuxd.plist")) ||
               ((compact_agents || virtual_daemons) &&
                pane_dependency::omit_desktop_job(de->d_name, virtual_daemons, local_services,
-                                                 static_backdrop, apple_push, extended))) {
+                                                 static_backdrop, apple_push, extended, demand))) {
             pos = de->d_off;
             continue;
           }

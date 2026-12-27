@@ -39,6 +39,7 @@ inline bool write_all(int fd, const void* data, size_t size,
 bool previous_helper(const char* name, char* data, size_t size);
 #endif
 void initialize(const char* scratch);
+bool demand_ready();
 int open_file(const char* host_path, int flags, int mode);
 const char* guest_path(int fd);
 bool is_backing_fd(int fd);

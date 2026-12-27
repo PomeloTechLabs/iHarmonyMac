@@ -15,6 +15,7 @@ launch, IPC or login. Counts are per domain, provider and endpoint.
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -197,6 +198,19 @@ class Firmware:
         return subprocess.run(["debugfs", "-R", f'{command} "{path}"', str(self.ext4)],
                               capture_output=True, check=True, timeout=15).stdout
 
+    def regular_bytes(self, path, limit):
+        source = self.source(path)
+        if not source:
+            return b""
+        if self.ext4:
+            info = self.debug("stat", source)
+            size = re.search(rb"\bSize:\s+(\d+)", info)
+            if b"Type: regular" in info and size and 0 < int(size[1]) <= limit:
+                return self.debug("cat", source)
+        elif source.is_file() and not source.is_symlink() and 0 < source.stat().st_size <= limit:
+            return source.read_bytes()
+        return b""
+
     def names(self, folder, suffix):
         source = self.source(folder)
         if not source:
@@ -266,30 +280,101 @@ class Firmware:
         return {"program": path, "file": state}
 
 
-def visibility(entries):
+def compile_helper(source, output):
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-I", str(KERNEL),
+                    "-x", "c++", "-", "-o", str(output)], text=True, input=source, check=True)
+
+
+def settings_demand(firmware):
+    """Exercise the runtime projection, independently checking both hashes and full plist trees."""
+    cache = "/System/Library/xpc/launchd.plist"
+    raw_cache = firmware.regular_bytes(cache, 3 << 20)
+    if not raw_cache:
+        return {}
+    source = r"""
+#include "mac_launch_demand.h"
+#include <iostream>
+#include <iterator>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+int main(int argc, char** argv) {
+    using namespace idroid::launch_demand;
+    auto run = [&](const Manifest& item) {
+        if (argc == 1) {
+            std::cout << item.path << ' ' << item.original << ' ' << item.projected << '\n';
+            return;
+        }
+        if (std::string_view(argv[1]) != item.path) return;
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY);
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
+        std::string bytes(std::istreambuf_iterator<char>(std::cin), {});
+        // Python verifies the actual bytes crossing both pipe boundaries.
+        if (project(item, bytes, [](auto&, auto) { return true; }))
+            std::cout.write(bytes.data(), bytes.size());
+    };
+    run(cache);
+    for (const auto& item : providers) run(item);
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="iharmony-demand-") as temp:
+        helper = Path(temp) / "project"
+        compile_helper(source, helper)
+        rows = subprocess.check_output([helper], text=True).splitlines()
+        counts = {}
+        for row in rows:
+            path, original, expected = row.split()
+            raw = raw_cache if path == cache else firmware.regular_bytes(path, 16384)
+            if hashlib.sha256(raw).hexdigest() != original:
+                return {}
+            out = subprocess.check_output([helper, path], input=raw)
+            if len(out) != len(raw) or hashlib.sha256(out).hexdigest() != expected:
+                raise ValueError(f"invalid projection for {path}")
+            before, after = plistlib.loads(raw), plistlib.loads(out)
+            if path == cache:
+                original_cache, projected_cache = before, after
+                continue
+            if (before != original_cache["LaunchDaemons"][path] or not before.get("MachServices")
+                    or not before.get("LaunchEvents") or before.get("RunAtLoad") or before.get("KeepAlive")):
+                raise ValueError(f"unexpected launch conditions for {path}")
+            del before["LaunchEvents"]
+            if before != after:
+                raise ValueError(f"unexpected changes to {path}")
+            original_cache["LaunchDaemons"][path] = before
+            counts[before["Label"]] = len(before["MachServices"])
+        if original_cache != projected_cache:
+            raise ValueError("launchd cache does not match standalone projections")
+        return counts
+
+
+def visibility(entries, demand_ready=False):
     source = r"""
 #include "mac_launch_jobs.h"
 #include <iostream>
 #include <string>
-int main() {
+int main(int argc, char**) {
     using idroid::pane_dependency::omit_desktop_job;
+    const bool demand = argc > 1;
     for (std::string line; std::getline(std::cin,line);) {
         const bool daemon = line[0]=='D';
         const auto file = std::string_view(line).substr(1);
         std::cout << !omit_desktop_job(file,daemon,false,false)
-                  << !omit_desktop_job(file,daemon,true,false)
-                  << !omit_desktop_job(file,daemon,true,true)
-                  << !omit_desktop_job(file,daemon,true,false,true)
-                  << !omit_desktop_job(file,daemon,true,false,false,true) << '\n';
+                  << !omit_desktop_job(file,daemon,true,false,false,false,demand)
+                  << !omit_desktop_job(file,daemon,true,true,false,false,demand)
+                  << !omit_desktop_job(file,daemon,true,false,true,false,demand)
+                  << !omit_desktop_job(file,daemon,true,false,false,true,demand) << '\n';
     }
 }
 """
     payload = "".join(("D" if domain == "LaunchDaemons" else "A") + name + "\n" for domain, name in entries)
     with tempfile.TemporaryDirectory(prefix="iharmony-policy-") as temp:
         helper = Path(temp) / "policy"
-        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-I", str(KERNEL),
-                        "-x", "c++", "-", "-o", str(helper)], text=True, input=source, check=True)
-        rows = subprocess.run([helper], text=True, input=payload, check=True, stdout=subprocess.PIPE).stdout.splitlines()
+        compile_helper(source, helper)
+        args = [helper, "demand"] if demand_ready else [helper]
+        rows = subprocess.check_output(args, text=True, input=payload).splitlines()
     if len(rows) != len(entries) or any(len(row) != len(PROFILES) or set(row) - {"0", "1"} for row in rows):
         raise ValueError("unexpected job filter output")
     return [dict(zip(PROFILES, (bit == "1" for bit in row))) for row in rows]
@@ -355,7 +440,8 @@ def audit(firmware):
                for name in firmware.names("/System/Library/" + domain, ".plist")]
     if not entries:
         raise ValueError("no system jobs found; expected System/Library/LaunchAgents or LaunchDaemons")
-    flags = visibility(entries)
+    demand = settings_demand(firmware)
+    flags = visibility(entries, bool(demand))
     with ThreadPoolExecutor(max_workers=6) as pool:
         applications = list(pool.map(lambda p: bundle(firmware, p), apps))
         settings = [row for row in pool.map(lambda p: bundle(firmware, p), panes) if row]
@@ -371,6 +457,7 @@ def audit(firmware):
                "invalid_job_manifests": sum(not j["label"] for j in jobs),
                "programs": dict(Counter(j["file"] for j in jobs)),
                "visible_jobs": {p: sum(j["visible"][p] for j in jobs) for p in PROFILES},
+               "local_settings_on_demand_mach_services": demand,
                "dependency_checks": len(checks),
                "checks_with_issues": sum(bool(c["issues"]) for c in checks),
                "eligible_checks": {p: sum(p in c["eligible_in"] for c in checks) for p in PROFILES},

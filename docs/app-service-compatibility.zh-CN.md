@@ -4,7 +4,31 @@
 
 后续版本的[内建应用逐项记录](builtin-apps-26B131.zh-CN.md)补充活动监视器、地图、国际象棋、电话、FaceTime 与蓝牙文件交换的服务处理，以及 Safari 内存预留检查。下文保留早期版本的验证范围。
 
-## 默认行为
+## 1.0.7 R12 的系统设置按需启动
+
+按 [iDroid #1846](https://github.com/tiann/iDroid/pull/1846) 的思路，精简桌面在启动前核对用户导入的 26B131 清单。旧版 Pro S 日志中，系统设置反复查找 `com.apple.assistant.settings` 和 `com.apple.assistant.analytics`。这两项由 `assistantd` 提供，不能据此断定 Apple 账户登录卡住的原因。
+
+| 任务 | 所在目录 | 保留的 Mach 接口数 |
+| --- | --- | ---: |
+| `assistantd` | LaunchAgents | 31 |
+| `intelligenceplatformd` | LaunchAgents | 11 |
+| `contextstored` | LaunchDaemons | 1 |
+
+[只读副本](../kernel/mac_launch_demand.h)同时覆盖三份独立清单和 `/System/Library/xpc/launchd.plist`。只从三个任务的字典里去掉 `LaunchEvents`，保留原有程序、会话、身份和 Mach 服务。它们没有启用 `KeepAlive` 或 `RunAtLoad`。开机时其他客户也可能发起请求。没有修改系统卷、用户卷、Apple 推送开关、[R11 身份服务](apple-account-compatibility.zh-CN.md)或进程预算。
+
+四份文件都要通过原始及处理后 SHA-256 校验，并且能创建未链接的只读文件。任意一步失败就关闭整组副本，沿用 R11 的隐藏策略。其他固件要重新核对内容和偏移。标准模式和独立的 XPC 试验保持原策略。
+
+### R12 离线复核
+
+下文的 `audit_builtin_services.py` 会执行实际 C++ 处理函数，分别解析原件和副本，比较完整的属性列表。只有校验成功，`local_settings_on_demand_mach_services` 才列出三个任务。911 项任务逐项对照 R11，标准模式仍有 804 项可见。精简、静态背景、开启推送和开启扩展服务四种配置分别从 755、754、756、759 增至 758、757、759、762。回退时五种配置全部与 R11 一致。
+
+Linux 主机另用 OpenSSL 适配摘要接口，模拟调用者为 PID 1，直接运行鸿蒙分支的 `system_jobs.cpp`。20 次独立进程检查包括正常启用、关闭两项配置中的任一项，以及四个文件逐个改动、截断、缺失和替换为软链接。验证了读取偏移独立、只读映射、拒绝写入、子进程继承和失败后无残余副本。测试未启动实际的 macOS。
+
+### 待实机复核
+
+冷启动后可核对 `macOS Settings on-demand providers=3` 和 `launchd open` 的首次打开记录。索引 0、1、2 对应表中顺序，3 指启动缓存。打开文件只能确认读取路径，还要验证原生查询返回、面板连续切换、退出重开和桌面稳定性。Apple 账户由用户在本机另行验证。无需在日志中提供账户信息。
+
+## 早期版本的默认行为
 
 | 应用场景 | 精简模式下新放行的原版任务 | 验证目标 |
 | --- | --- | --- |
