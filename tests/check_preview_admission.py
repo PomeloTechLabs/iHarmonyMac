@@ -19,7 +19,13 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     proc = (kernel / "proc.cpp").read_text(encoding="utf-8")
     ipc = (kernel / "ipc.cpp").read_text(encoding="utf-8")
+    entry = (root / "harmony/entry/src/main/cpp/ohos_entry.cpp").read_text(encoding="utf-8")
     parts = {
+        "idle_flag": section(entry, "constexpr char kIdlePageoutFlag[]", "\n"),
+        "idle_reset": section(entry, '  unsetenv("MINE_TEST_IDLE_PAGEOUT");', "\n"),
+        "idle_policy": section(entry, "static void configure_idle_pageout(", "#endif"),
+        "activity": section(proc, "struct ServiceActivity {", "  static bool system_helper("),
+        "pageout": section(proc, "void pageout_idle_service(", "// Caller holds no IPC lock. Fetch the batch"),
         "limits": "\n".join(re.findall(
             r"^constexpr int k(?:MaxProcs|DesktopBudget|DesktopApps|DesktopWeb|DesktopServices|"
             r"DesktopContent|DesktopSupport|ExtraServices|ExtraWeb) = [^;]+;", proc, re.M)),
@@ -49,7 +55,11 @@ def main():
 
 TEST = r'''
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 #include <unistd.h>
+#include "mac_idle_pageout.h"
 #include "mac_pane_dependency.h"
 using namespace idroid;
 using Usage=pressure::DesktopUsage;
@@ -188,10 +198,165 @@ void verify() {
   Usage::reset_runtime_limits();
 }
 }
+namespace setting_test {
+@idle_flag@
+bool selected;
+int access(const char* path, int mode) {
+  assert(!strcmp(path, "/preview/macos-idle-pageout") && mode==F_OK);
+  return selected ? 0 : -1;
+}
+void printf(const char*, int requested, int active) {
+  assert(requested==selected && active==int(getenv("MINE_TEST_IDLE_PAGEOUT")!=nullptr));
+}
+@idle_policy@
+void check(bool imported, bool requested, bool active) {
+  selected=requested;
+  setenv("MINE_TEST_IDLE_PAGEOUT","1",1); // stale inherited value
+@idle_reset@
+  if (imported) configure_idle_pageout("/preview");
+  const auto* flag=getenv("MINE_TEST_IDLE_PAGEOUT");
+  assert(active ? flag && !strcmp(flag,"1") : !flag);
+}
+void verify() {
+  const char* required[]={"MINE_TEST_LOCAL_SERVICES","MINE_TEST_SERVICE_MEMORY",
+                          "MINE_TEST_TRACKED_REUSE","MINE_TEST_RESERVE_MEMORY"};
+  for (auto key:required) setenv(key,"1",1);
+  unsetenv("MINE_TEST_CACHE_PRETRIM");
+  check(false,true,false);
+  check(true,false,false);
+  check(true,true,true);
+  for (auto key:required) {
+    unsetenv(key);
+    check(true,true,false);
+    setenv(key,"0",1);
+    check(true,true,false);
+    setenv(key,"1",1);
+  }
+  setenv("MINE_TEST_CACHE_PRETRIM","0",1);
+  check(true,true,false);
+  setenv("MINE_TEST_CACHE_PRETRIM","1",1);
+  check(true,true,true);
+  check(true,false,false);
+}
+}
+// Replay the real process-side checks with a resident private mapping.
+// Keep simulated time and IPC state independent of Linux swap policy.
+namespace paging_test {
+using DesktopBudget=task_memory::ServiceBudget<1>;
+using idle_pageout::second;
+using idle_pageout::chunk;
+@activity@
+};
+struct Proc {
+  bool used=true,exited=false,task_gone=false,gui_client=false,content_worker=false;
+  bool tty_inode=false,suspend_count=false,desktop_shell=false;
+  int pid=13,ppid=1,host_pid=getpid(),task=7;
+  uint64_t start_ticks=23;
+  std::atomic<unsigned> execs{};
+  ServiceActivity activity{};
+  const char* path="/System/Library/CoreServices/iconservicesagent";
+} task;
+Proc& self() { return task; }
+constexpr unsigned g_self=0;
+struct Desktop {
+  int lock{};
+  struct { DesktopBudget::Key key; uint64_t stamp; task_memory::Sample memory; } report[1]{};
+  std::atomic<uint64_t> action_ns{};
+} desktop, *g=&desktop;
+bool wake, replace;
+std::atomic<uint32_t> events{};
+namespace shm { using queue_test::shm::Hold; }
+namespace ipc {
+bool normal=true;
+struct Queue { bool valid=true,pending=false,client=false,unresolved=false; } q;
+bool host_memory_normal() { return normal; }
+Queue service_queues(int t,int pid,unsigned max_names) {
+  assert(!queue_test::locked && t==7 && pid==13 && max_names==1024);
+  if (wake) ++events;
+  if (replace) ++task.execs;
+  return q;
+}
+}
+namespace vm {
+uint64_t base;
+bool try_pointer_heap(uint64_t& lo,uint64_t& end) {
+  assert(!queue_test::locked);
+  lo=base;end=base+4*chunk;
+  return true;
+}
+}
+int read_cpu_clock(clockid_t clock,timespec* ts) {
+  assert(!queue_test::locked && clock==CLOCK_PROCESS_CPUTIME_ID);
+  *ts={1,0};
+  return 0;
+}
+unsigned calls;
+int madvise(void* p,size_t n,int op) {
+  assert(!queue_test::locked && op==MADV_PAGEOUT && n==chunk &&
+         reinterpret_cast<uintptr_t>(p)>=vm::base && reinterpret_cast<uintptr_t>(p)+n<=vm::base+4*chunk);
+  ++calls;
+  return 0;
+}
+#define clock_gettime read_cpu_clock
+@pageout@
+#undef clock_gettime
+void verify() {
+  auto* raw=mmap(nullptr,4*chunk,PROT_NONE,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+  assert(raw!=MAP_FAILED);
+  vm::base=reinterpret_cast<uintptr_t>(raw);
+  reuse::enabled=true;
+  assert(reuse::map(raw,4*chunk,PROT_READ|PROT_WRITE,MAP_ANONYMOUS|MAP_PRIVATE|MAP_FIXED,-1,0,true)==raw);
+  memset(raw,19,4*chunk);
+  idle_pageout::Gate gate;
+  auto step=[&] {
+    auto& r=g->report[0];
+    r.key=DesktopBudget::key(task);
+    r.stamp=tick;
+    r.memory.anon=8ull<<20;
+    gate.update({3072u<<10,170,170,0,tick},{24u<<20,6100u<<10,340u<<10,true},tick);
+    pageout_idle_service(gate,events,events.load());
+    tick+=4*second;
+  };
+  tick=100*second;
+  task.gui_client=true;step();task.gui_client=false;
+  assert(!gate.samples);
+  auto& activity=task.activity;
+  activity.flags=ServiceActivity::Track|ServiceActivity::IdleExit;
+  activity.was_busy=true;
+  activity.changed(tick);
+  for (unsigned i=0;i<15;++i) step();
+  assert(!calls && !gate.idle);
+  ipc::normal=false;step();ipc::normal=true;
+  assert(gate.idle==1 && !gate.allowed);
+  g->action_ns=tick-second;step();
+  ipc::q.pending=true;step();ipc::q.pending=false;
+  ipc::q.client=true;step();ipc::q.client=false;
+  ipc::q.unresolved=true;step();ipc::q.unresolved=false;
+  assert(gate.allowed==3 && !gate.drained);
+  wake=true;step();wake=false;
+  assert(gate.resident==1 && !calls && !gate.attempts);
+  step();
+  assert(calls==1 && gate.accepted_kib==64);
+  activity.busy=true;step();activity.busy=false;
+  for (unsigned i=0;i<17;++i) step();
+  assert(calls==1);
+  ++task.execs;
+  activity={};
+  for (unsigned i=0;i<15;++i) step();
+  replace=true;step();replace=false;
+  assert(calls==1 && gate.resident==3);
+  for (unsigned i=0;i<16;++i) step();
+  assert(calls==2 && gate.attempts==2);
+  assert(!reuse::unmap(raw,4*chunk));
+  reuse::reset();
+  reuse::enabled=false;
+}
+}
 // Replay the tail of the real watcher with a continuously busy ring.
 // The notification dispatch may never reach a blocking wait.
 namespace watch_test {
 struct State {
+  unsigned idle_gate{};
   std::atomic<bool> trim_active{};
   std::atomic<uint64_t> volatile_advised{};
   std::atomic<unsigned> events{}, waiters{};
@@ -204,7 +369,13 @@ uint64_t now() { return tick; }
 unsigned reports, polls, sleeps;
 uint64_t report_at;
 namespace vm { unsigned purge_volatile() { return 1; } }
-namespace proc { void publish_service_memory() { ++reports; } }
+namespace proc {
+void publish_service_memory() { ++reports; }
+void pageout_idle_service(unsigned& gate,const std::atomic<uint32_t>& events,uint32_t seq) {
+  assert(events.load()==seq);
+  ++gate;
+}
+}
 namespace trap { void net_poll_link() { ++polls; } }
 namespace drag_meter { uint64_t nanos(int) { return tick; } }
 namespace shm {
@@ -213,7 +384,7 @@ void wait(std::atomic<unsigned>*,unsigned,int64_t timeout) {
   ++sleeps;
 }
 }
-void step(bool sleep_now,bool report=true) {
+void step(bool sleep_now,bool report=true,bool paging=true) {
   const bool observe=false;
   const unsigned seq=0;
   if (sleep_now) ++t.waiters;
@@ -244,6 +415,13 @@ void verify() {
   t.trim_active=false;
   step(true);
   assert(reports==6 && polls==6 && sleeps==1 && !t.waiters && t.volatile_advised==4);
+  assert(t.idle_gate==1);
+  tick+=period;
+  step(true,true,false);
+  ++t.events;
+  tick+=period;
+  step(true);
+  assert(t.idle_gate==1 && reports==8 && sleeps==3);
 }
 }
 int main() {
@@ -330,7 +508,9 @@ int main() {
   assert(claim(false)<0 && claim(true)<0);
   queue_test::verify();
   watch_test::verify();
-  puts("First-run capacity, spawn and fork guards, busy watcher, queued GUI and 64 overflow slots passed");
+  setting_test::verify();
+  paging_test::verify();
+  puts("First-run capacity, spawn and fork guards, idle paging, busy watcher, queued GUI and 64 overflow slots passed");
 }
 '''
 

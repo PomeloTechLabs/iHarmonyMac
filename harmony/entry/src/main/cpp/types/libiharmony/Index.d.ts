@@ -6,6 +6,8 @@ export function start(filesDir: string, mode: string, resourceDir?: string, chip
 export function stopSession(): number;
 export function inspectEnvironment(filesDir: string): string;
 export function selectDataVolume(filesDir: string, target: string): number;
+// The preview's 'idle-pageout' preference is reported as idlePageout by
+// inspectEnvironment. The imported desktop evaluates it at the next start.
 export function setConfigFlag(filesDir: string, name: string, enabled: boolean): number;
 export function readSessionStatus(direct: boolean, readbacks: number): string;
 export function takeDiagnosticLog(): string;

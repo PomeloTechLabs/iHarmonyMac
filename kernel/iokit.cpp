@@ -432,14 +432,18 @@ struct Node {
 };
 
 std::vector<Node> g_nodes;
-int g_dt_root = -1, g_battery = -1;
+int g_dt_root = -1, g_battery = -1, g_battery_pack = -1;
 std::atomic<bool> g_loaded{};
 std::mutex g_registry_lock;
 int setup_drive = -1, setup_driver = -1, setup_medium = -1;
+bool battery_node(int i) {
+  return i >= 0 && (i == g_battery || i == g_battery_pack);
+}
 bool published(int i) {
   if (g_battery >= 0) {
-    if (i == g_battery) return mac_battery::available(mac_hardware::read());
-    if (i >= 0 && !g_nodes[i].planes && g_nodes[i].cls == mac_battery::service) return false;
+    if (battery_node(i)) return mac_battery::available(mac_hardware::read());
+    if (i >= 0 && !g_nodes[i].planes &&
+        (g_nodes[i].cls == mac_battery::service || g_nodes[i].cls == mac_battery::pack_service)) return false;
   }
   return (i != setup_drive && i != setup_driver && i != setup_medium) || setup_disk::active();
 }
@@ -974,9 +978,8 @@ void load() {
   std::lock_guard lock(g_registry_lock);
   if (!g_loaded.load(std::memory_order_relaxed)) {
     build_registry();
-    // Both the imported registry and the built-in fallback use this same
-    // slot. After publication only the per-request reading changes.
-    if (loader::macos_profile()) g_battery = mac_battery::prepare(g_nodes);
+    // The source and its pack retain their IDs across host samples.
+    if (loader::macos_profile()) g_battery = mac_battery::prepare(g_nodes, g_battery_pack);
     g_loaded.store(true, std::memory_order_release);
   }
 }
@@ -1106,8 +1109,8 @@ const Value& properties(int i, Value& snapshot) {
     snapshot.dict.emplace_back("IOLinkStatus",Value{Value::kNumber,active ? 3u : 1u,32});
     return snapshot;
   }
-  if (i != g_battery) return g_nodes[i].props;
-  snapshot = mac_battery::properties<Value>(mac_hardware::read());
+  if (!battery_node(i)) return g_nodes[i].props;
+  snapshot = mac_battery::properties<Value>(mac_hardware::read(), i == g_battery_pack);
   return snapshot;
 }
 
@@ -1120,7 +1123,7 @@ bool prop_match(const Value& props, const Value& want) {
 }
 
 bool matches(int i, const Value& m) {
-  if (i != g_battery && !published(i)) return false;
+  if (!battery_node(i) && !published(i)) return false;
   const Node& n = g_nodes[i];
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
   if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
@@ -1136,7 +1139,7 @@ bool matches(int i, const Value& m) {
   }
   Value snapshot;
   const auto& props = properties(i, snapshot);
-  if (i == g_battery && props.t != Value::kDict) return false;
+  if (battery_node(i) && props.t != Value::kDict) return false;
   if (const Value* v = m.get("IOPropertyMatch")) {
     if (v->t == Value::kDict && !prop_match(props, *v)) return false;
     if (v->t == Value::kArray) {
@@ -2574,7 +2577,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   Reader rd(rq);
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
-  if (node >= 0 && node == g_battery) {
+  if (battery_node(node)) {
     // A stale send right must not expose a fabricated gauge. Property and
     // matching requests take their own complete snapshot below.
     switch (rq.id) {
@@ -2621,7 +2624,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2802: {  // io_iterator_next
       int item = kind == Kobj::kIoIterator ? ipc::io_iterator_next(rq.kobj_data) : -1;
-      while (item >= 0 && item == g_battery && !published(item))
+      while (battery_node(item) && !published(item))
         item = ipc::io_iterator_next(rq.kobj_data);
       out.ports.push_back(object_port(item));
       return true;
@@ -2683,7 +2686,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2850: case 2869:  // io_service_add_interest_notification(_64)
-      if (node>=0 && node==g_battery) {
+      if (battery_node(node)) {
         uint64_t refs[8]{};
         if (!rd.general_interest(rq,refs)) { out.ret=kIOReturnBadArgument; return true; }
         out.interest=ipc::battery_interest(rq.ports[0],rq.remote,rq.kobj_data,refs);
@@ -2793,7 +2796,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Value snapshot;
       for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1) {
         const auto& props = properties(c, snapshot);
-        if (c == g_battery && props.t != Value::kDict) { out.ret = kIOReturnNoDevice; return true; }
+        if (battery_node(c) && props.t != Value::kDict) { out.ret = kIOReturnNoDevice; return true; }
         v = props.get(nm.c_str());
       }
       // Once a process for each: the compositor asks its display for two of them (underrun,
@@ -2834,7 +2837,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Value all;
       const auto& props=properties(node,all);
       if (&props!=&all) all=props;
-      if (node == g_battery && all.t != Value::kDict) { out.ret = kIOReturnNoDevice; return true; }
+      if (battery_node(node) && all.t != Value::kDict) { out.ret = kIOReturnNoDevice; return true; }
       if (all.t != Value::kDict) all.t = Value::kDict;
       std::vector<uint8_t> bytes;
       if (rq.id == 2811) {

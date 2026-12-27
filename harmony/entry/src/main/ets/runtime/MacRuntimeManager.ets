@@ -407,6 +407,7 @@ export class MacRuntimeManager {
         setupRamdisk: parsed.setupRamdisk ?? fallback.setupRamdisk,
         applePush: parsed.applePush ?? fallback.applePush,
         appServices: parsed.appServices ?? fallback.appServices,
+        idlePageout: parsed.idlePageout ?? fallback.idlePageout,
         panelSmall: parsed.panelSmall ?? fallback.panelSmall,
         desktopBalanceAvailable: parsed.desktopBalanceAvailable ?? fallback.desktopBalanceAvailable,
         desktopBalance: parsed.desktopBalance ?? fallback.desktopBalance,

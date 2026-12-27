@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include "mac_pressure.h"
+#include "mac_idle_pageout.h"
 #include "mac_host_devices.h"
 #include "mac_boot.h"
 #include "mac_reclaim.h"
@@ -353,6 +354,7 @@ struct Ipc {
   // descendants need fresh state after fork, including channel loss.
   std::atomic<uint32_t> host_pressure{0};
   std::atomic<bool> trim_active{false};
+  idle_pageout::Gate idle_gate;
   std::atomic<uint64_t> hold_until{0}, tight_until{0}, volatile_advised{0};
   std::atomic<uint32_t> owner_site;  // line of the IPC critical section on long waits
   uint32_t port_hi;             // one past highest port id ever allocated (1..kMaxPorts)
@@ -2457,6 +2459,7 @@ void* pressure_main(void*) {
   constexpr bool ledger=false;
 #endif
   const bool adaptive=ledger && local.early;
+  const bool paging=adaptive && getenv("MINE_TEST_IDLE_PAGEOUT");
   pressure::SessionTrim trim{};
   unsigned fresh=0,reused=0,missing=0,notices=0,sustained_ticks=0;
   bool host_normal=true;
@@ -2479,6 +2482,7 @@ void* pressure_main(void*) {
       if (n != 1) break;
       if (note != pressure::normal && note != pressure::warning && note != pressure::critical) continue;
       host_normal=note==pressure::normal;
+      if (paging) g->idle_gate.until.store(0,std::memory_order_release);
       g->host_pressure.store(note, std::memory_order_release);
       g->trim_active.store(!host_normal && adaptive,std::memory_order_release);
       g->hold_until.store(0,std::memory_order_release);
@@ -2510,6 +2514,17 @@ void* pressure_main(void*) {
       const bool was_active=trim.active;
       const auto previous=trim.hold_until;
       trim.update(footprint,host,now);
+      if (paging) {
+        auto& gate=g->idle_gate;
+        gate.update(footprint,host,now);
+        if ((local.ticks+1)%60==0) {
+          ILOG(kLoad,"macOS idle checks samples=%u idle=%u allowed=%u drained=%u resident=%u",
+               gate.samples.load(),gate.idle.load(),gate.allowed.load(),gate.drained.load(),gate.resident.load());
+          ILOG(kLoad,"macOS idle paging open=%d attempts=%u acceptedKiB=%u failed=%u slow=%u",
+               int(gate.open(now)),gate.attempts.load(),gate.accepted_kib.load(),
+               gate.failed.load(),gate.slow.load());
+        }
+      }
       g->trim_active.store(trim.active,std::memory_order_release);
       g->hold_until.store(trim.hold_until,std::memory_order_release);
       g->tight_until.store(trim.tight_until,std::memory_order_release);
@@ -2682,6 +2697,7 @@ void* pressure_main(void*) {
     }
   }
   if (budget) iosurface::ClientExit::collect(false);
+  g->idle_gate.until.store(0,std::memory_order_release);
   g->host_pressure.store(0, std::memory_order_release);
   g->trim_active.store(false,std::memory_order_release);
   g->hold_until.store(0,std::memory_order_release);
@@ -2742,6 +2758,7 @@ void* watch_main(void*) {
   bool had_slots=false;
 #if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
   const bool report=loader::macos_profile() && getenv("MINE_TEST_SERVICE_MEMORY");
+  const bool paging=report && getenv("MINE_TEST_IDLE_PAGEOUT");
   uint64_t report_at=0;
 #endif
 #if defined(__OHOS__) && !defined(NDEBUG)
@@ -2896,6 +2913,10 @@ void* watch_main(void*) {
         }
         proc::publish_service_memory();
         trap::net_poll_link();
+        // Never page out on the exec path, in the admission queue or
+        // while delivering events. A concurrent wake takes precedence.
+        if (paging && sleep_now && t.events.load(std::memory_order_acquire)==seq)
+          proc::pageout_idle_service(g->idle_gate,t.events,seq);
         report_at=now+3500000000ull+(getpid()%1000)*1000000ull;
       }
       if (timeout<0 || uint64_t(timeout)>report_at-now) timeout=report_at-now;
@@ -3305,9 +3326,10 @@ static ServiceQueues inspect_service_queues(const Table& table, int t, int32_t p
   return out;
 }
 
-ServiceQueues service_queues(int t, int32_t pid) {
+ServiceQueues service_queues(int t, int32_t pid, unsigned max_names) {
   if (t < 0 || t >= kMaxTasks || pid <= 1) return {};
   shm::Hold hold(g->lock);
+  if (g->tasks[t].name_hi>max_names) return {};
   return inspect_service_queues(*g, t, pid, names(t), [](int peer, uint32_t id) -> uint32_t {
     const uint32_t idx = rev(peer)[id];
     if (!idx || idx >= g->tasks[peer].name_hi || idx >= kMaxNames) return 0;

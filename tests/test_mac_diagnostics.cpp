@@ -27,6 +27,15 @@ int main() {
   assert(log.take().ends_with("guest extended app services enabled=1\n"));
   log.guest("macOS extended app services enabled=1 private");
   assert(log.take().empty());
+  for (std::string state : {"requested=0 enabled=0", "requested=1 enabled=0", "requested=1 enabled=1"}) {
+    log.guest("macOS idle pageout " + state);
+    assert(log.take().ends_with("guest idle pageout " + state + "\n"));
+  }
+  for (std::string state : {"requested=0 enabled=1", "requested=01 enabled=1", "requested=1 enabled=2",
+                            "requested=1 enabled=1 private", "enabled=1", "requested=1 enabled=0 enabled=1"}) {
+    log.guest("macOS idle pageout " + state);
+  }
+  assert(log.take().empty());
   for (int kind = 1; kind <= 10; ++kind) {
     const auto event = "account gate kind=" + std::to_string(kind) + " slotOk=1 focused=0 live=278";
     log.guest("macOS " + event);
@@ -534,6 +543,17 @@ int main() {
   for (auto event : {"web headroom", "web backlog hold"}) assert(text.find(event)==text.rfind(event));
   assert(text.find("swap id=5 surface=7 queued=1 event=2 present=45") != text.npos);
   assert(text.find("private") == text.npos && text.find("0x") == text.npos && text.find('/') == text.npos);
+  assert(log.take().empty());
+  log.guest("macOS idle checks samples=16 idle=5 allowed=3 drained=2 resident=1 private");
+  assert(log.take().ends_with("guest idle checks samples=16 idle=5 allowed=3 drained=2 resident=1\n"));
+  log.guest("macOS idle checks samples=8 idle=9 allowed=3 drained=2 resident=0");
+  log.guest("macOS idle checks samples=1 idle=1 allowed=1 drained=1");
+  assert(log.take().empty());
+  log.guest("macOS idle paging open=1 attempts=4 acceptedKiB=192 failed=1 slow=0 private");
+  assert(log.take().ends_with("guest idle paging open=1 attempts=4 acceptedKiB=192 failed=1 slow=0\n"));
+  log.guest("macOS idle paging open=1 attempts=4 acceptedKiB=256 failed=1 slow=0");
+  log.guest("macOS idle paging open=1 attempts=4 acceptedKiB=64 failed=1 slow=4");
+  log.guest("macOS idle paging open=1 attempts=0 acceptedKiB=0");
   assert(log.take().empty());
   auto stress = [&] { for (int i = 0; i < 2000; ++i) log.record("id=%d", i); };
   std::thread a(stress), b(stress);

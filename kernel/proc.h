@@ -19,6 +19,7 @@ bool launching_terminal();
 bool terminal_input(int fd);
 void reset_terminal_signals();
 }
+namespace idroid::idle_pageout { struct Gate; }
 namespace idroid::proc {
 
 // Sets up the process table with the first process (pid 1, task 0).
@@ -33,6 +34,7 @@ void note_service_connect(uint64_t stamp);
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
 #if defined(MINE_TECH_PREVIEW)
 void publish_service_memory();
+void pageout_idle_service(idle_pageout::Gate& gate,const std::atomic<uint32_t>& events,uint32_t seq);
 void pressure_samples(pressure::ResidentProbe* probes, unsigned count);
 #endif
 pressure::PoolOwner sample_service_memory(pressure::DesktopUsage& footprint,bool pretrim);

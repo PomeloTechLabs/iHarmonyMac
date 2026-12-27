@@ -65,8 +65,8 @@ assert.equal(values.get('macHostPower'), '100% · 已充满')
 const health = battery.BatteryHealthState
 for (const [state, flags, label] of [
   [health.GOOD, 8, '状态正常'], [health.DEAD, 16, '电池失效'],
-  [health.OVERHEAT, 0, '温度过高'], [health.COLD, 0, '温度过低'],
-  [health.OVERVOLTAGE, 0, '电压过高'], [health.UNKNOWN, 0, ''], [42, 0, '']
+  [health.OVERHEAT, 40, '温度过高'], [health.COLD, 40, '温度过低'],
+  [health.OVERVOLTAGE, 40, '电压过高'], [health.UNKNOWN, 0, ''], [42, 0, '']
 ]) {
   battery.healthStatus = state
   await manager.refresh(true)
@@ -74,16 +74,16 @@ for (const [state, flags, label] of [
   assert.equal(values.get('macHostPower'), '100% · 已充满' + (label ? ' · ' + label : ''))
 }
 battery.batterySOC = 48
-for (const [state, flags] of [[health.OVERHEAT, 24], [health.COLD, 32]]) {
+for (const [state, flags] of [[health.OVERHEAT, 24], [health.COLD, 32], [health.OVERVOLTAGE, 40]]) {
   battery.healthStatus = state
-  for (const [charge, power] of [[0, 1], [1, 3], [2, 1 | flags]]) {
+  for (const [charge, power] of [[0, 1 | 40], [1, 3 | 40], [2, 1 | flags]]) {
     battery.chargingStatus = charge
     await manager.refresh(true)
     assert.equal(reports.at(-1)[1], power)
   }
   battery.pluggedType = 0
   await manager.refresh(true)
-  assert.equal(reports.at(-1)[1], 0)
+  assert.equal(reports.at(-1)[1], 40)
   battery.pluggedType = 1
 }
 Object.defineProperty(battery, 'healthStatus', { configurable: true, get() { throw Error('no sensor') } })

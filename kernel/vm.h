@@ -41,6 +41,7 @@ inline uint64_t round_down(uint64_t v) { return v & ~(kPage - 1); }
 void enable_macos_heap();
 void trace_reservations(bool enabled);
 extern uint64_t g_heap_start, g_heap_end;
+bool try_pointer_heap(uint64_t& start,uint64_t& end);
 inline bool in_guest(uint64_t a) {
   if (a >= kGuestLo && a < kGuestHi) return true;
   const uint64_t base = wide_base();

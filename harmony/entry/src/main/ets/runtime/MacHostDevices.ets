@@ -38,12 +38,11 @@ function sampleDevices(netId: number, unit: number): number[] {
           case batteryInfo.BatteryHealthState.OVERVOLTAGE: health = 5; break;
           default: break;
         }
-        // IOPM ChargeStatus describes a charging interruption. NONE is
-        // unknown. It cannot confirm that charging has been suspended.
-        if (health === 1 || health === 2 || ((health === 3 || health === 4) &&
-          power === 1 && charge === batteryInfo.BatteryChargeState.DISABLE)) {
-          power |= health << 3;
-        }
+        // Preserve a warning even when the charge state cannot establish
+        // an interruption. Only a confirmed pause gets a ChargeStatus.
+        const paused = power === 1 && charge === batteryInfo.BatteryChargeState.DISABLE;
+        const warning = health >= 3 && !paused;
+        power |= (warning ? 5 : health) << 3;
       }
     }
   } catch (_) {}

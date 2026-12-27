@@ -170,6 +170,62 @@ class PreviewLogTests(unittest.TestCase):
         self.assertEqual([s["paced"] for s in first["deferred_launch_samples"]], [True])
         self.assertNotIn("cache_trim_samples", second)
 
+    def test_idle_pageout_per_session_and_rotated_log(self):
+        events = [
+            "1 mono=11 guest idle pageout requested=1 enabled=1",
+            "2 mono=12 guest idle checks samples=100000000 idle=8 allowed=6 drained=4 resident=3",
+            "3 mono=13 guest idle paging open=0 attempts=10000000 acceptedKiB=640000000 failed=0 slow=1",
+        ]
+        active, blocked, off = summarize(["0 launch requested", *events, "4 launch requested",
+                                          "5 mono=15 guest idle pageout requested=1 enabled=0",
+                                          "6 launch requested", "7 mono=17 guest idle pageout requested=0 enabled=0"])
+        tail = rotated_session(["0 session running=1 pid=41 exit=0 stage=4 gpu=ready direct=1 frame=1 "
+                                "elapsedSec=37 rssKiB=100 presents=2", *events])
+        for run in (active, tail):
+            self.assertTrue(run["idle_pageout_requested"] and run["idle_pageout_enabled"])
+            self.assertEqual(run["idle_check_samples"], [
+                dict(mono_ms=12, samples=100000000, idle=8, allowed=6, drained=4, resident=3)])
+            self.assertEqual(run["idle_paging_samples"], [
+                dict(mono_ms=13, open=False, attempts=10000000, accepted_hint_kib=640000000, failed=0, slow=1)])
+        self.assertTrue(blocked["idle_pageout_requested"])
+        self.assertFalse(off["idle_pageout_requested"])
+        for run in (blocked, off):
+            self.assertFalse(run["idle_pageout_enabled"])
+            self.assertNotIn("idle_check_samples", run)
+            self.assertNotIn("idle_paging_samples", run)
+
+    def test_idle_pageout_bounded_and_reset_on_child_start(self):
+        lines = ["0 launch requested", "1 mono=1 guest idle pageout requested=1 enabled=1"]
+        for i in range(33):
+            lines.extend([f"2 mono={i+1} guest idle checks samples={i} idle=0 allowed=0 drained=0 resident=0",
+                          f"3 mono={i+1} guest idle paging open=1 attempts={i} acceptedKiB=0 failed={i} slow=0"])
+        run, = summarize(lines)
+        for key in ("idle_check_samples", "idle_paging_samples"):
+            self.assertEqual([s["mono_ms"] for s in run[key]], list(range(2, 34)))
+        reset, = summarize([*lines, "4 mono=34 child start pid=41"])
+        self.assertFalse(any(key.startswith("idle_") for key in reset))
+
+    def test_idle_pageout_rejects_inconsistent_counts_and_extra_fields(self):
+        invalid = [
+            "pageout requested=0 enabled=1", "pageout requested=1 enabled=1 extra",
+            "checks samples=100000001 idle=0 allowed=0 drained=0 resident=0",
+            "checks samples=1 idle=2 allowed=0 drained=0 resident=0",
+            "checks samples=2 idle=1 allowed=2 drained=0 resident=0",
+            "checks samples=2 idle=2 allowed=1 drained=2 resident=0",
+            "checks samples=2 idle=2 allowed=2 drained=1 resident=2",
+            "checks samples=2 idle=2 allowed=2 drained=1 resident=1 extra",
+            "paging open=2 attempts=1 acceptedKiB=0 failed=0 slow=0",
+            "paging open=1 attempts=10000001 acceptedKiB=0 failed=0 slow=0",
+            "paging open=1 attempts=1 acceptedKiB=0 failed=2 slow=0",
+            "paging open=1 attempts=1 acceptedKiB=0 failed=1 slow=1",
+            "paging open=1 attempts=2 acceptedKiB=65 failed=1 slow=0",
+            "paging open=1 attempts=02 acceptedKiB=64 failed=1 slow=0",
+            "paging open=1 attempts=2 acceptedKiB=-1 failed=1 slow=0",
+            "paging open=1 attempts=2 acceptedKiB=64 failed=1 slow=0 extra",
+        ]
+        run, = summarize(["0 launch requested"] + ["1 mono=1 guest idle " + text for text in invalid])
+        self.assertFalse(any(key.startswith("idle_") for key in run))
+
     def test_cache_pressure_counts_bound_unique_observations(self):
         first, next_run = summarize("""1 launch requested
 2 mono=1 guest resident samples fresh=71 reused=16 missing=7 notices=3

@@ -9,6 +9,7 @@
 // the service. Keep the registry ID stable if the first sample arrives late.
 namespace idroid::mac_battery {
 inline constexpr char service[] = "AppleSmartBattery";
+inline constexpr char pack_service[] = "AppleSmartBatteryPack";
 
 template<class Sample>
 bool available(const Sample& s) { return s.percent >= 0 && s.percent <= 100; }
@@ -16,7 +17,8 @@ bool available(const Sample& s) { return s.percent >= 0 && s.percent <= 100; }
 // Called once, before the registry is made visible. Reuse a supplied service
 // without importing the firmware generator's example capacities or serial.
 template<class Nodes>
-int prepare(Nodes& nodes) {
+int prepare(Nodes& nodes, int& pack) {
+  pack = -1;
   if (nodes.empty()) return -1;
   uint64_t top = 0;
   int platform = 0, slot = -1;
@@ -34,21 +36,41 @@ int prepare(Nodes& nodes) {
     nodes[platform].children.push_back(slot);
     auto& n = nodes.emplace_back();
     n.parent = platform;
-    n.id = top + 1;
+    n.id = ++top;
   }
   auto& n = nodes[slot];
   n.name = n.cls = service;
   n.planes = 1;
   n.chain = {service, "IOPMPowerSource", "IOService", "IORegistryEntry", "OSObject"};
   n.props = {};
+  // powerd enumerates packs by class and numeric ID, even for one battery.
+  // A pack is a child of the only power source, never another power source.
+  for (size_t i = 1; i < nodes.size(); ++i) {
+    auto& candidate = nodes[i];
+    if (candidate.cls != pack_service) continue;
+    if (pack < 0 && candidate.parent == slot) pack = static_cast<int>(i);
+    else candidate.planes = 0;
+  }
+  if (pack < 0) {
+    if (top == UINT64_MAX) return slot;
+    pack = static_cast<int>(nodes.size());
+    n.children.push_back(pack);
+    auto& child = nodes.emplace_back();
+    child.id = top + 1;
+    child.parent = slot;
+  }
+  auto& child = nodes[pack];
+  child.name = child.cls = pack_service;
+  child.planes = 1;
+  child.chain = {pack_service, "IOService", "IORegistryEntry", "OSObject"};
+  child.props = {};
   return slot;
 }
 
-// Build a private dictionary per request. A qualitative health reading
-// supplies neither capacity in mAh nor the measurements for powerd's
-// separate service recommendation.
+// Build a private dictionary per request. Charge and the virtual pack's
+// capacity use the same percentage scale, independent of physical mAh.
 template<class Value, class Sample>
-Value properties(const Sample& s) {
+Value properties(const Sample& s, bool pack = false) {
   Value result;
   if (!available(s)) return result;
   result.t = Value::kDict;
@@ -71,14 +93,44 @@ Value properties(const Sample& s) {
     v.num = static_cast<uint64_t>(n);
     return v;
   };
+  using Health = mac_hardware::BatteryHealth;
+  const bool normal = s.health == Health::unknown || s.health == Health::good;
+  constexpr int capacity = 100;
   Value data;
   data.t = Value::kDict;
+  data.dict.reserve(pack ? (normal ? 9 : 4) : 1);
   data.dict.emplace_back("StateOfCharge", number(s.percent));
-  result.dict.reserve(14);
+  if (pack) {
+    result.dict.reserve(7);
+    result.dict.emplace_back("IOClass", text(pack_service));
+    result.dict.emplace_back("IOProviderClass", text(service));
+    result.dict.emplace_back("ID", number(0));
+    result.dict.emplace_back("BankCount", number(0));
+    data.dict.emplace_back("RemainingCapacity", number(s.percent));
+    data.dict.emplace_back("MaxCapacity", number(capacity));
+    data.dict.emplace_back("FullyCharged", number(s.full));
+    if (normal) {
+      // 26B131 powerd computes Battery Service State from this pack. It
+      // rejects missing IDs, capacity ratios or cycle counts. Use a
+      // non-identifying virtual pack with no simulated wear. FeatureFlags
+      // bit 10 selects nominal/design capacity on Mac, avoiding the raw
+      // estimator's fixed 200-unit correction on a 0..100 scale.
+      result.dict.emplace_back("FeatureFlags", number(1 << 10));
+      data.dict.emplace_back("Serial", text("iHarmonyMac-Virtual"));
+      data.dict.emplace_back("DesignCapacity", number(capacity));
+      data.dict.emplace_back("AppleRawMaxCapacity", number(capacity));
+      data.dict.emplace_back("NominalChargeCapacity", number(capacity));
+      data.dict.emplace_back("CycleCount", number(0));
+    }
+    result.dict.emplace_back("BatteryData", std::move(data));
+    return result;
+  }
+  result.dict.reserve(15);
   result.dict.emplace_back("IOClass", text(service));
   result.dict.emplace_back("IOProviderClass", text("IOResources"));
   result.dict.emplace_back("IOMatchCategory", text(service));
   result.dict.emplace_back("BatteryInstalled", flag(true));
+  result.dict.emplace_back("BatteryPackCount", number(1));
   result.dict.emplace_back("ExternalConnected", flag(s.external));
   result.dict.emplace_back("AppleRawExternalConnected", flag(s.external));
   const bool charging = s.external && s.charging && !s.full;
@@ -91,16 +143,15 @@ Value properties(const Sample& s) {
   // XNU IOPM.h defines BatteryHealth in the registry as kIOPMGoodValue
   // (3) or kIOPMPoorValue (1). Strings belong to IOPS user-space output.
   // Temporary temperature limits describe charging, not permanent failure.
-  using Health = mac_hardware::BatteryHealth;
-  if (s.health == Health::good || s.health == Health::dead)
-    result.dict.emplace_back("BatteryHealth", number(s.health == Health::good ? 3 : 1));
+  if (normal || s.health == Health::dead)
+    result.dict.emplace_back("BatteryHealth", number(normal ? 3 : 1));
   if (s.external && !s.full && !charging && (s.health == Health::hot || s.health == Health::cold))
     result.dict.emplace_back("ChargeStatus", text(s.health == Health::hot ? "HighTemperature" : "LowTemperature"));
   // The critical-level bit is a discharge warning. Clear it on AC even
   // when the first charging sample still reports the old low percentage.
   result.dict.emplace_back("AtCriticalLevel", flag(!s.external && s.percent <= 1));
   result.dict.emplace_back("CurrentCapacity", number(s.percent));
-  result.dict.emplace_back("MaxCapacity", number(100));
+  result.dict.emplace_back("MaxCapacity", number(capacity));
   result.dict.emplace_back("BatteryData", std::move(data));
   return result;
 }

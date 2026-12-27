@@ -142,6 +142,36 @@ def observe_process(run, event, mono=None):
                                 ordinary_vacancies=free, pending_kib=pending, slot_granted=bool(granted)))
             del history[:-32]
         return
+    if event.startswith("guest idle "):
+        policy = re.fullmatch(r"guest idle pageout requested=([01]) enabled=([01])", event)
+        if policy:
+            requested, enabled = map(int, policy.groups())
+            if enabled <= requested:
+                run["idle_pageout_requested"] = bool(requested)
+                run["idle_pageout_enabled"] = bool(enabled)
+            return
+        count = r"(0|[1-9][0-9]{0,8})"
+        checks = re.fullmatch(
+            rf"guest idle checks samples={count} idle={count} allowed={count} drained={count} resident={count}", event)
+        if checks:
+            samples, idle, allowed, drained, resident = map(int, checks.groups())
+            if resident <= drained <= allowed <= idle <= samples <= 100_000_000:
+                history = run.setdefault("idle_check_samples", [])
+                history.append(dict(mono_ms=mono, samples=samples, idle=idle, allowed=allowed,
+                                    drained=drained, resident=resident))
+                del history[:-32]
+            return
+        paging = re.fullmatch(
+            rf"guest idle paging open=([01]) attempts={count} acceptedKiB={count} failed={count} slow={count}", event)
+        if paging:
+            opened, attempts, accepted, failed, slow = map(int, paging.groups())
+            if failed + slow <= attempts <= 10_000_000 and accepted <= (attempts - failed) * 64:
+                # Cumulative hint bytes accepted by the OS, not measured reclaimed memory.
+                history = run.setdefault("idle_paging_samples", [])
+                history.append(dict(mono_ms=mono, open=bool(opened), attempts=attempts, accepted_hint_kib=accepted,
+                                    failed=failed, slow=slow))
+                del history[:-32]
+        return
     trim = re.fullmatch(
         r"guest cache trim active=([01]) paced=([01]) live=(\d{1,3}) measured=(\d{1,3}) "
         r"privateMiB=(\d{1,7}) pendingMiB=(\d{1,5}) availMiB=(\d{1,7}) freeMiB=(\d{1,7}) volatileKiB=(\d{1,10})", event)
@@ -1016,6 +1046,10 @@ def summarize(lines):
             current.pop("ui_service_slots", None)
             current.pop("account_gate_counts", None)
             current.pop("account_gate_samples", None)
+            current.pop("idle_pageout_requested", None)
+            current.pop("idle_pageout_enabled", None)
+            current.pop("idle_check_samples", None)
+            current.pop("idle_paging_samples", None)
             current.pop("queued_agent_samples", None)
             current.pop("last_provider_loan", None)
             current.pop("socket_service_slots", None)

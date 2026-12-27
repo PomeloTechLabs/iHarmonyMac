@@ -15,6 +15,7 @@ export interface EnvironmentStatus {
   setupRamdisk: boolean;
   applePush: boolean;
   appServices: boolean;
+  idlePageout: boolean;
   panelSmall: boolean;
   desktopBalanceAvailable: boolean;
   desktopBalance: boolean;
@@ -42,6 +43,7 @@ export function emptyEnvironmentStatus(): EnvironmentStatus {
     setupRamdisk: false,
     applePush: false,
     appServices: false,
+    idlePageout: false,
     panelSmall: false,
     desktopBalanceAvailable: false,
     desktopBalance: false,

@@ -3,6 +3,7 @@
 #include "proc.h"
 #include "audit_device.h"
 #include "mac_task_memory.h"
+#include "mac_idle_pageout.h"
 #include "preview_login.h"
 
 #include "gpu.h"
@@ -6864,6 +6865,83 @@ void publish_service_memory() {
 #endif
 
 #if defined(MINE_TECH_PREVIEW)
+// Called only by the existing, staggered watch thread before sleeping.
+// The admission ledger keeps charging all swapped pages at full cost.
+void pageout_idle_service(idle_pageout::Gate& gate,const std::atomic<uint32_t>& events,uint32_t seq) {
+#if defined(MADV_PAGEOUT)
+  if (!g || !reuse::enabled) return;
+  const auto now=service_clock_ns();
+  const auto host=getpid();
+  static thread_local DesktopBudget::Key owner{};
+  static thread_local idle_pageout::Watch watch;
+  int task=-1;
+  uint64_t swap=0;
+  auto eligible=[&](const auto& p) {
+    return p.used && !p.exited && !p.task_gone && p.pid>1 && p.ppid==1 &&
+        p.host_pid==host && p.start_ticks && !p.gui_client && !p.content_worker &&
+        !p.tty_inode && !p.suspend_count && !p.desktop_shell &&
+        idle_pageout::service(p.path);
+  };
+  auto inactive=[](const auto& p) {
+    return !p.activity.busy && !p.activity.external &&
+        (!p.activity.flags || p.activity.idle_after_work());
+  };
+  bool idle=false;
+  {
+    shm::Hold lock(g->lock);
+    const auto& p=self();
+    if (!eligible(p)) return;
+    const auto key=DesktopBudget::key(p);
+    if (!(key==owner)) { owner=key; watch={}; }
+    if (watch.done) return;
+    const auto& r=g->report[g_self];
+    if (!(r.key==key) || !r.stamp || r.stamp>now || now-r.stamp>=idle_pageout::second) return;
+    // Observe CPU and launchd inactivity in parallel. Both must cover
+    // a full minute before the final check, including any brief wakeup.
+    idle=inactive(p) && r.memory.anon>=(8ull<<20);
+    swap=r.memory.swap;
+    task=p.task;
+  }
+  timespec ts{};
+  if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&ts)) return;
+  const auto cpu=uint64_t(ts.tv_sec)*idle_pageout::second+ts.tv_nsec;
+  gate.samples.fetch_add(1,std::memory_order_relaxed);
+  if (!watch.observe(now,cpu,swap,idle)) return;
+  gate.idle.fetch_add(1,std::memory_order_relaxed);
+  if (!gate.open(now) || !ipc::host_memory_normal()) return;
+  const auto action=g->action_ns.load(std::memory_order_relaxed);
+  if (action && (now<action || now-action<2*idle_pageout::second)) return;
+
+  gate.allowed.fetch_add(1,std::memory_order_relaxed);
+  const auto q=ipc::service_queues(task,owner.pid,1024);
+  if (!q.valid || q.pending || q.client || q.unresolved) return;
+  gate.drained.fetch_add(1,std::memory_order_relaxed);
+  uint64_t lo,end;
+  if (!vm::try_pointer_heap(lo,end)) return;
+  idle_pageout::Candidate c;
+  if (!c.find(watch,lo,end) || !c.resident(sysconf(_SC_PAGESIZE))) return;
+  gate.resident.fetch_add(1,std::memory_order_relaxed);
+  {
+    shm::Hold lock(g->lock);
+    const auto& p=self();
+    if (!eligible(p) || p.task!=task || !(owner==DesktopBudget::key(p)) || !inactive(p) ||
+        (p.activity.flags && !p.activity.quiet(now))) return;
+  }
+  const auto start=service_clock_ns();
+  if (!ipc::host_memory_normal() || g->action_ns.load(std::memory_order_relaxed)!=action ||
+      !gate.claim(start)) return;
+  bool attempted=false;
+  const bool ok=c.submit([&](void* addr,size_t bytes) {
+    if (events.load(std::memory_order_acquire)!=seq) return false;
+    attempted=true;
+    return madvise(addr,bytes,MADV_PAGEOUT)==0;
+  });
+  if (attempted) watch.result(gate,c.bytes,swap,ok,service_clock_ns()-start);
+#else
+  (void)gate; (void)events; (void)seq;
+#endif
+}
+
 // Caller holds no IPC lock. Fetch the batch under one process-table lock.
 // No /proc I/O here, and no anonymous sample from a recycled task or exec.
 void pressure_samples(pressure::ResidentProbe* probes, unsigned count) {

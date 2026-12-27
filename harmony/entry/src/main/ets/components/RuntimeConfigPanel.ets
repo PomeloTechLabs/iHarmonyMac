@@ -162,6 +162,15 @@ export struct RuntimeConfigPanel {
           this.env.appServices,
           (val: boolean) => { this.toggleNativeFlag('app-services', val, '扩展应用服务'); }
         )
+        if (TECH_PREVIEW) {
+          Divider().strokeWidth(0.5).color($r('app.color.mac_border'))
+          this.toggleRow(
+            '空闲服务换页（实验性）',
+            '内存紧张时，尝试换出部分空闲后台服务的内存。服务唤醒可能稍慢。下次启动桌面时生效。',
+            this.env.idlePageout,
+            (val: boolean) => { this.toggleNativeFlag('idle-pageout', val, '空闲服务换页'); }
+          )
+        }
         if (!TECH_PREVIEW) {
         if (this.env.desktopBalanceAvailable) {
           Divider().strokeWidth(0.5).color($r('app.color.mac_border'))

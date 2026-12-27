@@ -61,6 +61,7 @@ constexpr char kLogFd[] = "idroid_log";
 constexpr char kPressureFd[] = "mine_pressure";
 constexpr char kSpeakerFd[] = "mine_pcm";
 constexpr char kDevicesFd[] = "mine_devices";
+constexpr char kIdlePageoutFlag[] = "/macos-idle-pageout";
 
 #ifndef MINE_RUNTIME_CHILD
 
@@ -1383,6 +1384,7 @@ napi_value inspect_environment(napi_env env, napi_callback_info info) {
   const bool setup_ramdisk = access((dir + "/macos-setup-ramdisk").c_str(), F_OK) == 0;
   const bool apple_push = access((dir + "/macos-apple-push").c_str(), F_OK) == 0;
   const bool app_services = access((dir + "/macos-app-services").c_str(), F_OK) == 0;
+  const bool idle_pageout = access((dir + kIdlePageoutFlag).c_str(), F_OK) == 0;
   const bool panel_small = access((dir + "/macos-panel-small").c_str(), F_OK) == 0;
   const bool panel_readback = access((dir + "/macos-panel-readback").c_str(), F_OK) == 0;
 
@@ -1440,6 +1442,7 @@ napi_value inspect_environment(napi_env env, napi_callback_info info) {
   json += ",\"setupRamdisk\":" + std::string(setup_ramdisk ? "true" : "false");
   json += ",\"applePush\":" + std::string(apple_push ? "true" : "false");
   json += ",\"appServices\":" + std::string(app_services ? "true" : "false");
+  json += ",\"idlePageout\":" + std::string(idle_pageout ? "true" : "false");
   json += ",\"panelSmall\":" + std::string(panel_small ? "true" : "false");
 #ifndef NDEBUG
   json += ",\"desktopBalanceAvailable\":true";
@@ -1507,6 +1510,7 @@ napi_value set_config_flag(napi_env env, napi_callback_info info) {
     else if (name == "setup-ramdisk") file = "/macos-setup-ramdisk";
     else if (name == "apple-push") file = "/macos-apple-push";
     else if (name == "app-services") file = "/macos-app-services";
+    else if (name == "idle-pageout") file = kIdlePageoutFlag;
     else if (name == "panel-small") file = "/macos-panel-small";
 #ifndef NDEBUG
     else if (name == "desktop-balance") file = "/macos-desktop-balance";
@@ -1905,7 +1909,25 @@ extern "C" __attribute__((constructor)) void register_iharmony() {
 }  // namespace
 #endif
 
+#if defined(MINE_TECH_PREVIEW)
+static void configure_idle_pageout(const std::string& dir) {
+  const bool requested = access((dir + kIdlePageoutFlag).c_str(), F_OK) == 0;
+  const auto enabled = [](const char* key) {
+    const char* value = getenv(key);
+    return value && !strcmp(value, "1");
+  };
+  const char* pretrim = getenv("MINE_TEST_CACHE_PRETRIM");
+  if (requested && enabled("MINE_TEST_LOCAL_SERVICES") && enabled("MINE_TEST_SERVICE_MEMORY") &&
+      enabled("MINE_TEST_TRACKED_REUSE") && enabled("MINE_TEST_RESERVE_MEMORY") &&
+      (!pretrim || strcmp(pretrim, "0") != 0))
+    setenv("MINE_TEST_IDLE_PAGEOUT", "1", 1);
+  printf("macOS idle pageout requested=%d enabled=%d\n", int(requested), int(enabled("MINE_TEST_IDLE_PAGEOUT")));
+}
+#endif
+
 extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChildProcess_Args args) {
+  // Never inherit this opt-in from another session, including utility modes.
+  unsetenv("MINE_TEST_IDLE_PAGEOUT");
   for (auto* fd = args.fdList.head; fd; fd = fd->next) {
     if (strcmp(fd->fdName, kLogFd) != 0) continue;
     if (dup2(fd->fd, STDOUT_FILENO) < 0 || dup2(fd->fd, STDERR_FILENO) < 0) _exit(125);
@@ -2147,6 +2169,9 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
           setenv("MINE_TEST_SERVICE_HEAP", "0", 1);
         if (access((dir + "/macos-no-cache-pretrim").c_str(), F_OK) == 0)
           setenv("MINE_TEST_CACHE_PRETRIM", "0", 1);
+#if defined(MINE_TECH_PREVIEW)
+        configure_idle_pageout(dir);
+#endif
         if (access((dir + "/macos-no-file-snapshot").c_str(), F_OK) == 0)
           setenv("MINE_TEST_FILE_SNAPSHOT","0",1);
         else

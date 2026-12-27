@@ -206,6 +206,10 @@ class Events {
         record("guest %s",event);
     } else if (line == "macOS extended app services enabled=0" || line == "macOS extended app services enabled=1") {
       record("guest extended app services enabled=%d", int(line.back() == '1'));
+    } else if (line == "macOS idle pageout requested=0 enabled=0" ||
+               line == "macOS idle pageout requested=1 enabled=0" ||
+               line == "macOS idle pageout requested=1 enabled=1") {
+      record("guest idle pageout requested=%d enabled=%d", field(line, " requested="), int(line.back() == '1'));
     } else if (line.starts_with("ikernel: guest ")) {
       auto pos = line.rfind(" pid ");
       if (pos != line.npos && line.find("): signal ", pos) != line.npos) {
@@ -354,6 +358,21 @@ class Events {
       const auto physical=field(line,"physicalKiB="), guest=field(line," guestKiB=");
       if (guest>0 && guest<=physical)
         record("memory view physicalKiB=%d guestKiB=%d",physical,guest);
+    } else if (line.starts_with("macOS idle checks samples=")) {
+      const int samples=field(line," samples="), idle=field(line," idle="), allowed=field(line," allowed=");
+      const int drained=field(line," drained="), resident=field(line," resident=");
+      if (samples<=100000000 && samples>=idle && idle>=allowed && allowed>=drained &&
+          drained>=resident && resident>=0)
+        record("guest idle checks samples=%d idle=%d allowed=%d drained=%d resident=%d",
+               samples,idle,allowed,drained,resident);
+    } else if (line.starts_with("macOS idle paging open=")) {
+      const int open=field(line," open="), attempts=field(line," attempts=");
+      const int kib=field(line," acceptedKiB="), failed=field(line," failed="), slow=field(line," slow=");
+      if (unsigned(open)<=1 && attempts>=0 && attempts<=10000000 &&
+          unsigned(failed)<=unsigned(attempts) && unsigned(slow)<=unsigned(attempts-failed) &&
+          unsigned(kib)<=unsigned(attempts-failed)*64)
+        record("guest idle paging open=%d attempts=%d acceptedKiB=%d failed=%d slow=%d",
+               open,attempts,kib,failed,slow);
     } else if (line.starts_with("macOS cache trim active=")) {
       const int active=field(line," active="), paced=field(line," paced=");
       const int live=field(line," live="), measured=field(line," measured=");

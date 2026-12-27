@@ -59,6 +59,22 @@ class Ranges {
   }
 public:
   void clear() { count=0; }
+  // Return only a piece of a tracked private RW mapping inside the
+  // requested arena. Bound the search while holding the allocator gate.
+  size_t next_writable(uint64_t& cursor,uint64_t end,size_t limit) const {
+    if (cursor>=end || !limit) return 0;
+    unsigned examined=0;
+    for (unsigned i=first(cursor);i<count && spans[i].lo<end;++i) {
+      const auto& s=spans[i];
+      if (examined++==32) return 0;
+      if (!s.writable) { cursor=s.end; continue; }
+      if (cursor<s.lo) cursor=s.lo;
+      const uint64_t room=(s.end<end ? s.end : end)-cursor;
+      return room<limit ? size_t(room) : limit;
+    }
+    cursor=end;
+    return 0;
+  }
   bool covers(uint64_t lo,uint64_t end,bool write) const {
     if (lo>=end) return false;
     for (unsigned i=first(lo);i<count;++i) {

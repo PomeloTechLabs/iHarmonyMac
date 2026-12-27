@@ -13,11 +13,11 @@
 #include <unistd.h>
 
 namespace idroid::mac_hardware {
-// MacHostDevices.ets uses the upper bits of the power argument for these
-// states. Overvoltage is shown only by the host; it need not be permanent.
-enum class BatteryHealth : uint8_t { unknown, good, dead, hot, cold };
+// MacHostDevices.ets sends hot/cold only for a confirmed charge interruption.
+// Keep other transient warnings distinct from an unavailable health reading.
+enum class BatteryHealth : uint8_t { unknown, good, dead, hot, cold, warning };
 constexpr BatteryHealth battery_health(uint32_t power) {
-  return (power >> 3) <= unsigned(BatteryHealth::cold)
+  return (power >> 3) <= unsigned(BatteryHealth::warning)
       ? BatteryHealth(power >> 3) : BatteryHealth::unknown;
 }
 
@@ -57,7 +57,7 @@ inline uint32_t now() {
 
 constexpr uint32_t battery_state(Sample s) {
   if (s.percent < 0 || s.percent > 100) return 0;
-  const auto health = s.health <= BatteryHealth::cold ? unsigned(s.health) : 0;
+  const auto health = s.health <= BatteryHealth::warning ? unsigned(s.health) : 0;
   return uint32_t(s.percent + 1) | (uint32_t(s.external) << 7) |
          (uint32_t(s.external && s.charging && !s.full) << 8) |
          (uint32_t(s.full) << 9) | (health << 10);

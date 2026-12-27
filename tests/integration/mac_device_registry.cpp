@@ -138,22 +138,27 @@ static void battery() {
   assert(status()==-1);
   host.publish({-1,false,false,false,0});
   assert(status()==1);
-  g_battery = mac_battery::prepare(g_nodes);
-  assert(g_battery > 0);
+  g_battery = mac_battery::prepare(g_nodes, g_battery_pack);
+  assert(g_battery > 0 && g_battery_pack > 0);
   const auto power = parsed("<dict><key>IOProviderClass</key><string>IOPMPowerSource</string></dict>");
+  const auto packs = parsed("<dict><key>IOProviderClass</key><string>AppleSmartBatteryPack</string></dict>");
   const auto charging = parsed(
       "<dict><key>IOClass</key><string>AppleSmartBattery</string>"
       "<key>IOPropertyMatch</key><dict><key>IsCharging</key><true/>"
       "<key>CurrentCapacity</key><integer>38</integer></dict></dict>");
   const auto service = path_of(g_battery, "IOService");
+  const auto pack_path = path_of(g_battery_pack, "IOService");
   constexpr char path[] = "IOPower:/IOPowerConnection/AppleSmartBattery";
   assert(match_all(power).empty() && from_path(path) == -1 && from_path(service) == -1);
+  assert(match_all(packs).empty() && from_path(pack_path) == -1);
   mac_hardware::Sample sample{38, true, true, false};
   sample.health = mac_hardware::BatteryHealth::good;
   host.publish(sample);
   mac_hardware::drain();
   assert(match_all(power) == std::vector<int>{g_battery} && match_all(charging) == match_all(power));
   assert(from_path(path) == g_battery && from_path(service) == g_battery);
+  assert(match_all(packs) == std::vector<int>{g_battery_pack} && from_path(pack_path) == g_battery_pack);
+  assert(children_in(g_battery, 1) == std::vector<int>{g_battery_pack});
   Value first, second;
   const auto& snapshot = properties(g_battery, first);
   host.publish({67, false, false, false});
@@ -161,7 +166,13 @@ static void battery() {
   assert(match_all(charging).empty() && match_all(power) == std::vector<int>{g_battery});
   const auto& next = properties(g_battery, second);
   assert(next.get("CurrentCapacity")->num == 67 && !next.get("IsCharging")->b);
-  assert(!next.get("BatteryHealth") && !next.get("ChargeStatus"));
+  assert(next.get("BatteryHealth")->num == 3 && !next.get("ChargeStatus"));
+  Value child;
+  const auto& pack = properties(g_battery_pack, child);
+  assert(pack.get("ID")->num == 0 && pack.get("FeatureFlags")->num == (1 << 10));
+  assert(pack.get("BatteryData")->get("NominalChargeCapacity")->num == 100);
+  assert(pack.get("BatteryData")->get("StateOfCharge")->num == 67);
+  assert(next.get("BatteryData")->get("StateOfCharge")->num == 67);
   assert(snapshot.get("BatteryData")->get("StateOfCharge")->num == 38);
   std::string bytes;
   assert(prop_bytes(*snapshot.get("IsCharging"), &bytes) && bytes == std::string("Yes\0", 4));
@@ -169,6 +180,7 @@ static void battery() {
   assert(prop_bytes(*snapshot.get("BatteryHealth"), &bytes) && bytes == std::string("\x03\0\0\0", 4));
   round_trip(snapshot);
   round_trip(next);
+  round_trip(pack);
   sample.charging = false;
   sample.health = mac_hardware::BatteryHealth::hot;
   host.publish(sample);
@@ -176,11 +188,17 @@ static void battery() {
   Value third;
   const auto& paused = properties(g_battery, third);
   assert(!paused.get("BatteryHealth") && paused.get("ChargeStatus")->s == "HighTemperature");
+  Value paused_child;
+  const auto& paused_pack = properties(g_battery_pack, paused_child);
+  assert(!paused_pack.get("FeatureFlags") && !paused_pack.get("BatteryData")->get("DesignCapacity"));
+  assert(pack.get("BatteryData")->get("StateOfCharge")->num == 67);
   round_trip(paused);
   host.disconnect();
   mac_hardware::drain();
   assert(match_all(power).empty() && from_path(path) == -1 && from_path(service) == -1);
+  assert(match_all(packs).empty() && from_path(pack_path) == -1);
   assert(properties(g_battery, second).t == Value::kNone);
+  assert(properties(g_battery_pack, child).t == Value::kNone);
 }
 }  // namespace idroid::iokit
 

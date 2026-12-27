@@ -60,7 +60,7 @@ void task_destroy(int task, int32_t expected_pid);
 struct ServiceQueues {
   bool valid, pending, recoverable, unbacked, manager, client, unresolved;
 };
-ServiceQueues service_queues(int t, int32_t pid);
+ServiceQueues service_queues(int t, int32_t pid, unsigned max_names=65536);
 pane_dependency::Caller queued_pane_client(pane_dependency::Service kind, uint64_t now);
 #if defined(__OHOS__) && !defined(NDEBUG)
 struct WaitPort {

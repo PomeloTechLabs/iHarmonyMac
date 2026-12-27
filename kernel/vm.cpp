@@ -297,6 +297,14 @@ void reset_macos_heap() {
 
 }  // namespace
 
+bool try_pointer_heap(uint64_t& start,uint64_t& end) {
+  if (g_lock.test_and_set(std::memory_order_acquire)) return false;
+  start=g_heap_start;
+  end=g_heap_end;
+  g_lock.clear(std::memory_order_release);
+  return start>=kMacHeapLo && end<=kMacHeapHi && end>start;
+}
+
 void enable_macos_heap() {
   const char* tracked_reuse = getenv("MINE_TEST_TRACKED_REUSE");
 #ifdef __OHOS__
