@@ -10,6 +10,7 @@
 #ifndef MINE_ACCOUNT_WAITS
 #define MINE_ACCOUNT_WAITS 1
 #endif
+#define MINE_DESKTOP_PROBE 1
 #include "ipc.cpp"
 #include "kevent.cpp"
 #if defined(__x86_64__)
@@ -479,6 +480,95 @@ uint32_t registered_service(int launchd) {
   return service;
 }
 
+void desktop_queries(int target, uint32_t service, uint32_t send) {
+  using namespace ipc;
+  using namespace desktop_probe;
+  const auto owner = g_task;
+  constexpr char two[] = "com.apple.assistant.settings\0com.apple.assistant.analytics";
+  CHECK(!endpoint(reinterpret_cast<const uint8_t*>(two), sizeof two));
+  CHECK(!endpoint(reinterpret_cast<const uint8_t*>(two), sizeof two + 1024));
+  // The PID and descriptor alone must never associate a stale reply.
+  {
+    const auto reply = port();
+    IpcHold h;
+    const auto id = entry(reply)->port;
+    const auto& p = g->ports[id];
+    const auto destination = entry(send)->port;
+    DesktopLookups probe{};
+    std::strcpy(g_exe_path, system_jobs::settings_app.data());
+    uint8_t body[] = "com.apple.assistant.settings";
+    Msg request{}, answer{};
+    request.reply_port = id;
+    request.reply_incarnation = p.incarnation;
+    request.reply_right = R_SEND_ONCE;
+    request.body = body;
+    request.body_len = sizeof body;
+    answer.sender_pid = 1;
+    for (int i = 0; i < 6; ++i) {
+      probe.request(destination, request);
+      auto& ticket = probe.pending[id % std::size(probe.pending)];
+      CHECK(ticket.port == id && ticket.service == 1);
+      if (i == 0) ++ticket.owner;
+      if (i == 1) ++ticket.incarnation;
+      if (i == 2) ++ticket.epoch;
+      if (i == 3) ++ticket.sequence;
+      if (i == 4) probe.request(destination, request);
+      if (i == 5) answer.sender_pid = 2;
+      probe.delivery(id, p, answer);
+      CHECK(!ticket.port && !probe.counts[Settings][1][DesktopLookups::WithoutPort]);
+    }
+  }
+  for (bool descriptor : {false, true}) {
+    for (bool with_port : {false, true}) {
+      const auto reply = port();
+      Buffer msg{};
+      const auto which = descriptor ? 6u : 1u;
+      const auto client = descriptor ? Safari : Settings;
+      const auto client_path = descriptor ? "/System/Applications/Safari.app/Contents/MacOS/Safari"
+                                          : system_jobs::settings_app.data();
+      std::strcpy(g_exe_path, client_path);
+      msg[6] = 1; msg[7] = reply; msg[9] = 21u << 16;
+      auto body = reinterpret_cast<char*>(msg.data()) + (descriptor ? 40 : 24);
+      std::strcpy(body, services[which].data());
+      MsgArgs request{};
+      request.buf = address(msg);
+      request.options = 1;
+      request.bits = 19u | (descriptor ? 0x80000000u : 21u << 8);
+      request.send_size = 88;
+      request.remote = send;
+      request.local = descriptor ? 0 : reply;
+      trap::Ctx ctx{};
+      auto& counts = desktop_lookups.counts[client][which];
+      const auto attempts = counts[DesktopLookups::Request];
+      CHECK(!mach_msg(ctx, request));
+      CHECK(counts[DesktopLookups::Request] == attempts + 1);
+      g_task = target;
+      std::strcpy(g_exe_path, "/sbin/launchd");
+      const Read received(service);
+      CHECK(!received.result);
+      msg = {};
+      if (with_port) {
+        msg[6] = 1; msg[7] = port(); msg[9] = 20u << 16;
+      }
+      MsgArgs answer{};
+      answer.buf = address(msg);
+      answer.options = 1;
+      answer.bits = 18u | (with_port ? 0x80000000u : 0);
+      answer.send_size = with_port ? 40 : 24;
+      answer.remote = received.buf[descriptor ? 7 : 2];
+      CHECK(!mach_msg(ctx, answer));
+      g_task = owner;
+      std::strcpy(g_exe_path, client_path);
+      const Read response(reply);
+      CHECK(!response.result);
+      if (with_port) CHECK(entry(response.buf[7])->send_urefs);
+      CHECK(counts[with_port ? DesktopLookups::WithPort : DesktopLookups::WithoutPort] == 1);
+    }
+  }
+  g_exe_path[0] = 0;
+  std::puts("PASS launchd queries with both reply forms, with and without a service port");
+}
+
 void account_waits() {
   using namespace ipc;
   static_assert(!account_wait::endpoint("com.apple.nsurlsessiond"));
@@ -631,6 +721,7 @@ void account_waits() {
   CHECK(!request.result && inspect(route).queued==AccountSamples::Empty);
   g_task=owner;
   account_wait_image({});
+  desktop_queries(target, service, send);
 }
 
 void battery_events() {

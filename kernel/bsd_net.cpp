@@ -24,6 +24,9 @@
 #include "gen/trap_names.inc"
 #include "kevent.h"
 #include "mac_pipe.h"
+#if defined(MINE_DESKTOP_PROBE)
+#include "mac_desktop_probe.h"
+#endif
 #include "log.h"
 #include "lock.h"
 #include "signals.h"
@@ -836,6 +839,10 @@ maclink::PathInfo path_info(uint32_t index, uint32_t source) {
 // inherited shared lock serializes access to a surviving client mapping.
 using PathClients = maclink::PathClients;
 maclink::PathMonitors monitors;
+#if defined(MINE_DESKTOP_PROBE)
+desktop_probe::Network desktop_network;
+std::atomic<unsigned> delegated_adds[desktop_probe::Roles]{};
+#endif
 
 Sys open_monitor() {
   if (locals && loader::macos_profile() && !getenv("MINE_DISABLE_NECP_CLIENTS")) {
@@ -866,6 +873,14 @@ Sys monitor_action(int fd, uint64_t op, uint8_t* id, size_t id_size, uint8_t* bu
   if (op == 1 && size) {
     if (size > sizeof req.data) return Sys::fail(d::EINVAL_);
     if (copy_local(req.data, buf, size) != ssize_t(size)) return Sys::fail(d::EFAULT_);
+#if defined(MINE_DESKTOP_PROBE)
+    const auto role = desktop_probe::role(g_exe_path);
+    if (role >= desktop_probe::Safari && desktop_probe::delegated(req.data, size)) {
+      const auto n = delegated_adds[role].fetch_add(1, std::memory_order_relaxed) + 1;
+      if (desktop_probe::sample(n))
+        ILOG(kLoad, "macOS compat delegated role=%u count=%u", unsigned(role), n);
+    }
+#endif
   }
 
   // Probing may call getifaddrs. Never hold the shared lock while probing
@@ -1361,7 +1376,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
     case B_necp_open: *out = open_monitor(); return true;
-    case B_necp_client_action: *out = necp_action(a); return true;
+    case B_necp_client_action:
+      *out = necp_action(a);
+#if defined(MINE_DESKTOP_PROBE)
+      desktop_network.record(desktop_probe::role(g_exe_path), a[1], out->err);
+#endif
+      return true;
     default: return false;
   }
 }

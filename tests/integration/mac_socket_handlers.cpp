@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <sys/wait.h>
 #include "guest_context.h"
+#define MINE_DESKTOP_PROBE 1
 #include "bsd_net.cpp"
 #if defined(__x86_64__)
 #undef mcontext_t
@@ -521,6 +522,38 @@ int main() {
     assert(net_call(op, a, &result));
     return result;
   };
+  {
+    using namespace desktop_probe;
+    static_assert(role("/System/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/"
+                       "Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/"
+                       "com.apple.WebKit.Networking") == Networking);
+    static_assert(role("/Users/test/Safari.app/Contents/MacOS/Safari") == Other);
+    static_assert(role(system_jobs::account_app) == Other);
+    static_assert(sample(1) && sample(4) && !sample(5) && sample(8));
+    strcpy(g_exe_path, "/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari");
+    const uint8_t params[] = {250, 4,0,0,0, 0,0,0,0, 210, 8,0,0,0, 1,0,0,0,0,0,0,0};
+    for (size_t n = 0; n < sizeof params; ++n) assert(!delegated(params, n));
+    assert(delegated(params, sizeof params));
+    memcpy(gp<void>(name), params, sizeof params);
+    const auto offer = call(B_necp_open, {}), claim = call(B_necp_open, {});
+    assert(!offer.err && !claim.err && monitors.get(offer.v0) && monitors.get(claim.v0));
+    assert(!call(B_necp_client_action, {offer.v0, 1, value, 16, name, sizeof params}).err);
+    assert(delegated_adds[Safari] == 1 && desktop_network.counts[Safari][0][0] == 1);
+    // Observation must not transfer ownership or synthesize a successful claim.
+    assert(call(B_necp_client_action, {claim.v0, 19, value, 16}).err == darwin::err(ENOTSUP));
+    assert(actions[6] == 19 && desktop_network.counts[Safari][6][1] == 1);
+    assert(!desktop_network.counts[Safari][6][0]);
+    assert(!call(B_necp_client_action, {offer.v0, 3, value, 16, name, sizeof params}).err);
+    assert(!memcmp(gp<void>(name), params, sizeof params));
+    assert(call(B_necp_client_action, {claim.v0, 3, value, 16, name, sizeof params}).err ==
+           darwin::ENOENT_);
+    assert(call(B_necp_client_action, {offer.v0, 1, value, 16, bad, sizeof params}).err ==
+           darwin::EFAULT_);
+    assert(delegated_adds[Safari] == 1 && desktop_network.counts[Safari][0][1] == 1);
+    assert(!net_close_fd(offer.v0) && !net_close_fd(claim.v0));
+    g_exe_path[0] = 0;
+    puts("PASS NECP staged delegation, failed CLAIM, copy fault and unchanged client ownership");
+  }
   ProxyRetries retries;
   for (unsigned i = 0; i < 16; ++i) assert(!retries.defer(1 + i));
   assert(!retries.defer(1 + ProxyRetries::window));

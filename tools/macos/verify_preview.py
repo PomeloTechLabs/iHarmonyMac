@@ -214,7 +214,13 @@ def check_permissions(module, bundle):
             f"permissions missing={sorted(expected - actual)} unexpected={sorted(actual - expected)}")
 
 
-def audit_hap(z, store, upgrade_from=(), *, x90_trial=False):
+def check_desktop_probe(host, runtime, expected):
+    markers = (b"macOS compat lookup role=", b"macOS compat delegated role=", b"macOS compat necp role=")
+    require(all((marker in lib) == expected for marker in markers for lib in (host, runtime)),
+            "missing or mixed desktop probe" if expected else "unexpected desktop probe in normal package")
+
+
+def audit_hap(z, store, upgrade_from=(), *, x90_trial=False, desktop_probe=False):
     names = audit_zip(z)
     manifest = json.loads(z.read("module.json"))
     app = manifest["app"]
@@ -278,6 +284,7 @@ def audit_hap(z, store, upgrade_from=(), *, x90_trial=False):
             "stale desktop helper: rebuild with build_backdrop.sh")
     require(b"MinePrepareDesktopIPSW\0" in z.read(prefix + "libmine_restore.so"), "import entry")
     runtime = z.read(prefix + "libiharmony_runtime.so")
+    check_desktop_probe(host, runtime, desktop_probe)
     if code >= 114:
         for binary in (host, runtime):
             require(b"macOS resident samples fresh=" in binary and b"macOS fault site pid=" in binary,
@@ -371,7 +378,7 @@ def audit_hap(z, store, upgrade_from=(), *, x90_trial=False):
     return {"name": app["versionName"], "code": app["versionCode"]}
 
 
-def audit(path, upgrade_from=(), *, x90_trial=False):
+def audit(path, upgrade_from=(), *, x90_trial=False, desktop_probe=False):
     require(not x90_trial or path.suffix == ".hap", "X90 trial requires a debug HAP")
     with ZipFile(path) as z:
         if path.suffix == ".app":
@@ -379,12 +386,13 @@ def audit(path, upgrade_from=(), *, x90_trial=False):
             require(names == {"entry-default.hap", "pack.info", "pac.json"}, "unexpected APP contents")
             version = audit_unsigned_preview(z)
             with ZipFile(io.BytesIO(z.read("entry-default.hap"))) as module:
-                require(audit_hap(module, True, upgrade_from) == version, "APP and entry version mismatch")
+                require(audit_hap(module, True, upgrade_from, desktop_probe=desktop_probe) == version,
+                        "APP and entry version mismatch")
         else:
             # The release APP's only module may also be sent to a HAP signer.
             app_info = json.loads(z.read("module.json"))["app"]
             store = app_info["buildMode"] == "release" and not bool(app_info.get("debug"))
-            audit_hap(z, store, upgrade_from, x90_trial=x90_trial)
+            audit_hap(z, store, upgrade_from, x90_trial=x90_trial, desktop_probe=desktop_probe)
     print(hashlib.sha256(path.read_bytes()).hexdigest(), path.name)
 
 
@@ -393,6 +401,8 @@ if __name__ == "__main__":
     parser.add_argument("packages", nargs="+", type=Path)
     parser.add_argument("--x90-trial", action="store_true",
                         help="require a first-run debug HAP with the X90 graphics probe")
+    parser.add_argument("--desktop-probe", action="store_true",
+                        help="require the local Settings and WebKit diagnostic build")
     parser.add_argument("--upgrade-from", type=Path, action="append", default=[],
                         help="check the candidate against a previous preview HAP or APP")
     parser.add_argument("--compare-isolated", type=Path,
@@ -401,6 +411,6 @@ if __name__ == "__main__":
     if args.compare_isolated and (len(args.packages) != 1 or args.packages[0].suffix != ".hap"):
         parser.error("--compare-isolated requires a single release HAP")
     for package in args.packages:
-        audit(package, args.upgrade_from, x90_trial=args.x90_trial)
+        audit(package, args.upgrade_from, x90_trial=args.x90_trial, desktop_probe=args.desktop_probe)
         if args.compare_isolated:
             compare_isolated(package, args.compare_isolated)

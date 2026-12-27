@@ -18,6 +18,9 @@
 #include "mac_drag.h"
 #include "mac_ready_hooks.h"
 #include "mac_fileport.h"
+#if defined(MINE_DESKTOP_PROBE)
+#include "mac_desktop_probe.h"
+#endif
 #if defined(MINE_ACCOUNT_WAITS)
 #include "host_memory.h"
 #include "mac_account_wait.h"
@@ -1888,6 +1891,69 @@ uint32_t ready_port(uint32_t name, bool* bad) {
   return g->ports[e->port].head ? e->port : 0;
 }
 
+#if defined(MINE_DESKTOP_PROBE)
+// Process local, under the existing IPC lock. Never change a message,
+// create a right or allow an observation to affect service admission.
+struct DesktopLookups {
+  struct Ticket {
+    uint64_t owner;
+    uint32_t port, incarnation, epoch, sequence;
+    desktop_probe::Role role;
+    unsigned service;
+  } pending[32]{};
+  enum Stage : unsigned { Request, WithPort, WithoutPort, OtherReply };
+  unsigned counts[desktop_probe::Roles][std::size(desktop_probe::services)][4]{};
+  void record(desktop_probe::Role role, unsigned service, Stage stage) {
+    const unsigned n = ++counts[role][service][stage];
+    if (desktop_probe::sample(n))
+      ILOG(kLoad, "macOS compat lookup role=%u service=%u stage=%u count=%u",
+           unsigned(role), service, unsigned(stage), n);
+  }
+  void request(uint32_t destination, const Msg& m) {
+    const int peer = g->ports[destination].recv_task;
+    if (peer < 0 || g->tasks[peer].pid != 1) return;
+    const auto role = desktop_probe::role(g_exe_path);
+    if (!role) return;
+    const auto service = desktop_probe::endpoint(m.body, m.body_len);
+    if (service) record(role, service, Request);
+    auto remember = [&](uint32_t id, uint32_t incarnation, unsigned right) {
+      if (right != R_SEND_ONCE || !id || id >= kMaxPorts) return false;
+      const auto& p = g->ports[id];
+      if (p.recv_task != g_task || p.head || p.incarnation != incarnation) return false;
+      auto& slot = pending[id % std::size(pending)];
+      const auto owner = g->tasks[g_task].identity;
+      const bool ambiguous = slot.port == id && slot.owner == owner &&
+          slot.incarnation == incarnation && slot.epoch == p.receiver_epoch && slot.sequence == p.seqno;
+      slot = {owner, id, incarnation, p.receiver_epoch, p.seqno, role, ambiguous ? 0u : service};
+      return true;
+    };
+    if (remember(m.reply_port, m.reply_incarnation, m.reply_right)) return;
+    for (unsigned i = 0; i < m.ndesc && i < 8; ++i) {
+      const auto& d = m.descs[i];
+      if ((d.type == 0 || d.type == 4) && remember(d.port, d.incarnation, d.right)) return;
+    }
+  }
+  void delivery(uint32_t id, const Port& p, const Msg& m) {
+    auto& slot = pending[id % std::size(pending)];
+    if (slot.port != id) return;
+    slot.port = 0;
+    if (!slot.service || m.sender_pid != 1 || slot.owner != g->tasks[g_task].identity ||
+        slot.incarnation != p.incarnation || slot.epoch != p.receiver_epoch ||
+        slot.sequence != p.seqno || slot.role != desktop_probe::role(g_exe_path)) return;
+    auto stage = m.ndesc || m.reply_port ? OtherReply : WithoutPort;
+    if (m.ndesc == 1) {
+      const auto& d = m.descs[0];
+      if ((d.type == 0 || d.type == 4) && d.right == R_SEND && d.port && d.port < kMaxPorts) {
+        const auto& service = g->ports[d.port];
+        if (service.used && service.alive && service.incarnation == d.incarnation) stage = WithPort;
+      }
+    }
+    record(slot.role, slot.service, stage);
+  }
+};
+static DesktopLookups desktop_lookups;
+#endif
+
 #if defined(__OHOS__)
 // A virtual desktop has no guest Bluetooth controller. Keep the real
 // launchd lookup and reply, but pace the route provider's repeated misses
@@ -2228,6 +2294,9 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           destroy_msg(m);
           return MACH_RCV_TOO_LARGE;
         }
+#if defined(MINE_DESKTOP_PROBE)
+        desktop_lookups.delivery(id, p, *m);
+#endif
 #if defined(__OHOS__)
         if (m->sender_pid==1 && m->ndesc==1) {
           const auto hit=pane_lookup.consume(g->tasks[g_task].identity,id,p.receiver_epoch,p.seqno);
@@ -4657,6 +4726,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
 #endif
 #if defined(MINE_ACCOUNT_WAITS)
             account_request(dest_id,*m);
+#endif
+#if defined(MINE_DESKTOP_PROBE)
+            desktop_lookups.request(dest_id, *m);
 #endif
             enqueue(dest_id, m);
           } else {

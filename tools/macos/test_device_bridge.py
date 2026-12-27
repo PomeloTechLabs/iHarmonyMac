@@ -2,10 +2,23 @@
 import hashlib
 import unittest
 
-from verify_preview import check_device_bridge, check_helper_upgrade, HELPERS
+from verify_preview import check_desktop_probe, check_device_bridge, check_helper_upgrade, HELPERS
 
 
 class DeviceBridge(unittest.TestCase):
+    def test_desktop_probe_isolation(self):
+        trial = b"macOS compat lookup role= macOS compat necp role= macOS compat delegated role="
+        check_desktop_probe(b"", b"", False)
+        check_desktop_probe(trial, trial, True)
+        for expected in (False, True):
+            for pair in ((trial, b""), (b"", trial), (trial[:30], trial[:30])):
+                with self.subTest(pair=pair, expected=expected), self.assertRaises(ValueError):
+                    check_desktop_probe(*pair, expected)
+        with self.assertRaises(ValueError):
+            check_desktop_probe(trial, trial, False)
+        with self.assertRaises(ValueError):
+            check_desktop_probe(b"", b"", True)
+
     def test_mixed_build(self):
         host = b"reportHostDevices mine_devices"
         runtime = b"mine_devices AppleSmartBattery"
