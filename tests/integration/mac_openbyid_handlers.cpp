@@ -10,6 +10,23 @@
 #endif
 
 namespace idroid {
+// The file tests use real path resolution, open, stat and exec cleanup.
+// Unrelated device and PTY handlers should never run in this fixture.
+char g_exe_path[1024]{};
+int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) { std::abort(); }
+namespace iokit { bool disk_node(const char*, bool*, uint32_t*) { std::abort(); } }
+namespace setup_disk {
+bool enabled() { return false; }
+int open_image(int) { std::abort(); }
+}
+namespace proc {
+int32_t self_pid() { return 401; }
+int signal_terminal_job(int32_t, int32_t, uint64_t, int) { std::abort(); }
+}
+namespace kevent { int duplicate_fd(int, int, int) { std::abort(); } }
+namespace fsevents { int open_device() { std::abort(); } }
+namespace audit_device { int open_device(int) { std::abort(); } }
+namespace hostlink { int audio_open(bool) { std::abort(); } }
 namespace loader { bool macos_profile() { return true; } }
 namespace vm { uint64_t g_heap_start, g_heap_end; }
 namespace proc { Cred& cred() { static Cred current{}; return current; } }
@@ -62,7 +79,22 @@ int main() {
   assert(!opened.err);
   char content[7];
   assert(read(opened.v0,content,7)==7 && !memcmp(content,"read me",7));
+  a[2]=darwin::O_CLOEXEC_;
+  const auto transient=open_by_id(a);
+  assert(!transient.err && transient.v0!=opened.v0);
+  assert(macpipe::on_exec()==1 && fcntl(transient.v0,F_GETFD)<0 && errno==EBADF);
+  assert(fcntl(opened.v0,F_GETFD)==0);
+  a[2]=0;
   close(opened.v0);
+  strcpy(gp<char>(base+24),"/Users/mine-test/test.txt");
+  for (int i=0;i<256;++i) {
+    const auto request=do_open(darwin::AT_FDCWD_,base+24,darwin::O_CLOEXEC_,0);
+    const auto ordinary=do_open(darwin::AT_FDCWD_,base+24,0,0);
+    assert(!request.err && !ordinary.err && request.v0!=ordinary.v0);
+    assert(macpipe::on_exec()==1 && fcntl(request.v0,F_GETFD)<0 && errno==EBADF);
+    assert(!fcntl(ordinary.v0,F_GETFD) && !close(ordinary.v0));
+  }
+  puts("256 paired Darwin open and exec cleanup cycles passed");
   fs::rename(doc,data/"Users/mine-test/renamed.txt");
   std::ofstream(doc) << "new document";
   assert(open_by_id(a).err==darwin::ENOENT_);

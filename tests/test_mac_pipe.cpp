@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -50,7 +51,54 @@ static void check_last_writer(bool socket) {
   assert(count==2 && eof);
 }
 
+static void check_regular_files() {
+  using namespace idroid::macpipe;
+  char path[]="/tmp/hsm-exec-XXXXXX";
+  const int marked=mkstemp(path);
+  assert(marked>=0 && set_flags(marked,FD_CLOEXEC)==0);
+  const int inherited=remember(fcntl(marked,F_DUPFD_CLOEXEC,64));
+  const int reserved=remember(fcntl(marked,F_DUPFD_CLOEXEC,64));
+  const int private_fd=open(path,O_RDONLY|O_CLOEXEC);
+  const int cleared=remember(open(path,O_RDONLY|O_CLOEXEC));
+  assert(reserved>inherited && inherited>=64 && private_fd>=0 && cleared>=0);
+  assert(!unlink(path));
+  const int alias=remember(fcntl(marked,F_DUPFD_CLOEXEC,128));
+  assert(alias>=128);
+  static int keep;
+  keep=reserved;
+  const auto child=fork();
+  assert(child>=0);
+  if (!child) {
+    assert(inherit(inherited)==0 && set_flags(cleared,0)==0);
+    int sockets=-1;
+    errno=EBUSY;
+    assert(on_exec([](int fd){return fd==keep;}, &sockets)==2 && !sockets && errno==EBUSY);
+    assert(fcntl(marked,F_GETFD)<0 && errno==EBADF);
+    assert(fcntl(alias,F_GETFD)<0 && errno==EBADF);
+    assert(fcntl(reserved,F_GETFD)==FD_CLOEXEC && fcntl(private_fd,F_GETFD)==FD_CLOEXEC);
+    assert(!fcntl(inherited,F_GETFD) && !fcntl(cleared,F_GETFD) && !on_exec());
+    _exit(0);
+  }
+  int status;
+  assert(waitpid(child,&status,0)==child && status==0);
+  assert(fcntl(marked,F_GETFD)==FD_CLOEXEC && fcntl(inherited,F_GETFD)==FD_CLOEXEC);
+  assert(on_exec()==5 && fcntl(private_fd,F_GETFD)==FD_CLOEXEC);
+  close(private_fd);
+
+  char other[]="/tmp/hsm-reuse-XXXXXX";
+  int stale=remember(mkstemp(other));
+  assert(stale>=0 && !unlink(other));
+  const int replacement=open("/dev/null",O_RDONLY);
+  assert(replacement>=0 && dup2(replacement,stale)==stale);
+  assert(fcntl(stale,F_SETFD,FD_CLOEXEC)==0 && !on_exec());
+  assert(fcntl(stale,F_GETFD)==FD_CLOEXEC);
+  close(stale);
+  close(replacement);
+  puts("guest regular files: fork, explicit inheritance, aliases and private descriptors passed");
+}
+
 int main() {
+  check_regular_files();
   check_last_writer(false);
   check_last_writer(true);
   using namespace idroid::macpipe;

@@ -508,6 +508,23 @@ int main() {
   LocalNames registry{};
   locals = &registry;
 
+  // A host reopen can reuse the number, device and inode of a guest
+  // file. Closing or replacing the guest slot must retire its mark.
+  {
+    const auto file = root / "exec-identity";
+    int guest = macpipe::remember(open(file.c_str(), O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, 0600));
+    assert(guest >= 0 && !net_close_fd(guest));
+    int host_fd = open(file.c_str(), O_RDONLY|O_CLOEXEC);
+    assert(host_fd == guest && !macpipe::on_exec() && fcntl(host_fd, F_GETFD) == FD_CLOEXEC);
+    guest = macpipe::remember(open(file.c_str(), O_RDONLY|O_CLOEXEC));
+    assert(guest >= 0 && net_duplicate_fd(host_fd, guest, -1) == guest);
+    assert(!fcntl(guest, F_SETFD, FD_CLOEXEC));
+    assert(!macpipe::on_exec() && fcntl(guest, F_GETFD) == FD_CLOEXEC);
+    assert(!macpipe::set_flags(guest, FD_CLOEXEC));
+    assert(net_duplicate_fd(-1, guest, -1) < 0 && macpipe::on_exec() == 1);
+    assert(fcntl(host_fd, F_GETFD) == FD_CLOEXEC && !close(host_fd));
+  }
+
   auto base = reinterpret_cast<uint64_t>(mmap(reinterpret_cast<void*>(vm::kGuestLo),
       8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   assert(vm::range_in_guest(base, 8192));

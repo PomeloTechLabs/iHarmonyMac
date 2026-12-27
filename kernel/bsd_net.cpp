@@ -1157,6 +1157,9 @@ void net_exec() {
 }
 
 int net_close_fd(int fd) {
+  // Forget before close can release the slot, even if the same inode is
+  // reopened by a host subsystem immediately afterwards.
+  macpipe::forget(fd);
   set_inert_ctl(fd, false);
   if (!monitors.get(fd) && !link_events.live.load()) return close(fd);
   Hold guard(monitor_gate);
@@ -1181,7 +1184,10 @@ int net_duplicate_fd(int from, int arg, int command) {
     return -1;
   }
   if (fd >= 0 && fd != from && events) link_events.replace(fd, from);
-  if (fd >= 0 && fd != from && command < 0) set_inert_ctl(fd, false);
+  if (fd >= 0 && fd != from && command < 0) {
+    macpipe::forget(fd);  // a successful dup2 replaces the target and clears CLOEXEC
+    set_inert_ctl(fd, false);
+  }
   return fd;
 }
 

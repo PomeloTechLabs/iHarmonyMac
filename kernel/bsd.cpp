@@ -241,6 +241,7 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out, struct stat*
       path::link_stat(fd, &st);
     },
     [](const char* physical, uint64_t* ino) { return volume_dev(physical, 0, ino); });
+  if (fd >= 0 && (flags & d::O_CLOEXEC_)) macpipe::remember(fd);
   return fd < 0 ? Sys::fail(d::err(-fd)) : Sys::ok(fd);
 }
 
@@ -332,6 +333,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return Sys::fail(d::EROFS_);
   }
   int fd = system_jobs::open_file(host_path, lflags, narrow ? (want | 0600) : want);
+  if (fd >= 0 && (lflags & O_CLOEXEC) && loader::macos_profile()) macpipe::remember(fd);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
@@ -2027,7 +2029,7 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
         case 0x20006601u:  // FIOCLEX
           return host(macpipe::set_flags(static_cast<int>(a[0]), FD_CLOEXEC));
         case 0x20006602u:  // FIONCLEX
-          return host(fcntl(static_cast<int>(a[0]), F_SETFD, 0));
+          return host(macpipe::set_flags(static_cast<int>(a[0]), 0));
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
           return net_event_id(int(a[0]), a[2]);
       }
