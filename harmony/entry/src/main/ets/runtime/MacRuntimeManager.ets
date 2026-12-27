@@ -513,6 +513,10 @@ export class MacRuntimeManager {
     let chip: string = '';
     try { chip = deviceInfo.chipType ?? ''; } catch (_) {}
     const status: number = start(desktopFiles(context), mode, context.resourceDir, chip, compatibility);
+    if (status === 0 && showPanel) {
+      // A late APP_KILLED notification must not reappear after this session.
+      AppStorage.setOrCreate('macPreviousOom', 'consumed');
+    }
     MacJournal.event('launch status', [status]);
     hilog.info(0x1200, 'IHarmony', 'MacRuntimeManager launch mode=%{public}s status=%{public}d', mode, status);
     if (status === 0 && showPanel && openSessionView) {

@@ -254,9 +254,12 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   poll();
   assert(read(alias,&l,sizeof l) == sizeof l && l.header.code == 12);
   assert(read(radio,&p,sizeof p) == sizeof p && p.header.code == 1);
+  for (unsigned i = 0; i < 16; ++i) assert(!proxy_retries.defer(i+1));
+  assert(proxy_retries.defer(17));
   auto child = fork_with_monitors(fork);
   assert(child >= 0);
   if (!child) {
+    assert(!proxy_retries.attempts && !proxy_retries.retry_at);
     assert(!link_events.live.load() && fcntl(writer,F_GETFD) < 0 && errno == EBADF);
     assert(macpipe::on_exec() == 2 && fcntl(radio,F_GETFD) < 0 && errno == EBADF);
     assert(fcntl(alias,F_GETFD) < 0 && errno == EBADF);
@@ -264,6 +267,7 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   }
   int status;
   assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  assert(proxy_retries.defer(18));
   assert(net_duplicate_fd(radio, alias, -1)==alias);
   assert(fcntl(writer,F_GETFD) < 0 && errno == EBADF);
   assert(!net_close_fd(alias));
@@ -517,6 +521,83 @@ int main() {
     assert(net_call(op, a, &result));
     return result;
   };
+  ProxyRetries retries;
+  for (unsigned i = 0; i < 16; ++i) assert(!retries.defer(1 + i));
+  assert(!retries.defer(1 + ProxyRetries::window));
+  for (unsigned i = 1; i < 16; ++i) assert(!retries.defer(1 + ProxyRetries::window + i));
+  const auto trip = 2 * ProxyRetries::window;
+  assert(retries.defer(trip) && !retries.defer(0));
+  assert(retries.defer(trip + ProxyRetries::cooldown - 1));
+  assert(!retries.defer(trip + ProxyRetries::cooldown));
+
+  // Dispatch Darwin connectx with real loopback UDP sockets. No packets
+  // are sent, and rejected calls must not bind or update either output.
+  auto datagram = [&](const char* program, bool v6, unsigned port, bool fallback) {
+    strcpy(g_exe_path, program);
+    const auto fd = call(B_socket, {v6 ? 30u : 2u, SOCK_DGRAM, 0});
+    assert(!fd.err);
+    const uint32_t size = v6 ? 28 : 16;
+    auto dst = gp<uint8_t>(name);
+    memset(dst, 0, size);
+    dst[0] = size;
+    dst[1] = v6 ? 30 : 2;
+    dst[2] = port >> 8;
+    dst[3] = port;
+    if (v6) dst[23] = 1;
+    else { dst[4] = 127; dst[7] = 1; }
+    uint64_t endpoints[] = {0, 0, 0, name, size};
+    memcpy(gp<void>(base), endpoints, sizeof endpoints);
+    *gp<size_t>(value) = 77;
+    *gp<uint32_t>(len) = 99;
+    auto result = call(B_connectx, {fd.v0, base, 0, 0, 0, 0, value, len});
+    assert(result.err == (fallback ? darwin::err(ENETUNREACH) : 0));
+    assert(*gp<size_t>(value) == (fallback ? 77u : 0u));
+    assert(*gp<uint32_t>(len) == (fallback ? 99u : 1u));
+    sockaddr_storage peer{};
+    socklen_t length = sizeof peer;
+    int rc = getpeername(fd.v0, reinterpret_cast<sockaddr*>(&peer), &length);
+    if (fallback) assert(rc == -1 && errno == ENOTCONN);
+    else assert(!rc && peer.ss_family == (v6 ? AF_INET6 : AF_INET));
+    assert(!net_close_fd(fd.v0));
+  };
+  constexpr char proxy[] = "/usr/libexec/networkserviceproxy";
+  constexpr char web[] = "/test/com.apple.WebKit.Networking";
+  assert(!setenv("MINE_DESKTOP_NET", "test", 1));
+  datagram(proxy, false, 443, false);
+  assert(proxy_retries.attempts == 1);
+  proxy_retries.attempts = 16;
+  proxy_retries.start = maclink::now_ns();
+  datagram(proxy, false, 443, true);
+  datagram(proxy, false, 444, false);
+  datagram("/test/networkserviceproxy", false, 443, false);
+  datagram(web, false, 443, true);
+  int six = socket(AF_INET6, SOCK_DGRAM, 0);
+  if (six >= 0) {
+    sockaddr_in6 loop{};
+    loop.sin6_family = AF_INET6;
+    loop.sin6_addr = in6addr_loopback;
+    if (!bind(six, reinterpret_cast<sockaddr*>(&loop), sizeof loop)) {
+      datagram(proxy, true, 443, true);
+      datagram(proxy, true, 444, false);
+      datagram(web, true, 443, false);
+    }
+    close(six);
+  }
+  strcpy(g_exe_path, proxy);
+  sockaddr_storage remote{};
+  auto& v4 = reinterpret_cast<sockaddr_in&>(remote);
+  v4.sin_family = AF_INET;
+  v4.sin_port = htons(443);
+  const int stream = socket(AF_INET, SOCK_STREAM, 0);
+  assert(stream >= 0 && !defer_quic(stream, remote));
+  close(stream);
+  unsetenv("MINE_DESKTOP_NET");
+  datagram(proxy, false, 443, false);
+  assert(proxy_retries.retry_at);
+  net_exec();
+  assert(!proxy_retries.attempts && !proxy_retries.retry_at);
+  g_exe_path[0] = 0;
+
   auto address = [&](const std::string& text) -> uint64_t {
     assert(text.size() <= 104);
     auto p = gp<uint8_t>(base);

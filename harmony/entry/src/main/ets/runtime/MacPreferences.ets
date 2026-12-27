@@ -18,6 +18,7 @@ const KEY_LAUNCH: string = 'launch_preferences_v1';
 const KEY_CONTROLS: string = 'session_controls_v1';
 const KEY_INPUT_PROFILE: string = 'input_profile_v1';
 const KEY_SHARED_FOLDERS: string = 'shared_folders_v1';
+const KEY_HOST_START: string = 'last_host_start_v1';
 
 export class MacPreferences {
   private static store(context: common.UIAbilityContext): preferences.Preferences | null {
@@ -25,6 +26,21 @@ export class MacPreferences {
       return preferences.getPreferencesSync(context, { name: STORE_NAME });
     } catch (_) {
       return null;
+    }
+  }
+
+  // One local PID and start time, overwritten on each cold start. A delayed
+  // system event alone cannot identify the immediately preceding host.
+  static replaceHostStart(context: common.UIAbilityContext, pid: number, now: number): string {
+    try {
+      const pref = MacPreferences.store(context);
+      if (!pref) { return ''; }
+      const previous = pref.getSync(KEY_HOST_START, '');
+      pref.putSync(KEY_HOST_START, String(pid) + '/' + String(now));
+      pref.flush().catch(() => {});
+      return typeof previous === 'string' ? previous : '';
+    } catch (_) {
+      return '';
     }
   }
 

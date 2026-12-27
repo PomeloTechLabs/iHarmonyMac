@@ -8,6 +8,7 @@ import { sessionBrightness } from '../runtime/SessionBrightness';
 import { isPanelMode, MacRuntimeManager } from '../runtime/MacRuntimeManager';
 import { reportMemoryLevel } from 'libiharmony.so';
 import { MacJournal } from '../runtime/MacJournal';
+import { MacPreferences } from '../runtime/MacPreferences';
 
 // System events can be delivered on a later launch. Keep their original
 // time and PID separate from the emitting host, and never log raw payloads.
@@ -60,6 +61,17 @@ function numericField(value?: string | number): number {
   return Number.isSafeInteger(n) && n >= 0 ? n : -1;
 }
 
+function matchesHostOom(previous: string, opened: number, eventPid: number, time: number,
+  category: string): boolean {
+  if (category !== 'OomKiller' || !Number.isSafeInteger(eventPid) || eventPid <= 0 ||
+    !Number.isSafeInteger(time) || time >= opened || !/^[1-9][0-9]*\/[1-9][0-9]*$/.test(previous)) {
+    return false;
+  }
+  const parts = previous.split('/');
+  const started = Number(parts[1]);
+  return Number(parts[0]) === eventPid && Number.isSafeInteger(started) && started <= time;
+}
+
 function crashComponent(file: string): string {
   const name = file.substring(file.lastIndexOf('/') + 1);
   switch (name) {
@@ -102,6 +114,15 @@ function journalCrashFrames(fields: HostEventFields): void {
 export default class EntryAbility extends UIAbility {
   private bootRequested: boolean = false;
   private hostWatcher?: hiAppEvent.Watcher;
+  private previousHost: string = '';
+  private openedAt: number = 0;
+
+  private checkLastExit(pid: number, time: number, category: string): void {
+    if (AppStorage.get<string>('macPreviousOom') === 'waiting' &&
+      matchesHostOom(this.previousHost, this.openedAt, pid, time, category)) {
+      AppStorage.setOrCreate('macPreviousOom', 'confirmed');
+    }
+  }
 
   private watchHost(): void {
     const watcher: hiAppEvent.Watcher = {
@@ -117,6 +138,9 @@ export default class EntryAbility extends UIAbility {
             const exit = fields.last_exit_detail_info;
             const reason = exit?.kill_reason ?? fields.kill_reason ?? fields.reason;
             const category = typeof reason === 'string' ? eventCategory(reason) : 'other';
+            if (event.name === hiAppEvent.event.APP_KILLED) {
+              this.checkLastExit(numericField(exit?.pid ?? fields.pid), numericField(fields.time), category);
+            }
             MacJournal.event('host ' + event.name + ' ' + category + ' time pid reason rss pss',
               [numericField(fields.time), numericField(exit?.pid ?? fields.pid), numericField(reason),
                 numericField(exit?.rss ?? fields.rss), numericField(exit?.pss)]);
@@ -175,6 +199,10 @@ export default class EntryAbility extends UIAbility {
       hilog.info(0x1200, 'IHarmony', 'macOS host process limits unavailable');
     }
     MacRuntimeManager.initAppStorage();
+    this.openedAt = Date.now();
+    this.previousHost = MacPreferences.replaceHostStart(this.context, process.pid, this.openedAt);
+    AppStorage.setOrCreate('macPreviousOom', 'waiting');
+    if (detail) { this.checkLastExit(detail.pid, detail.timestamp, reported); }
     MacRuntimeManager.attachContext(this.context);
     this.handleWant(want);
     this.watchHost();

@@ -34,6 +34,7 @@ export struct MacLauncher {
   @StorageLink('macSessionMode') private sessionMode: string = '';
   @StorageLink('macGpuState') private gpuState: string = 'idle';
   @StorageLink('macGpuName') private gpuName: string = '';
+  @StorageLink('macPreviousOom') private previousOom: string = 'waiting';
 
   @State private page: number = 0; // 0=Workspace, 1=Images, 2=Shared, 3=Storage, 4=Processes, 5=Settings
   @State private sidebarExpanded: boolean = true;
@@ -408,6 +409,13 @@ export struct MacLauncher {
           }.width('100%')
         }
 
+        if (this.previousOom === 'confirmed' && !this.sessionRunning && !this.importState.active &&
+          this.env.fullImportReady) {
+          Text('上次运行时，鸿蒙因内存紧张关闭了旧柚果易通。建议先退出不用的应用，再启动桌面。')
+            .id('mac-previous-oom').fontSize(13).lineHeight(19).fontColor($r('app.color.mac_text'))
+            .width('100%')
+        }
+
         // Primary Action Buttons
         Flex({ wrap: FlexWrap.Wrap }) {
           Button(this.sessionRunning ? '返回 macOS 桌面' :
@@ -479,7 +487,7 @@ export struct MacLauncher {
             this.gpuName || '图形加速',
             this.gpuState === 'ready' ? '运行中' : '就绪',
             this.gpuState !== 'failed',
-            TECH_PREVIEW && this.env.localRestoreReady && !this.sessionRunning ?
+            TECH_PREVIEW && this.env.localRestoreReady && !this.sessionRunning && this.previousOom !== 'confirmed' ?
               '遇到黑屏或闪退，可完全退出后选「兼容启动」' : 'Metal 与 Vulkan'
           )
         }

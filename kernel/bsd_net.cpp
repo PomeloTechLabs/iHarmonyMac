@@ -59,6 +59,32 @@ constexpr int kIpOutIf = 0x25e0;
 Lock monitor_gate;
 mac_wifi::LinkEvents link_events;
 
+// Without NECP flow registrations, networkserviceproxy can repeatedly
+// migrate QUIC paths (over 20 connectx calls per four seconds on 26B131).
+// A single-family failure just moves the loop to the other family. Allow
+// ordinary bursts, then let the service try its other transports. No
+// destination, descriptor or client state is retained. Under monitor_gate.
+struct ProxyRetries {
+  static constexpr uint64_t window = 4000000000ULL, cooldown = 30000000000ULL;
+  uint64_t start = 0, retry_at = 0;
+  unsigned attempts = 0;
+
+  bool defer(uint64_t now) {
+    if (!now) return false;
+    if (now < retry_at) return true;
+    if (!attempts || now - start >= window) {
+      start = now;
+      attempts = 0;
+    }
+    if (attempts < 16) {
+      ++attempts;
+      return false;
+    }
+    retry_at = now + cooldown;
+    return true;
+  }
+} proxy_retries;
+
 // Tracks inert PF_SYSTEM control socketpairs so blocking sends cannot hang if their
 // unread peer buffer fills.
 constexpr int kInertBits = 1024;
@@ -560,6 +586,25 @@ Sys connect_socket(int fd, Address& dst) {
     kevent::socket_connecting(fd);
   }
   return result;
+}
+
+bool defer_quic(int fd, const sockaddr_storage& dst) {
+  const bool ipv4 = dst.ss_family == AF_INET;
+  if (ipv4) {
+    if (reinterpret_cast<const sockaddr_in&>(dst).sin_port != htons(443)) return false;
+  } else if (dst.ss_family != AF_INET6 ||
+             reinterpret_cast<const sockaddr_in6&>(dst).sin6_port != htons(443)) return false;
+  const std::string_view program(g_exe_path);
+  // Retain WebKit's existing IPv4 fallback from the first request.
+  const bool webkit = ipv4 && program.ends_with("/com.apple.WebKit.Networking");
+  if (!webkit && (program != "/usr/libexec/networkserviceproxy" ||
+                  !loader::macos_profile() || !getenv("MINE_DESKTOP_NET"))) return false;
+  int type;
+  socklen_t length = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) || type != SOCK_DGRAM) return false;
+  if (webkit) return true;
+  Hold guard(monitor_gate);
+  return proxy_retries.defer(maclink::now_ns());
 }
 
 Sys socket_option(int fd, const uint64_t* a, bool get) {
@@ -1082,6 +1127,7 @@ pid_t fork_with_monitors(pid_t (*run)()) {
     if (!pid) {
       monitors.reset(false);
       link_events.reset();
+      proxy_retries = {};
     }
   }
   errno = saved;
@@ -1092,6 +1138,7 @@ void net_exec() {
   Hold guard(monitor_gate);
   monitors.reset(true);
   link_events.reset();
+  proxy_retries = {};
 }
 
 int net_close_fd(int fd) {
@@ -1228,16 +1275,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[5] || (ep.srcif && ep.srcif != (loader::macos_profile() ? ipv4_route().index : kLegacyIndex))) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(fd, ep.dst, ep.dst_len);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
-        int type;
-        socklen_t length = sizeof type;
-        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
-          e = d::err(ENETUNREACH);
-      }
+      if (!e && defer_quic(fd, dst.storage)) e = d::err(ENETUNREACH);
       if (!e && ep.src) {
         e = src.read(fd, ep.src, ep.src_len, true);
         if (!e && bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);

@@ -45,6 +45,60 @@ assert.equal(category('OomKiller'), 'OomKiller')
 assert.equal(category('MEMORY_PRESSURE'), 'Memory Pressure')
 assert.equal(category('APP_KILLED'), 'other')
 assert.equal(category('notOomKiller'), 'other')
+// Use real preference rotation and event delivery, including an OS kill
+// with zero memory fields and an event for an unrelated child.
+const prefsSource = readFileSync(new URL('../../harmony/entry/src/main/ets/runtime/MacPreferences.ets',
+  import.meta.url), 'utf8')
+const Prefs = new Function('preferences', 'TECH_PREVIEW', stripTypeScriptTypes(
+  prefsSource.slice(prefsSource.indexOf('const STORE_NAME:'), prefsSource.indexOf('  static loadLaunch('))
+    .replace('export class', 'class') + '}') + '\nreturn MacPreferences')({
+  getPreferencesSync: context => context
+}, true)
+let marker = ''
+const local = {
+  getSync: () => marker, putSync: (_, value) => { marker = value }, flush: async () => {}
+}
+assert.equal(Prefs.replaceHostStart(null, 1, 500), '')
+assert.equal(Prefs.replaceHostStart(local, 42, 1000), '')
+const previous = Prefs.replaceHostStart(local, 50, 2000)
+assert.equal(previous, '42/1000')
+assert.equal(marker, '50/2000')
+let oomState = 'waiting', watcher
+const hostEvents = {
+  domain: { OS: 'os' }, event: { APP_KILLED: 'killed', APP_CRASH: 'crash', APP_FREEZE: 'freeze' },
+  addWatcher: w => { watcher = w; return true }
+}
+const Ability = new Function('UIAbility', 'hiAppEvent', 'AppStorage', 'MacJournal', 'hilog',
+  stripTypeScriptTypes(ability.slice(ability.indexOf('interface CrashSignal'), ability.indexOf('  onCreate('))
+    .replace('export default class', 'class') + '}') + '\nreturn EntryAbility')(
+  class {}, hostEvents, {
+    get: key => { assert.equal(key, 'macPreviousOom'); return oomState },
+    setOrCreate: (key, value) => { assert.equal(key, 'macPreviousOom'); oomState = value }
+  }, { event() {}, flush() {} }, { info() {} })
+const hostAbility = new Ability()
+hostAbility.previousHost = previous
+hostAbility.openedAt = 2000
+hostAbility.watchHost()
+function deliver(time, pid, reason = 'OomKiller', name = 'killed') {
+  watcher.onReceive('os', [{ appEventInfos: [{ name, params: { time,
+    last_exit_detail_info: { pid, kill_reason: reason, rss: 0, pss: 0 } } }] }])
+}
+for (const args of [[999,42], [2000,42], [1500,11], [1500,50], [1500,0], [undefined,42],
+    [1500,42,'Memory Pressure'], [1500,42,'other'], [1500,42,'OomKiller','crash']]) {
+  deliver(...args)
+  assert.equal(oomState, 'waiting')
+}
+for (const bad of ['', '42', '42/-1', '42/abc', '42/1000/1', '42/3000']) {
+  hostAbility.previousHost = bad
+  deliver(1500,42)
+  assert.equal(oomState, 'waiting')
+}
+hostAbility.previousHost = previous
+deliver(1500,'42','OOM_KILLER')
+assert.equal(oomState, 'confirmed')
+oomState = 'consumed'
+deliver(1500,42)
+assert.equal(oomState, 'consumed')
 const crashEvents = []
 const crash = new Function('MacJournal', stripTypeScriptTypes(ability.slice(
   ability.indexOf('function numericField'), ability.indexOf('export default class'))) + '\nreturn journalCrashFrames')(

@@ -36,11 +36,13 @@ def read_footprint(shell, uid, group, selected):
         "anonKiB": sum(v[0] for v in samples.values()),
         "pageTablesKiB": sum(v[1] for v in samples.values()),
         "swapKiB": sum(v[2] for v in samples.values()),
+        "swappedTasks": sum(v[2] > 0 for v in samples.values()),
+        "trackedSwapKiB": {name: samples[pid][2] for name, pid in selected.items()},
         "trackedFootprintKiB": {name: sum(samples[pid]) for name, pid in selected.items()},
     }
 
 
-def snapshot(shell, required, footprint=False):
+def snapshot(shell, required, footprint=False, cpu=False):
     host = shell("pidof " + BUNDLE)
     if not host.isdecimal():
         raise ValueError("expected one HSM host")
@@ -66,7 +68,7 @@ def snapshot(shell, required, footprint=False):
 
     stats = read_footprint(shell, rows[host][0], group, selected) if footprint else {}
     # Field 22 distinguishes PID reuse even with an identical name.
-    starts = {}
+    starts, ticks, faults = {}, {}, {}
     for line in shell("cat " + " ".join(f"/proc/{p}/stat" for p in selected.values())).splitlines():
         pid, _, rest = line.partition(" (")
         comm, _, data = rest.rpartition(") ")
@@ -74,8 +76,24 @@ def snapshot(shell, required, footprint=False):
         if (pid in group and comm == group[pid] and len(fields) >= 20
                 and fields[0] not in ("Z", "X") and fields[19].isdecimal()):
             starts[pid] = fields[19]
+            # Fields 10 and 12, excluding child faults. A major fault
+            # can also correspond to a file read, not just swap-in.
+            if footprint and fields[7].isdecimal() and fields[9].isdecimal():
+                faults[pid] = (int(fields[7]), int(fields[9]))
+            # Fields 14 and 15 count all the threads in this process.
+            # Exclude children, which can themselves be tracked here.
+            if cpu and fields[11].isdecimal() and fields[12].isdecimal():
+                ticks[pid] = int(fields[11]) + int(fields[12])
     if starts.keys() != set(selected.values()):
         raise ValueError("could not confirm live process identities")
+    if footprint:
+        if faults.keys() != starts.keys():
+            raise ValueError("incomplete fault counters")
+        stats["faults"] = {name: faults[pid] for name, pid in selected.items()}
+    if cpu:
+        if ticks.keys() != starts.keys():
+            raise ValueError("incomplete CPU counters")
+        stats["cpuTicks"] = {name: ticks[pid] for name, pid in selected.items()}
     return {name: (pid, starts[pid]) for name, pid in selected.items()}, set(group), stats
 
 
@@ -99,8 +117,18 @@ def group_memory(dump, tracked, before, after):
     }
 
 
-def observe(shell, apps, seconds, interval, pss, footprint=False):
-    initial, before, stats = snapshot(shell, apps, footprint)
+def observe(shell, apps, seconds, interval, pss, footprint=False, cpu=False):
+    if cpu:
+        frequency = shell("getconf CLK_TCK")
+        if not frequency.isdecimal() or int(frequency) <= 0:
+            raise ValueError("could not read device clock tick rate")
+        hz = int(frequency)
+    initial, before, stats = snapshot(shell, apps, footprint, cpu)
+    if footprint:
+        last_faults = stats["faults"]
+        first_faults = {name: list(pair) for name, pair in last_faults.items()}
+    if cpu:
+        baseline = previous = stats["cpuTicks"]
     start = time.monotonic()
     if pss:
         dump = shell("hidumper --mem | grep -F " + BUNDLE)
@@ -117,11 +145,31 @@ def observe(shell, apps, seconds, interval, pss, footprint=False):
             changed = [name for name in initial if current[name] != initial[name]]
             raise ValueError("process restarted: " + ", ".join(changed))
         elapsed = time.monotonic() - start
+        if footprint:
+            faults = stats.pop("faults")
+            for index, key in enumerate(("trackedMinorFaults", "trackedMajorFaults")):
+                # On Pro S these counters sometimes fall for a live process.
+                # Invalidate only that series for the rest of this watch.
+                stats[key] = {}
+                for name, pair in faults.items():
+                    if pair[index] < last_faults[name][index]:
+                        first_faults[name][index] = None
+                    baseline_faults = first_faults[name][index]
+                    stats[key][name] = None if baseline_faults is None else pair[index] - baseline_faults
+            last_faults = faults
+        if cpu:
+            ticks = stats.pop("cpuTicks")
+            if any(ticks[name] < previous[name] for name in ticks):
+                raise ValueError("CPU counter moved backwards")
+            stats["trackedCpuSeconds"] = {
+                name: round((value - baseline[name]) / hz, 4) for name, value in ticks.items()
+            }
+            previous = ticks
         yield {"seconds": round(elapsed, 2), "tracked": len(current), "residentTasks": len(group), **stats}
         if elapsed >= seconds:
             return
         time.sleep(min(interval, seconds - elapsed))
-        current, group, stats = snapshot(shell, apps, footprint)
+        current, group, stats = snapshot(shell, apps, footprint, cpu)
 
 
 def main():
@@ -132,11 +180,15 @@ def main():
     mode.add_argument("--seconds", type=int, default=0, help="watch the same processes for this long")
     mode.add_argument("--pss", action="store_true", help="one group PSS reading, may take a minute")
     parser.add_argument("--footprint", action="store_true",
-                        help="sample group anonymous, page table and swap usage during the watch")
+                        help="sample group anonymous, page tables, swap and tracked process faults")
+    parser.add_argument("--cpu", action="store_true",
+                        help="include CPU seconds since the first reading for each tracked process")
     parser.add_argument("--interval", type=int, default=45)
     args = parser.parse_args()
     if args.pss and args.footprint:
         parser.error("use --footprint separately from --pss")
+    if args.pss and args.cpu:
+        parser.error("use --cpu separately from --pss")
     if not args.target.strip() or args.target.startswith("-") or args.seconds < 0 or args.interval < 1:
         parser.error("specify a target, nonnegative duration and positive interval")
     if any(not name.isascii() or not name.isprintable() or not name.strip() for name in args.app):
@@ -152,7 +204,7 @@ def main():
         return result.stdout.decode("utf-8", "replace").replace("\r", "").strip()
 
     try:
-        for row in observe(shell, args.app, args.seconds, args.interval, args.pss, args.footprint):
+        for row in observe(shell, args.app, args.seconds, args.interval, args.pss, args.footprint, args.cpu):
             print(json.dumps(row), flush=True)
     except ValueError as error:
         parser.exit(1, str(error) + "\n")
