@@ -95,7 +95,7 @@ int main() {
           assert(omitted("com.apple.routined.plist"));
           assert(omitted("com.apple.sociallayerd.plist"));
           assert(omitted("com.apple.apsd.plist", true) == !push);
-          assert(omitted("com.apple.identityservicesd.plist") == (local && !push));
+          assert(!omitted("com.apple.identityservicesd.plist"));
           assert(!omitted("com.apple.identityservicesd.plist", true));
           assert(!omitted("com.apple.identityservicesd.extra.plist"));
           assert(!omitted("com.apple.identityservicesd.plist.disabled"));

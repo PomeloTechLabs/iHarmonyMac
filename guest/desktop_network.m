@@ -60,10 +60,10 @@ static NSDictionary *snapshot(NSString **activeInterface, BOOL *validated, BOOL 
     *wifi = [state[@"wifi"] isEqual:@YES];
     NSMutableDictionary *ipv4 = [@{@"InterfaceName": name, @"Addresses": @[state[@"address"]],
                                      @"SubnetMasks": @[mask]} mutableCopy];
-    if (valid(state[@"router"], AF_INET)) {
-        ipv4[@"Router"] = state[@"router"];
-        *validated = [state[@"validated"] isEqual:@YES];
-    }
+    // NetworkKit may validate a route without exporting an IPv4 gateway.
+    // Keep validation tied to the live address, never invent a router.
+    *validated = *activeInterface != nil && [state[@"validated"] isEqual:@YES];
+    if (valid(state[@"router"], AF_INET)) ipv4[@"Router"] = state[@"router"];
     NSMutableDictionary *values = [NSMutableDictionary dictionary];
     values[[prefix stringByAppendingString:@"IPv4"]] = ipv4;
     NSMutableArray *servers = [NSMutableArray array];
@@ -122,6 +122,23 @@ static NSString *wifi_service(SCDynamicStoreRef store, NSString *name) {
     return match;
 }
 
+// A successful store write does not mean configd has selected this service.
+// Retain the independent route until both global results are current.
+static BOOL wifi_primary(SCDynamicStoreRef store, NSString *service, NSString *active, NSDictionary *state) {
+    NSString *ipKey = @"State:/Network/Global/IPv4";
+    NSString *dnsKey = @"State:/Network/Global/DNS";
+    NSArray *keys = @[ipKey, dnsKey];
+    NSDictionary *global = CFBridgingRelease(SCDynamicStoreCopyMultiple(
+        store, (__bridge CFArrayRef)keys, NULL));
+    NSDictionary *ip = global[ipKey];
+    if (![ip isKindOfClass:NSDictionary.class] || ![ip[@"PrimaryService"] isEqual:service] ||
+        ![ip[@"PrimaryInterface"] isEqual:active]) return NO;
+    NSArray *expected = state[[prefix stringByAppendingString:@"DNS"]][@"ServerAddresses"];
+    if (!expected.count) return YES;
+    NSDictionary *dns = global[dnsKey];
+    return [dns isKindOfClass:NSDictionary.class] && [dns[@"ServerAddresses"] isEqual:expected];
+}
+
 // Temporary values disappear on disconnect, helper exit or a handover.
 // If another session has updated a key, it owns that value. Do not delete
 // it or replace the service's DNS with the host's. Fall back to the
@@ -166,7 +183,7 @@ static BOOL publish_wifi(SCDynamicStoreRef store, NSString *active, NSDictionary
                                               (__bridge CFDictionaryRef)wanted[key])) goto conflict;
     }
     previous = [wanted copy];
-    return YES;
+    return wifi_primary(store, service, active, state);
 conflict:
     CFRelease(session);
     session = NULL;

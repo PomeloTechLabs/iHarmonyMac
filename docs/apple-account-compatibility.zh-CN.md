@@ -1,10 +1,27 @@
 # 系统设置中的 Apple 账户与 iCloud
 
-**1.0.7 的 Apple 账户登录尚未通过实机验收。** 默认精简桌面暂不注册反复退出的身份服务，详见[身份服务等待](#身份服务等待)。最后一次诊断包复测中没有再采到三处等待身份服务的事件，但仍有其他服务等待。尚未确认登录完成、页面切换和重启后的账户状态。本轮暂停登录排查，常规未签名包关闭开发诊断。
+**1.0.7 R11 的原生身份服务已能持续运行，Apple 账户登录尚未通过实机验收。** 默认精简桌面已恢复身份服务，Apple 推送仍默认关闭。详情见[启动复测](#r11-启动复测)。
 
-本轮针对导入的 macOS 26B131 桌面。原镜像包含 AppleIDSettings、AuthKit 与 iCloud 程序，原精简策略却向 PID 1 隐藏了用户和系统两个域的 `akd`。这会让 launchd 缺少原有服务，影响认证。已调整目录过滤，不改动系统镜像、Data 卷上的用户、密码或自动登录配置。新策略在下次启动桌面时生效，无需重新导入。
+## R11 启动复测
 
-## 1.0.7 的登录面板
+26B131 的 `identityservicesd` 在注册服务前请求自己的 `identityservicesd:mds` 目录引用。请求失败会以退出码 1 结束。此前[目录规则](../kernel/mac_cache_dir.h)只识别 `nsurlsessiond` 和 `networkserviceproxy` 的同类请求，即使身份服务已能访问自己的缓存目录也会收到 `ENOTSUP`。服务被隐藏时，调用者也无法找到提供方。
+
+R11 恢复原版 LaunchAgent，并分别识别以下两组请求。App Store 代理也有在这一步失败后结束的启动分支，未验证它与系统设置登录之间存在直接依赖。
+
+| 原始程序 | 用户缓存目录下的相对路径 | 引用类别 |
+| --- | --- | --- |
+| `/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/Contents/MacOS/identityservicesd` | `com.apple.identityservicesd/mds` | `identityservicesd:mds` |
+| `/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstoreagent` | `com.apple.appstoreagent/mds` | `appstoreagent:mds` |
+
+[目录引用](../kernel/proc.cpp)仍仅供同一进程映像使用一次，要求用户缓存目录和服务目录已存在、属主正确、权限合规。首次创建前允许缺少末级 `mds`。消费引用时重新核对父目录及已存在的末级目录，拒绝跨服务、目录替换和符号链接。[主机集成测试](../tests/integration/mac_cache_dir.cpp)使用实际路径解析和 Darwin 属主属性检查这些边界。未修改证书、密钥、认证结果或宿主权限。
+
+对照 R10 和 R11，26B131 的 911 个任务中，只有精简、精简静态背景和精简扩展配置恢复 `com.apple.identityservicesd.plist`，可见任务分别从 754、753、758 增至 755、754、759。标准和推送配置仍为 804、756。
+
+Pro S 保留原卷覆盖测试。首份 R11 候选和最终候选的 iKernel 运行库一致。首份候选上，身份服务在 88 次桌面采样中保持同一进程号和启动时间，首末相隔约 435 秒。其间完成四个应用的启动、切换与重开。最终候选在重新进入桌面后也观察到身份服务。未证实历史上每次退出都来自该请求。服务在运行无法说明已完成身份验证、重启后凭据保持、iCloud 同步或商店下载。
+
+## 早期 1.0.7 候选的登录面板
+
+导入的 macOS 26B131 镜像包含 AppleIDSettings、AuthKit 与 iCloud 程序，原精简策略却向 PID 1 隐藏了用户和系统两个域的 `akd`。这会让 launchd 缺少原有服务，影响认证。已调整目录过滤，不改动系统镜像、Data 卷上的用户、密码或自动登录配置。新策略在下次启动桌面时生效，无需重新导入。
 
 - 首次打开系统设置时，原先的扩展发现策略可能在前五秒让 AppleIDSettings 收到 `EAGAIN`。现在单独允许这个面板尽早响应。普通进程名额、内存预算和压力检查仍然生效。
 - 原生设置窗口和 Apple 账户面板可能有不同的资源组。只有前台窗口和对应面板的服务请求通过进程身份、资源组、压力与名额检查，才能优先运行 SetStoreUpdateService。系统设置位于前台时，launchd 还可以按需调度 `akd`、`appleaccountd`、`AuthKitUIMacService`、`appleidsetupd` 和 `cdpd`。仍使用 macOS 自己的验证流程，推送默认关闭。
@@ -83,7 +100,7 @@ Pro S 上 `AppleIDSettings`、`appleaccountd`、`amsaccountsd` 三个进程的�
 
 原生身份服务在默认配置下启动后以退出码 1 结束，稍后再次实际执行约 224 毫秒后又以同一状态退出。已获授权临时开启推送做对照。`apsd` 成功运行，身份服务执行约 176 毫秒后仍以退出码 1 结束。已关闭推送并停止该次会话。这个结果不能说明退出的内部原因。该服务自带 `KeepAlive.SuccessfulExit=false`，无条件反复补名额可能导致持续重启。
 
-精简桌面默认不再向 launchd 注册这个反复退出的用户域服务。由 macOS 处理服务不可用的结果，不修改签名、账户、密钥或验证返回值。依赖 IDS 的功能（包括部分信息及设备身份功能）可能不可用。原版身份服务在标准配置及手动启用实验性 Apple 推送的配置下仍可见。请勿为了登录而开启推送。对照 26B131 的 911 个任务，仅 `com.apple.identityservicesd.plist` 的可见性发生变化。精简配置可见 757 个任务，82 项接口中 71 项可见。推送实验配置可见 759 个任务。
+从 `f669946` 到 R10，精简桌面在关闭推送时临时隐藏反复退出的用户域服务，让 macOS 处理服务不可用的结果。标准和手动开启推送的配置仍可见。R11 已撤销这项临时处理。无需为了登录开启推送。
 
 另一次启动时 Finder 在桌面服务框架的 `TNode::GetNodeFromPath` 处发生信号 11，重启原会话后恢复。启动卷节点的初始化结果有待进一步检查。仅凭这次崩溃或会话消失不能判定为内存不足。
 

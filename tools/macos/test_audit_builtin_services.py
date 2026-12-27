@@ -114,7 +114,7 @@ class BuiltinAuditTests(unittest.TestCase):
             ("LaunchDaemons", "com.apple.backupd.plist"),
         ])
         self.assertEqual(apsd, {p: p == "local_push" for p in PROFILES})
-        self.assertEqual(ids, {p: p in ("standard", "local_push") for p in PROFILES})
+        self.assertEqual(ids, {p: True for p in PROFILES})
         self.assertFalse(any(unrelated.values()))
 
     def test_extended_services_use_real_labels_and_profile(self):

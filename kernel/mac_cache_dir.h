@@ -14,7 +14,11 @@ namespace idroid::mac_cache {
 
 // A service cache is a single leaf under the caller's private Darwin
 // cache directory. Neither the folder key nor the caller UID is fixed.
-enum class Location { Unknown, Metadata, Session, SessionMetadata };
+enum class Location { Unknown, Metadata, Session, SessionMetadata, IdentityMetadata, StoreMetadata };
+inline constexpr char identity_service[] =
+    "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/Contents/MacOS/identityservicesd";
+inline constexpr char store_agent[] =
+    "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstoreagent";
 
 inline Location location(const char* name) {
   constexpr char prefix[] = "/private/var/folders/";
@@ -26,6 +30,8 @@ inline Location location(const char* name) {
     return Location::Unknown;
   if (!strcmp(key + 33, "/C/mds")) return Location::Metadata;
   if (!strcmp(key + 33, "/C/com.apple.nsurlsessiond/mds")) return Location::SessionMetadata;
+  if (!strcmp(key + 33, "/C/com.apple.identityservicesd/mds")) return Location::IdentityMetadata;
+  if (!strcmp(key + 33, "/C/com.apple.appstoreagent/mds")) return Location::StoreMetadata;
   if (!strcmp(key + 33, "/C/com.apple.nsurlsessiond") ||
       !strcmp(key + 33, "/C/com.apple.nsurlsessiond/")) return Location::Session;
   return Location::Unknown;
@@ -33,6 +39,11 @@ inline Location location(const char* name) {
 
 inline const char* metadata_class(const char* program, const char* directory) {
   switch (location(directory)) {
+    case Location::IdentityMetadata:
+      // 26B131 IDS obtains its own mds reference before registering with launchd.
+      return !strcmp(program, identity_service) ? "identityservicesd:mds" : nullptr;
+    case Location::StoreMetadata:
+      return !strcmp(program, store_agent) ? "appstoreagent:mds" : nullptr;
     case Location::SessionMetadata:
       return !strcmp(program, "/usr/libexec/nsurlsessiond") ? "nsurlsessiond:mds" : nullptr;
     case Location::Metadata:
@@ -106,9 +117,12 @@ inline bool cache_identity(const char* name, uid_t owner, struct stat& info,
   int fd = open(path::root(), O_PATH | flags);
   if (fd < 0) return false;
   char* part = host + root + 1;
+  bool check = false;
   while (char* end = strchr(part, '/')) {
     *end = 0;
-    const bool check = !strcmp(part, "C") || !strcmp(part, "com.apple.nsurlsessiond");
+    // location() admits only fixed leaves. Validate C and the service
+    // directory below it, even if the mds directory does not yet exist.
+    check = check || !strcmp(part, "C");
     int next = openat(fd, part, flags | (check ? O_RDONLY : O_PATH));
     close(fd);
     if (next < 0) return false;

@@ -115,6 +115,23 @@ for (const [flags, label] of [[[OK, PORTAL], '需登录'], [[OK, CHECKING], '验
   check(1, 3, 'Wi-Fi · ' + label)
   assert.equal(writes.at(-1).validated, label === '已联网')
 }
+// An omitted IPv4 gateway is independent of NetworkKit validation.
+for (const routes of [[], [{ ...props.routes[0], gateway: { address: '0.0.0.0' } }]]) {
+  props = { ...properties('wlan2'), routes }
+  for (const flags of [[OK], [OK, PORTAL], [OK, CHECKING], []]) {
+    caps = flags
+    events.netCapabilitiesChange()
+    await advance(100)
+    const link = writes.at(-1)
+    assert.equal(link.router, '')
+    assert.equal(link.validated, flags.length === 1 && flags[0] === OK)
+    assert.deepEqual(link.dns, ['192.0.2.53'])
+  }
+}
+props = properties('wlan2')
+caps = [OK]
+events.netCapabilitiesChange()
+await advance(100)
 // No identity is persisted. A benign event only suspends authorization
 // until the same default network and station are confirmed again.
 const grant = () => storage.set('macShareWifiName', true)
