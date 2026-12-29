@@ -4,7 +4,12 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
 from zipfile import ZipFile
 
 from vulkan_profiles import check_renderer
@@ -50,7 +55,7 @@ def audit_unsigned_preview(z):
     app, modules = summary["app"], summary["modules"]
     require(app["bundleName"] in STORE_BUNDLES and
             RELEASE_CODES.get(app["version"]["name"]) == app["version"]["code"], "release pack.info identity")
-    require(len(modules) == 1 and modules[0]["deviceType"] == ["2in1"] and
+    require(len(modules) == 1 and modules[0]["deviceType"] in (["2in1"], ["2in1", "tablet"]) and
             modules[0]["apiVersion"]["compatible"] == 26 and
             modules[0]["apiVersion"]["target"] == 26, "release pack.info target")
     return app["version"]
@@ -160,6 +165,13 @@ def check_callback_isolation(host, runtime, path, note, store):
 
 
 def check_network_bridge(host, runtime, helper):
+    parts = (host, runtime, helper)
+    require(not any(b"mine.desktop.netcheck" in part for part in parts),
+            "automatic network diagnostics must not be shipped")
+    bridge = b"mine.desktop.dnssd\0"
+    if any(bridge in part for part in parts):
+        require(all(bridge in part for part in parts) and b"com.apple.dnssd.service\0" in helper,
+                "mixed desktop DNS service, rebuild kernel and guest/desktop_network.m")
     marker = b"mine.desktop.resolver\0"
     if not any(marker in part for part in (host, runtime, helper)):
         return  # Entirely pre-bridge package.
@@ -214,13 +226,50 @@ def check_permissions(module, bundle):
             f"permissions missing={sorted(expected - actual)} unexpected={sorted(actual - expected)}")
 
 
-def check_desktop_probe(host, runtime, expected):
-    markers = (b"macOS compat lookup role=", b"macOS compat delegated role=", b"macOS compat necp role=")
+def check_desktop_probe(host, runtime, expected, update_trial=False):
+    markers = (b"macOS compat lookup role=", b"macOS compat delegated role=", b"macOS compat necp role=",
+               b"macOS compat admission kind=", b"macOS compat fileport used=", b"macOS compat service role=",
+               b"macOS compat memory role=")
     require(all((marker in lib) == expected for marker in markers for lib in (host, runtime)),
             "missing or mixed desktop probe" if expected else "unexpected desktop probe in normal package")
+    policy = b"macOS launchd event projections="
+    observed = b"macOS launchd event manifests opened="
+    if any(policy in lib or observed in lib for lib in (host, runtime)):
+        require(all(policy in lib and (observed in lib) == expected for lib in (host, runtime)),
+                "missing or mixed launchd desktop probe")
+    # The exported callee can remain in a release library even if the caller
+    # was compiled out. Check the imported-desktop entry point separately.
+    trial = (b"macOS update lookup trial claimed=", b".hsm-r17-update-lookup-used",
+             b"macOS imported desktop requested update lookup trial")
+    require(not update_trial or (expected and all(observed in lib for lib in (host, runtime))),
+            "update lookup trial requires the desktop probe")
+    require(all((marker in lib) == update_trial for lib in (host, runtime) for marker in trial),
+            "missing, mixed or unexpected update lookup trial")
 
 
-def audit_hap(z, store, upgrade_from=(), *, x90_trial=False, desktop_probe=False):
+def verify_update_call(text):
+    calls = re.findall(r"\bbl\s+0x[0-9a-f]+\s+<([^>]+)>", text)
+    claims = [i for i, name in enumerate(calls) if "18claim_update_trialEPKc" in name]
+    require(len(claims) == 1 and any("12ikernel_main" in name for name in calls[claims[0]+1:]),
+            "update lookup trial call missing from imported desktop entry")
+
+
+def check_update_lookup_entry(binary):
+    """A diagnostic release must actually call the one-shot gate from IHarmonyChild."""
+    tool = shutil.which("llvm-objdump")
+    if os.getenv("DEVECO_SDK_HOME"):
+        folder = Path(os.environ["DEVECO_SDK_HOME"]) / "default/openharmony/native/llvm/bin"
+        tool = shutil.which("llvm-objdump", path=str(folder)) or tool
+    require(tool, "update lookup trial needs llvm-objdump from the Harmony SDK or PATH")
+    with tempfile.TemporaryDirectory(prefix="hsm-entry-") as tmp:
+        file = Path(tmp) / "entry.so"
+        file.write_bytes(binary)
+        text = subprocess.check_output([tool, "--disassemble-symbols=IHarmonyChild", str(file)],
+                                       text=True, timeout=30)
+    verify_update_call(text)
+
+
+def audit_hap(z, store, upgrade_from=(), *, x90_trial=False, desktop_probe=False, update_trial=False):
     names = audit_zip(z)
     manifest = json.loads(z.read("module.json"))
     app = manifest["app"]
@@ -236,7 +285,7 @@ def audit_hap(z, store, upgrade_from=(), *, x90_trial=False, desktop_probe=False
     if store:
         version = audit_unsigned_preview(z)
         require(version == {"name": app["versionName"], "code": code}, "release module version mismatch")
-        require(manifest["module"]["deviceTypes"] == ["2in1"], "untested store device type")
+        require(manifest["module"]["deviceTypes"] in (["2in1"], ["2in1", "tablet"]), "untested store device type")
     bytecode = z.read("ets/modules.abc")
     require(not any(marker in bytecode for marker in
                     (b"preview-check", b"iharmonymac_preview_check", b"ihmac-diagnostics-check",
@@ -284,7 +333,10 @@ def audit_hap(z, store, upgrade_from=(), *, x90_trial=False, desktop_probe=False
             "stale desktop helper: rebuild with build_backdrop.sh")
     require(b"MinePrepareDesktopIPSW\0" in z.read(prefix + "libmine_restore.so"), "import entry")
     runtime = z.read(prefix + "libiharmony_runtime.so")
-    check_desktop_probe(host, runtime, desktop_probe)
+    check_desktop_probe(host, runtime, desktop_probe, update_trial)
+    if update_trial:
+        for binary in (host, runtime):
+            check_update_lookup_entry(binary)
     if code >= 114:
         for binary in (host, runtime):
             require(b"macOS resident samples fresh=" in binary and b"macOS fault site pid=" in binary,
@@ -378,7 +430,7 @@ def audit_hap(z, store, upgrade_from=(), *, x90_trial=False, desktop_probe=False
     return {"name": app["versionName"], "code": app["versionCode"]}
 
 
-def audit(path, upgrade_from=(), *, x90_trial=False, desktop_probe=False):
+def audit(path, upgrade_from=(), *, x90_trial=False, desktop_probe=False, update_trial=False):
     require(not x90_trial or path.suffix == ".hap", "X90 trial requires a debug HAP")
     with ZipFile(path) as z:
         if path.suffix == ".app":
@@ -386,13 +438,15 @@ def audit(path, upgrade_from=(), *, x90_trial=False, desktop_probe=False):
             require(names == {"entry-default.hap", "pack.info", "pac.json"}, "unexpected APP contents")
             version = audit_unsigned_preview(z)
             with ZipFile(io.BytesIO(z.read("entry-default.hap"))) as module:
-                require(audit_hap(module, True, upgrade_from, desktop_probe=desktop_probe) == version,
+                require(audit_hap(module, True, upgrade_from, desktop_probe=desktop_probe,
+                                  update_trial=update_trial) == version,
                         "APP and entry version mismatch")
         else:
             # The release APP's only module may also be sent to a HAP signer.
             app_info = json.loads(z.read("module.json"))["app"]
             store = app_info["buildMode"] == "release" and not bool(app_info.get("debug"))
-            audit_hap(z, store, upgrade_from, x90_trial=x90_trial, desktop_probe=desktop_probe)
+            audit_hap(z, store, upgrade_from, x90_trial=x90_trial, desktop_probe=desktop_probe,
+                      update_trial=update_trial)
     print(hashlib.sha256(path.read_bytes()).hexdigest(), path.name)
 
 
@@ -403,6 +457,8 @@ if __name__ == "__main__":
                         help="require a first-run debug HAP with the X90 graphics probe")
     parser.add_argument("--desktop-probe", action="store_true",
                         help="require the local Settings and WebKit diagnostic build")
+    parser.add_argument("--update-lookup-trial", action="store_true",
+                        help="require the one-boot native softwareupdated trial with --desktop-probe")
     parser.add_argument("--upgrade-from", type=Path, action="append", default=[],
                         help="check the candidate against a previous preview HAP or APP")
     parser.add_argument("--compare-isolated", type=Path,
@@ -411,6 +467,7 @@ if __name__ == "__main__":
     if args.compare_isolated and (len(args.packages) != 1 or args.packages[0].suffix != ".hap"):
         parser.error("--compare-isolated requires a single release HAP")
     for package in args.packages:
-        audit(package, args.upgrade_from, x90_trial=args.x90_trial, desktop_probe=args.desktop_probe)
+        audit(package, args.upgrade_from, x90_trial=args.x90_trial, desktop_probe=args.desktop_probe,
+              update_trial=args.update_lookup_trial)
         if args.compare_isolated:
             compare_isolated(package, args.compare_isolated)

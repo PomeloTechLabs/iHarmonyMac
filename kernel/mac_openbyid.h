@@ -17,7 +17,9 @@ inline int flag_error(int flags) {
   namespace d = darwin;
   if ((flags & d::O_ACCMODE_) == d::O_ACCMODE_) return EINVAL;
   if (flags & (d::O_ACCMODE_ | d::O_CREAT_ | d::O_TRUNC_ | d::O_APPEND_)) return EROFS;
-  constexpr int supported = d::O_EVTONLY_ | d::O_NOFOLLOW_ | d::O_DIRECTORY_ |
+  // O_SYMLINK is also used to reopen regular files and directories.
+  // The pin and post-projection checks below still exclude links.
+  constexpr int supported = d::O_EVTONLY_ | d::O_NOFOLLOW_ | d::O_SYMLINK_ | d::O_DIRECTORY_ |
                             d::O_NONBLOCK_ | d::O_CLOEXEC_;
   return flags & ~supported ? ENOTSUP : 0;
 }

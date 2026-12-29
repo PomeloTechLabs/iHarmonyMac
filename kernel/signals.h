@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <pthread.h>
 #include <ucontext.h>
 
 namespace idroid {
 namespace mac_thread_exit { struct ReturnPoint; }
+
+// Guest alternate stack and signal mask are independent of the host
+// signal stack below. Only the owning thread changes this record.
+struct GuestSignals {
+  uint64_t stack, size;
+  uint32_t mask, depth;
+  bool on_stack;
+  uint64_t frames[8];
+};
 
 // At the base of every guest thread's 256 KiB-aligned alternate signal stack.
 // [base, base + kAltStackOffset) sits below sigaltstack so signals can never overwrite
@@ -33,10 +43,23 @@ struct ThreadHost {
   // suspends outstanding, and whether the thread stands still for them, with the guest
   // registers it stands with. Futex words.
   uint32_t exec_epoch;
+  uint64_t thread_key;  // IPC slot + incarnation, independent of the guest's port name
   int32_t suspend_count;
   int32_t stopped;
   ucontext_t* stopped_uc;
   int32_t call_state;  // 1 in a system call, 2 once a suspender took the call's registers
+  // Published only while sleeping on a permanent shared IPC sequence.
+  std::atomic<uint32_t>* mach_wait_word;
+  uint32_t exec_retired;
+  uint32_t cancel_flags;
+  // Mach policy is also visible to sibling threads. Only the thread
+  // itself records the last scheduling hint sent to the host.
+  uint32_t qos_policy, qos_applied;
+  // Posted by other threads under the live-thread registry lock.
+  uint32_t pending_signals;
+  // Owned by the waiter between sigsuspend and return to guest code.
+  uint32_t suspended_signal, suspended_mask;
+  GuestSignals signals;
 #if defined(__OHOS__)
   mac_thread_exit::ReturnPoint* host_return;
 #endif
@@ -80,12 +103,18 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 // inside the kernel holding a lock.
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
 bool thread_port_live(uint32_t port);
-int thread_suspend_port(uint32_t port);
-int thread_resume_port(uint32_t port);
+bool thread_mark_cancel(uint32_t port);
+int thread_post_signal(uint32_t port, unsigned number);
+void discard_directed_signals(uint32_t bits);
+uint32_t live_thread_keys(uint64_t* keys, uint32_t capacity);
+int thread_suspend_port(uint64_t key);
+int thread_resume_port(uint64_t key);
+namespace qos_nice { struct PolicyAction; }
+int thread_policy_port(uint64_t key,const qos_nice::PolicyAction* change,int rel,uint32_t& state);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 // `out` (room for `*count` words); `*count` becomes the words written.
-int thread_info_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);
-int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);
+int thread_info_port(uint64_t key, uint32_t flavor, uint32_t* out, uint32_t* count);
+int thread_get_state_port(uint64_t key, uint32_t flavor, uint32_t* out, uint32_t* count);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 

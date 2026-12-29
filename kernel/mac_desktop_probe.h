@@ -69,23 +69,63 @@ constexpr bool sample(unsigned n) {
   return n && (n <= 4 || !(n & (n - 1)));
 }
 
-// The staged ADD buffer belongs to the kernel. Read only the TLV structure
-// and whether a nonzero DELEGATED_UPID is present, never the guest pointer.
-inline bool delegated(const uint8_t* bytes, size_t size) {
-  bool found = false;
-  for (size_t at = 0; at < size;) {
-    if (size - at < 5) return false;
-    uint32_t length;
-    memcpy(&length, bytes + at + 1, sizeof length);
-    if (length > size - at - 5) return false;
-    if (bytes[at] == 210 && length >= 8) {
-      constexpr uint8_t zero[8]{};
-      found = memcmp(bytes + at + 5, zero, sizeof zero) != 0;
-    }
-    at += 5 + length;
+// Compare the final admission decision with raw table availability. Do not
+// run the allocator again: the real path can reserve a slot or consume credit.
+enum class Admission : unsigned { Initial, Alternate, Denied, TaskFailed, Count };
+enum class Request : unsigned { Service, App, Pane, Web, Terminal, Count };
+enum class Space : unsigned { Inside, Outside, Full, Count };
+struct SlotView {
+  unsigned inside{}, outside{}, exited{}, pending{};
+  Space space() const {
+    return inside ? Space::Inside : outside ? Space::Outside : Space::Full;
   }
-  return found;
+};
+template<class Process, size_t N>
+SlotView slots(const Process (&table)[N], unsigned limit) {
+  SlotView view{};
+  for (size_t i = 0; i < N; ++i) {
+    const auto& p = table[i];
+    if (!p.used) ++(i < limit ? view.inside : view.outside);
+    else if (p.exited) ++view.exited;
+    else if (p.host_pid <= 0) ++view.pending;
+  }
+  return view;
 }
+
+struct AdmissionSample {
+  SlotView view{};
+  Request request{};
+  Admission result{};
+  unsigned count{}, limit{}, capacity{};
+  bool crowded{}, throttled{};
+
+  // Called under the process lock before the new table entry is published.
+  template<class Process, size_t N>
+  void record(const Process (&table)[N], unsigned ceiling, Request type, int initial,
+              int chosen, bool task_failed, bool deferred, bool throttle, unsigned headroom) {
+    if (!ceiling || ceiling >= N) return;
+    request = type;
+    result = chosen < 0 ? Admission::Denied : task_failed ? Admission::TaskFailed :
+             chosen == initial ? Admission::Initial : Admission::Alternate;
+    limit = ceiling;
+    view = slots(table, limit);
+    capacity = headroom;
+    crowded = deferred;
+    throttled = throttle;
+    // Sample each kind independently so background retries cannot hide a
+    // failed interactive start or a transition to a completely full table.
+    static std::atomic<unsigned> counts[unsigned(Request::Count)][unsigned(Admission::Count)]
+                                       [unsigned(Space::Count)]{};
+    count = counts[unsigned(type)][unsigned(result)][unsigned(view.space())]
+                .fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+  ~AdmissionSample() {
+    if (sample(count))
+      ILOG(kLoad, "macOS compat admission kind=%u decision=%u limit=%u inside=%u outside=%u exited=%u pending=%u capacity=%u crowded=%d throttle=%d count=%u",
+           unsigned(request), unsigned(result), limit, view.inside, view.outside, view.exited,
+           view.pending, capacity, int(crowded), int(throttled), count);
+  }
+};
 
 // Keep CLAIM and ordinary path reads separate. Successful and failed
 // operations count independently so the first failure always produces a row.

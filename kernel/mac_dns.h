@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <strings.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <initializer_list>
@@ -23,6 +24,32 @@ struct Record {
   unsigned char data[16];
 };
 inline constexpr size_t kAddressesPerFamily = 16;
+static_assert(sizeof(Record) == 20);
+
+// Only unicast hostnames reach the host resolver. A multicast .local
+// question must never escape onto a different network as a DNS query.
+inline bool multicast_name(const char* name, size_t len) {
+  while (len && name[len - 1] == '.') --len;
+  return len >= 5 && (len == 5 || name[len - 6] == '.') &&
+         !strncasecmp(name + len - 5, "local", 5);
+}
+inline bool unicast_name(const char* name, size_t len) {
+  if (!len || len > 254) return false;
+  if (name[len - 1] == '.') --len;
+  if (!len || len > 253) return false;
+  size_t label = 0;
+  for (size_t i = 0; i < len; ++i) {
+    const unsigned char c = name[i];
+    if (c == '.') {
+      if (!label) return false;
+      label = 0;
+    } else {
+      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_') || ++label > 63) return false;
+    }
+  }
+  return label && !multicast_name(name, len);
+}
 
 // A dual-stack answer may be sorted entirely by address family. Do not
 // report NoSuchRecord for a family just because the other filled the buffer.
@@ -52,6 +79,8 @@ inline size_t collect_records(const addrinfo* items, Record* records, size_t cap
 }
 
 inline size_t lookup(const char* domain, int family, Record* records, size_t cap) {
+  // Legacy stream clients don't use the XPC hostname validator.
+  if (multicast_name(domain, strlen(domain))) return 0;
   addrinfo hints{}, *items = nullptr;
   hints.ai_socktype = SOCK_STREAM;
   hints.ai_family = family;

@@ -12,7 +12,31 @@
 namespace idroid::gpu { bool kept_from_here() { std::abort(); } }
 namespace idroid::setup_disk { bool active() { std::abort(); } }
 
+namespace idroid::vm { uint64_t g_heap_start, g_heap_end; }
 namespace idroid::iokit {
+static void attachment_output() {
+  uint64_t written = 0;
+  uint32_t len = 32;
+  std::vector<uint8_t> bytes(len), value;
+  assert(!surface_output(10, value, 0, 0, written, bytes, len) && !len && bytes.empty());
+  value.resize(5000, 0xa5);
+  len = 4096;
+  assert(surface_output(10, value, 0, 0, written, bytes, len) == kIOReturnNoSpace);
+  assert(surface_output(10, value, 1, 4096, written, bytes, len) == kIOReturnNoSpace);
+  assert(surface_output(10, value, 1, 5000, written, bytes, len) == kIOReturnBadArgument);
+  auto* page = static_cast<uint8_t*>(mmap(nullptr, 8192, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  assert(page != MAP_FAILED);
+  vm::g_heap_start = reinterpret_cast<uint64_t>(page);
+  vm::g_heap_end = vm::g_heap_start + 8192;
+  assert(!surface_output(10, value, vm::g_heap_start, 8192, written, bytes, len));
+  assert(!len && written == 5000 && !memcmp(page, value.data(), written) && !page[5000]);
+  assert(!mprotect(page, 8192, PROT_NONE));
+  assert(surface_output(10, value, vm::g_heap_start, 8192, written, bytes, len) == kIOReturnBadArgument);
+  assert(!munmap(page, 8192));
+  vm::g_heap_start = vm::g_heap_end = 0;
+}
+
 static Value parsed(const std::string& data) {
   Value result;
   assert(parse_matching(data, &result));
@@ -241,6 +265,7 @@ static void battery() {
 
 int main() {
   using namespace idroid::iokit;
+  attachment_output();
   device_tree_options();
   auto& root = g_nodes.emplace_back();
   root.name = "Root";

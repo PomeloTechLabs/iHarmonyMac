@@ -31,15 +31,17 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "host_memory.h"
 #include "mac_apps.h"
 #include "vm.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
-#include "mac_pipe.h"
 #include "ipc.h"
 #include "mac_poll.h"
 #include "mac_stat.h"
+#include "mac_filesec.h"
+#include "sysv_shm.h"
 #include "mac_volume_flags.h"
 #include "mac_launch_jobs.h"
 #include "loader.h"
@@ -206,6 +208,26 @@ int fd_guest_path(int fd, char* out) {
     return 0;
   }
   return fd_physical_guest_path(fd, out);
+}
+
+// Copy only through the terminating NUL or the first inaccessible page.
+// A guest pointer is never retained by the process or thread cwd.
+Sys change_directory(int call, uint64_t arg) {
+  char name[path::kMax];
+  const bool thread_only = call == B___pthread_chdir || call == B___pthread_fchdir;
+  if (call == B_fchdir || call == B___pthread_fchdir) {
+    const int fd = static_cast<int>(arg);
+    if (thread_only && fd == -1) {
+      path::clear_thread_cwd();
+      return Sys::ok();
+    }
+    if (int e = fd_guest_path(fd, name)) return Sys::fail(e);
+    if (int e = path::chdir_fd(fd, name, thread_only)) return Sys::fail(e);
+    return Sys::ok();
+  }
+  if (int e=mac_filesec::read_path(arg,name)) return Sys::fail(e);
+  if (int e=path::chdir(name,thread_only)) return Sys::fail(e);
+  return Sys::ok();
 }
 
 // The physical mount root already ends in '/'. Bulk entries must use
@@ -1111,6 +1133,12 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
 
 }  // namespace
 
+int spawn_directory(int fd, char* resolved) {
+  char guest[path::kMax];
+  if (int e = fd_guest_path(fd, guest)) return e;
+  return path::directory_name(fd, guest, resolved);
+}
+
 // Returns true if n is one of the calls here, with its result in *out.
 bool recent_file_path(uint32_t dev, uint64_t ino, char* out) {
   if (!g_mac_system || ino <= 2) return false;
@@ -1314,6 +1342,79 @@ int32_t volume_dev(int fd, uint64_t ino, uint64_t* dir_ino) {
   return volume_dev(host_path, ino, dir_ino);
 }
 
+[[gnu::noinline]] static Sys create_node(int n,const uint64_t* a) {
+  const bool directory=n==B_mkdir || n==B_mkdirat || n==B_mkdir_extended;
+  const bool isat=n==B_mkdirat || n==B_mkfifoat;
+  const bool extended=n==B_mkdir_extended || n==B_mkfifo_extended;
+  if (extended) {
+    if (int e=mac_filesec::validate(a[4])) return Sys::fail(e);
+  }
+  char name[path::kMax],hp[path::kMax];
+  if (int e=mac_filesec::read_path(a[isat ? 1 : 0],name)) return Sys::fail(e);
+  const int dirfd=isat ? int(a[0]) : d::AT_FDCWD_;
+  if (dirfd!=d::AT_FDCWD_ && name[0]!='/') {
+    struct stat dir{};
+    if (dirfd<0 || reserved_endpoint(dirfd) || fstat(dirfd,&dir)) return Sys::fail(d::EBADF_);
+    if (!S_ISDIR(dir.st_mode)) return Sys::fail(d::ENOTDIR_);
+  }
+  if (int e=at(dirfd,uintptr_t(name),false,hp)) return Sys::fail(e);
+  // The resolver passes /dev nodes through for open. Creating host nodes
+  // is never part of guest mkdir or mkfifo.
+  if (!strncmp(hp,"/dev/",5)) return Sys::fail(d::EROFS_);
+  const auto want=uint32_t(a[isat ? 2 : extended ? 3 : 1])&07777u;
+  if (readonly_volume(hp)) {
+    struct stat st{};
+    return Sys::fail(lstat(hp,&st)==0 ? d::EEXIST_ : d::EROFS_);
+  }
+  if (!directory) return host(mkfifo(hp,mode_t(want)));
+  if (mkdir(hp,want|0700)) return Sys::fail(d::err(errno));
+  if ((want&0700)!=0700) d::set_guest_mode(hp,-1,want);
+  d::set_owner(hp,-1,proc::cred().euid,proc::cred().egid,true,true);
+  return Sys::ok();
+}
+
+[[gnu::noinline]] static Sys change_fd_attributes(const uint64_t* a) {
+  const int fd=int(a[0]);
+  struct stat st{};
+  if (fd<0 || reserved_endpoint(fd) || fstat(fd,&st)) return Sys::fail(d::EBADF_);
+  if (int e=mac_filesec::validate(a[4])) return Sys::fail(e);
+  const auto uid=uint32_t(a[1]),gid=uint32_t(a[2]),mode=uint32_t(a[3]);
+  if (uid==UINT32_MAX && gid==UINT32_MAX && mode==UINT32_MAX) return Sys::ok();
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTSUP_);
+  char link[64],hp[path::kMax];
+  snprintf(link,sizeof link,"/proc/self/fd/%d",fd);
+  const auto size=readlink(link,hp,sizeof hp-1);
+  if (size<0) return Sys::fail(d::err(errno));
+  if (size==sizeof hp-1) return Sys::fail(d::ENAMETOOLONG_);
+  hp[size]=0;
+  if (readonly_volume(hp) || system_jobs::guest_path(fd) || setup_disk::is_image(st))
+    return Sys::fail(d::EROFS_);
+  const auto root=path::root_len();
+  if (!root || strncmp(hp,path::root(),root) || (hp[root] && hp[root]!='/'))
+    return Sys::fail(d::ENOTSUP_);
+  d::apply_guest_mode(st,hp,fd);
+  const auto& cred=proc::cred();
+  const auto owner=uid==UINT32_MAX ? st.st_uid : uid;
+  const auto group=gid==UINT32_MAX ? st.st_gid : gid;
+  if (cred.euid && (owner!=st.st_uid ||
+      (group!=st.st_gid && (cred.euid!=st.st_uid || group!=cred.egid)) ||
+      (mode!=UINT32_MAX && cred.euid!=st.st_uid))) return Sys::fail(d::EPERM_);
+  if (owner!=st.st_uid || group!=st.st_gid) {
+    d::set_owner(hp,fd,owner,group);
+    d::apply_guest_mode(st,hp,fd);
+    if (owner!=st.st_uid || group!=st.st_gid) return Sys::fail(d::ENOTSUP_);
+  }
+  if (mode!=UINT32_MAX) {
+    if (int e=d::set_guest_mode(nullptr,fd,mode)) return Sys::fail(e);
+  }
+  return Sys::ok();
+}
+
+static Sys creation_mask(int n,const uint64_t* a) {
+  if (n==B_umask_extended && a[1]) return Sys::fail(d::ENOTSUP_);
+  return Sys::ok(umask(static_cast<mode_t>(a[0])));
+}
+
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   char hp[path::kMax], hp2[path::kMax], gpath[path::kMax];
   int e;
@@ -1354,21 +1455,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(count);
       return true;
     }
-    case B_mkdir: case B_mkdirat: {
-      bool isat = n == B_mkdirat;
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
-      uint32_t want = static_cast<uint32_t>(a[isat ? 2 : 1]) & 07777;
-      if (readonly_volume(hp)) {
-        struct stat st;
-        *out = Sys::fail(lstat(hp, &st) == 0 ? d::EEXIST_ : d::EROFS_);
-        return true;
-      }
-      if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
-      if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
-      d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
-      *out = Sys::ok();
+    case B_mkdir: case B_mkdirat: case B_mkdir_extended:
+    case B_mkfifo: case B_mkfifoat: case B_mkfifo_extended:
+      *out=create_node(n,a);
       return true;
-    }
     case B_clonefileat: case B_fclonefileat: {
       // clonefileat(src_dirfd, src, dst_dirfd, dst, flags); fclonefileat(srcfd, dst_dirfd,
       // dst, flags). Flags: CLONE_NOFOLLOW 1, CLONE_NOOWNERCOPY 2, CLONE_ACL 4.
@@ -1462,6 +1552,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
+    case B_fchmod_extended:
+      *out=change_fd_attributes(a);
+      return true;
     case B_fchmod: {
       int r = d::set_guest_mode(nullptr, static_cast<int>(a[0]), static_cast<uint32_t>(a[1]));
       *out = r ? Sys::fail(r) : Sys::ok();
@@ -1547,33 +1640,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_sync: *out = Sys::ok(); return true;
-    case B_chdir:
-      *out = (e = path::chdir(gstr(a[0]))) ? Sys::fail(e) : Sys::ok();
+    case B_chdir: case B_fchdir:
+    case B___pthread_chdir: case B___pthread_fchdir:
+      *out = change_directory(n, a[0]);
       return true;
-    case B_fchdir:
-      if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
-      *out = (e = path::chdir_fd(static_cast<int>(a[0]), gpath)) ? Sys::fail(e) : Sys::ok();
+    case B_pipe: case B_pipe2:
+      *out = guest_pipe(n == B_pipe2 ? int(a[1]) : 0, has_terminal());
       return true;
-    case B_pipe: {
-      int fds[2];
-      if (pipe(fds) != 0) { *out = Sys::fail(d::err(errno)); return true; }
-      // Keep shell pipe descriptors out of the low-numbered descriptors
-      // used by Harmony runtime logging during fork.
-      if (has_terminal()) {
-        int read_end = fcntl(fds[0], F_DUPFD, 64);
-        int write_end = fcntl(fds[1], F_DUPFD, 64);
-        if (read_end >= 0 && write_end >= 0) {
-          close(fds[0]); close(fds[1]);
-          fds[0] = read_end; fds[1] = write_end;
-        } else {
-          if (read_end >= 0) close(read_end);
-          if (write_end >= 0) close(write_end);
-        }
-      }
-      if (has_terminal()) { macpipe::remember(fds[0]); macpipe::remember(fds[1]); }
-      *out = Sys::ok(static_cast<uint64_t>(fds[0]), static_cast<uint64_t>(fds[1]));
-      return true;
-    }
     case B_poll: case B_poll_nocancel: {
       uint32_t nfds = static_cast<uint32_t>(a[1]);
       if (nfds > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
@@ -1651,10 +1724,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_flock: *out = host(flock(static_cast<int>(a[0]), static_cast<int>(a[1]))); return true;
     case B_getdtablesize: *out = Sys::ok(1000); return true;
-    case B_umask: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
-    case B_mkfifo:
-      if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
-      *out = host(mkfifo(hp, static_cast<mode_t>(a[1])));
+    case B_umask: case B_umask_extended:
+      *out=creation_mask(n,a);
       return true;
     case B_pathconf: case B_fpathconf: {
       // _PC_LINK_MAX 1, NAME_MAX 4, PATH_MAX 5, PIPE_BUF 6, CASE_SENSITIVE 11, ...
@@ -1742,6 +1813,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
       safe[k] = 0;
       // A host directory outside the guest root: the guest cannot list or clean it.
+      if (sysv_shm::private_name(safe)) { *out=Sys::fail(d::EACCES_); return true; }
       const char* hdir = path::shm_dir();
       mkdir(hdir, 0777);
       snprintf(hp, sizeof hp, "%s/%s", hdir, safe);
@@ -1851,7 +1923,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
 #if defined(__OHOS__)
-      const bool desktop_test = proc::self_pid() == 1 && getenv("MINE_TEST_VIRTUAL_DISPLAY");
+      const auto& profile = system_jobs::launch_profile();
+      const bool desktop_test = proc::self_pid() == 1 && profile.desktop;
       const bool compact_agents = desktop_test && !strcmp(dir_guest, "/System/Library/LaunchAgents");
       const bool virtual_daemons = desktop_test && !strcmp(dir_guest, "/System/Library/LaunchDaemons");
       // The standalone display has no iOS USB multiplexing transport.
@@ -1860,11 +1933,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool apple_daemons = desktop_test &&
           (!strcmp(dir_guest, "/Library/Apple/System/Library/LaunchDaemons") ||
            !strcmp(dir_guest, "/System/Volumes/Data/Library/Apple/System/Library/LaunchDaemons"));
-      const bool apple_push = (compact_agents || virtual_daemons) && getenv("MINE_MAC_APPLE_PUSH");
-      const bool extended = (compact_agents || virtual_daemons) && getenv("MINE_MAC_APP_SERVICES");
-      const bool local_services = (compact_agents || virtual_daemons) && getenv("MINE_TEST_LOCAL_SERVICES");
-      const bool demand = local_services && system_jobs::demand_ready();
-      const bool static_backdrop = compact_agents && local_services && getenv("MINE_TEST_STATIC_BACKDROP");
+      const bool apple_agents = desktop_test && profile.compact_12g &&
+          (!strcmp(dir_guest, "/Library/Apple/System/Library/LaunchAgents") ||
+           !strcmp(dir_guest, "/System/Volumes/Data/Library/Apple/System/Library/LaunchAgents"));
 #endif
       char dir_host[path::kMax];
       // The directory is already open. Check that its physical path still
@@ -1928,10 +1999,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
 #if defined(__OHOS__)
-          if ((apple_daemons && !strcmp(de->d_name, "com.apple.usbmuxd.plist")) ||
+          if ((apple_daemons && (!strcmp(de->d_name, "com.apple.usbmuxd.plist") ||
+                                 (profile.compact_12g &&
+                                  (!strncmp(de->d_name, "com.apple.XProtect", 18) ||
+                                   !strncmp(de->d_name, "com.apple.Xprotect", 18) ||
+                                   !strcmp(de->d_name, "com.apple.MRTd.plist"))))) ||
+              (apple_agents && (!strncmp(de->d_name, "com.apple.XProtect", 18) ||
+                                !strncmp(de->d_name, "com.apple.Xprotect", 18) ||
+                                !strcmp(de->d_name, "com.apple.MRTd.plist"))) ||
               ((compact_agents || virtual_daemons) &&
-               pane_dependency::omit_desktop_job(de->d_name, virtual_daemons, local_services,
-                                                 static_backdrop, apple_push, extended, demand))) {
+               (profile.omit(de->d_name, virtual_daemons) ||
+                (profile.compact_12g && virtual_daemons &&
+                 !strcmp(de->d_name, "org.cups.cupsd.plist"))))) {
             pos = de->d_off;
             continue;
           }
@@ -2082,11 +2161,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_listxattr: case B_flistxattr: *out = Sys::ok(0); return true;
     case B_setsid:
+      if (loader::macos_profile()) { *out = create_session(); return true; }
       setsid();  // best effort on the host; the guest always becomes a session leader
       *out = proc::set_group(0, 0, true);
       return true;
     case B_setpgid: *out = proc::set_group(int(a[0]), int(a[1]), false); return true;
     case B_getsid: case B_getpgid: case B_getpgrp: {
+      if (n != B_getpgrp && int(a[0]) < 0 && loader::macos_profile()) {
+        *out = Sys::fail(d::EINVAL_);
+        return true;
+      }
       int group = proc::group_of(n == B_getpgrp ? 0 : int(a[0]), n == B_getsid);
       *out = group < 0 ? Sys::fail(d::ESRCH_) : Sys::ok(group);
       return true;

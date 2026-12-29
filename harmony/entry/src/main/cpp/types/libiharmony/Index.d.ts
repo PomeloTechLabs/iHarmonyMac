@@ -1,7 +1,8 @@
 export function setPanelSurface(surfaceId: string): boolean;
 export function reportMemoryLevel(level: number): boolean;
 export function reportHostDevices(percent: number, power: number, wifi: number, bluetooth: number,
-  bearer: number, audio: number, wifiUnit: number, rssi?: number, frequency?: number, name?: string): boolean;
+  bearer: number, audio: number, wifiUnit: number, rssi?: number, frequency?: number, name?: string,
+  linkSpeed?: number, security?: number, bssid?: string): boolean;
 export function start(filesDir: string, mode: string, resourceDir?: string, chipType?: string, compatibility?: boolean): number;
 export function stopSession(): number;
 export function inspectEnvironment(filesDir: string): string;

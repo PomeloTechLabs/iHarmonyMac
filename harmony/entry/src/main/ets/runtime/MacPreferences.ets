@@ -19,6 +19,7 @@ const KEY_CONTROLS: string = 'session_controls_v1';
 const KEY_INPUT_PROFILE: string = 'input_profile_v1';
 const KEY_SHARED_FOLDERS: string = 'shared_folders_v1';
 const KEY_HOST_START: string = 'last_host_start_v1';
+const KEY_WIFI_SHARING: string = 'wifi_sharing_v1';
 
 export class MacPreferences {
   private static store(context: common.UIAbilityContext): preferences.Preferences | null {
@@ -202,6 +203,28 @@ export class MacPreferences {
       const pref = MacPreferences.store(context);
       if (!pref) { return; }
       pref.putSync(KEY_SHARED_FOLDERS, JSON.stringify(folders));
+      void pref.flush();
+    } catch (_) {
+      // Non-fatal.
+    }
+  }
+
+  static loadWifiSharing(context: common.UIAbilityContext): boolean {
+    try {
+      const pref = MacPreferences.store(context);
+      if (!pref) { return true; }
+      const raw = pref.getSync(KEY_WIFI_SHARING, true);
+      return typeof raw === 'boolean' ? raw : true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static saveWifiSharing(context: common.UIAbilityContext, enabled: boolean): void {
+    try {
+      const pref = MacPreferences.store(context);
+      if (!pref) { return; }
+      pref.putSync(KEY_WIFI_SHARING, enabled);
       void pref.flush();
     } catch (_) {
       // Non-fatal.

@@ -2,16 +2,53 @@
 import hashlib
 import unittest
 
-from verify_preview import check_desktop_probe, check_device_bridge, check_helper_upgrade, HELPERS
+from verify_preview import check_desktop_probe, check_device_bridge, check_helper_upgrade, HELPERS, verify_update_call
 
 
 class DeviceBridge(unittest.TestCase):
+    def test_one_shot_claim_precedes_kernel_entry(self):
+        claim = "   840ac: 94045c8f  bl 0x19b650 <_ZN6idroid11system_jobs18claim_update_trialEPKc@plt>\n"
+        start = "   84634: 94045c29  bl 0x19b4d0 <_Z12ikernel_mainiPPc@plt>\n"
+        verify_update_call(start + claim + start)
+        for text in (start, start + claim, claim + claim + start, claim.replace(" bl ", " b ") + start):
+            with self.assertRaisesRegex(ValueError, "call missing"):
+                verify_update_call(text)
+
     def test_desktop_probe_isolation(self):
-        trial = b"macOS compat lookup role= macOS compat necp role= macOS compat delegated role="
+        prior = b"macOS compat lookup role= macOS compat necp role= macOS compat delegated role="
+        partial = prior + b" macOS compat admission kind= macOS compat fileport used="
+        prior_memory = partial + b" macOS compat service role="
+        trial = prior_memory + b" macOS compat memory role="
+        with self.assertRaisesRegex(ValueError, "missing or mixed desktop probe"):
+            check_desktop_probe(trial, prior_memory, True)
+        with self.assertRaisesRegex(ValueError, "unexpected desktop probe"):
+            check_desktop_probe(b"macOS compat memory role=", b"", False)
         check_desktop_probe(b"", b"", False)
         check_desktop_probe(trial, trial, True)
+        policy = b"macOS launchd event projections="
+        monitor = b"macOS launchd event manifests opened="
+        check_desktop_probe(policy, policy, False)
+        check_desktop_probe(trial + policy + monitor, trial + policy + monitor, True)
+        probe = trial + policy + monitor
+        unused = probe + b"macOS update lookup trial claimed= .hsm-r17-update-lookup-used"
+        update = unused + b"macOS imported desktop requested update lookup trial"
+        check_desktop_probe(update, update, True, True)
+        for left, right, active in ((probe, update, True), (update, probe, True),
+                                    (probe, probe, True), (update, update, False), (unused, unused, True),
+                                    (update, probe + b"macOS update lookup trial claimed=", True)):
+            with self.assertRaisesRegex(ValueError, "update lookup trial"):
+                check_desktop_probe(left, right, True, active)
+        with self.assertRaisesRegex(ValueError, "requires the desktop probe"):
+            check_desktop_probe(policy, policy, False, True)
+        with self.assertRaises(ValueError):
+            check_desktop_probe(policy + monitor, policy, False)
+        with self.assertRaises(ValueError):
+            check_desktop_probe(trial + policy + monitor, trial + policy, True)
         for expected in (False, True):
-            for pair in ((trial, b""), (b"", trial), (trial[:30], trial[:30])):
+            for pair in ((trial, b""), (b"", trial), (trial[:30], trial[:30]),
+                         (prior, prior), (partial, partial), (b"macOS compat service role=", b""),
+                         (b"", b"macOS compat admission kind="),
+                         (b"macOS compat fileport used=", b"")):
                 with self.subTest(pair=pair, expected=expected), self.assertRaises(ValueError):
                     check_desktop_probe(*pair, expected)
         with self.assertRaises(ValueError):

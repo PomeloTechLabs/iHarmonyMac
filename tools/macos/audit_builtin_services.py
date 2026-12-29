@@ -153,6 +153,7 @@ CHECKS = {
         ("LaunchAgents", "UserNotificationCenterAgent", "UNCUserNotificationAgent"),
     ],
     "widgets": [("LaunchAgents", "chronod", "chrono.widgetcenterconnection")],
+    "screen-capture": [("LaunchAgents", "replayd", "replayd")],
     "background_tasks": [("LaunchDaemons", "dasd", "duetactivityscheduler")],
 }
 
@@ -285,14 +286,14 @@ def compile_helper(source, output):
                     "-x", "c++", "-", "-o", str(output)], text=True, input=source, check=True)
 
 
-def settings_demand(firmware):
+def settings_demand(firmware, events=None):
     """Exercise the runtime projection, independently checking both hashes and full plist trees."""
     cache = "/System/Library/xpc/launchd.plist"
     raw_cache = firmware.regular_bytes(cache, 3 << 20)
     if not raw_cache:
         return {}
     source = r"""
-#include "mac_launch_demand.h"
+#include "mac_launch_events.h"
 #include <iostream>
 #include <iterator>
 #ifdef _WIN32
@@ -301,16 +302,35 @@ def settings_demand(firmware):
 #endif
 int main(int argc, char** argv) {
     using namespace idroid::launch_demand;
+    namespace events = idroid::launch_events;
+    if (argc == 2 && std::string_view(argv[1]) == "--events") {
+        std::cout << events::cache_digest << '\n';
+        for (const auto& item : events::entries)
+            std::cout << item.path << ' ' << item.original << ' ' << item.projected << '\n';
+        return 0;
+    }
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    if (argc == 3 && std::string_view(argv[1]) == "--events") {
+        auto verify = [](auto&, auto) { return true; }; // both hashes checked by Python
+        std::string bytes(std::istreambuf_iterator<char>(std::cin), {});
+        if (std::string_view(argv[2]) == cache.path) {
+            if (!events::prepare(bytes, [](auto&) { return true; }, verify)) return 1;
+        } else {
+            const auto* item = events::find(argv[2]);
+            if (!item || !events::project(*item, bytes, verify)) return 1;
+        }
+        std::cout.write(bytes.data(), bytes.size());
+        return 0;
+    }
     auto run = [&](const Manifest& item) {
         if (argc == 1) {
             std::cout << item.path << ' ' << item.original << ' ' << item.projected << '\n';
             return;
         }
         if (std::string_view(argv[1]) != item.path) return;
-#ifdef _WIN32
-        _setmode(_fileno(stdin), _O_BINARY);
-        _setmode(_fileno(stdout), _O_BINARY);
-#endif
         std::string bytes(std::istreambuf_iterator<char>(std::cin), {});
         // Python verifies the actual bytes crossing both pipe boundaries.
         if (project(item, bytes, [](auto&, auto) { return true; }))
@@ -335,6 +355,7 @@ int main(int argc, char** argv) {
                 raise ValueError(f"invalid projection for {path}")
             before, after = plistlib.loads(raw), plistlib.loads(out)
             if path == cache:
+                settings_bytes = out
                 original_cache, projected_cache = before, after
                 continue
             if (before != original_cache["LaunchDaemons"][path] or not before.get("MachServices")
@@ -347,6 +368,31 @@ int main(int argc, char** argv) {
             counts[before["Label"]] = len(before["MachServices"])
         if original_cache != projected_cache:
             raise ValueError("launchd cache does not match standalone projections")
+        if events is not None:
+            expected, *plans = subprocess.check_output([helper, "--events"], text=True).splitlines()
+            files = dict()
+            for row in plans:
+                path, original, projected = row.split()
+                raw = firmware.regular_bytes(path, 64 << 10)
+                if hashlib.sha256(raw).hexdigest() != original:
+                    return counts  # same fallback to the verified Settings group as the runtime
+                if path in files:
+                    raise ValueError(f"duplicate event plan for {path}")
+                files[path] = (raw, projected)
+            for path, (raw, digest) in files.items():
+                out = subprocess.check_output([helper, "--events", path], input=raw)
+                job = projected_cache["LaunchDaemons"][path]
+                if (job != plistlib.loads(raw) or not job.get("MachServices") or not job.get("LaunchEvents")
+                        or any(job.get(k) for k in ("RunAtLoad", "KeepAlive", "StartInterval",
+                                                   "StartCalendarInterval", "Disabled"))):
+                    raise ValueError(f"unexpected launch policy for {path}")
+                del job["LaunchEvents"]
+                if len(out) != len(raw) or hashlib.sha256(out).hexdigest() != digest or plistlib.loads(out) != job:
+                    raise ValueError(f"unexpected event projection for {path}")
+            out = subprocess.check_output([helper, "--events", cache], input=settings_bytes)
+            if hashlib.sha256(out).hexdigest() != expected or plistlib.loads(out) != projected_cache:
+                raise ValueError("event projection cache differs from standalone jobs")
+            events.update({p: len(projected_cache["LaunchDaemons"][p]["MachServices"]) for p in files})
         return counts
 
 
@@ -356,16 +402,25 @@ def visibility(entries, demand_ready=False):
 #include <iostream>
 #include <string>
 int main(int argc, char**) {
-    using idroid::pane_dependency::omit_desktop_job;
+    using idroid::system_jobs::LaunchProfile;
     const bool demand = argc > 1;
+    auto profile = [&](bool local, bool backdrop=false, bool push=false, bool extended=false) {
+        return LaunchProfile::prepare([&](std::string_view key) {
+            if (key=="MINE_TEST_VIRTUAL_DISPLAY") return true;
+            if (key=="MINE_TEST_LOCAL_SERVICES") return local;
+            if (key=="MINE_TEST_STATIC_BACKDROP") return backdrop;
+            if (key=="MINE_MAC_APPLE_PUSH") return push;
+            if (key=="MINE_MAC_APP_SERVICES") return extended;
+            return false;
+        }, [&] { return demand; });
+    };
+    const LaunchProfile profiles[] = {profile(false), profile(true), profile(true,true),
+                                      profile(true,false,true), profile(true,false,false,true)};
     for (std::string line; std::getline(std::cin,line);) {
         const bool daemon = line[0]=='D';
         const auto file = std::string_view(line).substr(1);
-        std::cout << !omit_desktop_job(file,daemon,false,false)
-                  << !omit_desktop_job(file,daemon,true,false,false,false,demand)
-                  << !omit_desktop_job(file,daemon,true,true,false,false,demand)
-                  << !omit_desktop_job(file,daemon,true,false,true,false,demand)
-                  << !omit_desktop_job(file,daemon,true,false,false,true,demand) << '\n';
+        for (const auto& state : profiles) std::cout << !state.omit(file,daemon);
+        std::cout << '\n';
     }
 }
 """
@@ -440,7 +495,8 @@ def audit(firmware):
                for name in firmware.names("/System/Library/" + domain, ".plist")]
     if not entries:
         raise ValueError("no system jobs found; expected System/Library/LaunchAgents or LaunchDaemons")
-    demand = settings_demand(firmware)
+    events = {}
+    demand = settings_demand(firmware, events)
     flags = visibility(entries, bool(demand))
     with ThreadPoolExecutor(max_workers=6) as pool:
         applications = list(pool.map(lambda p: bundle(firmware, p), apps))
@@ -458,11 +514,13 @@ def audit(firmware):
                "programs": dict(Counter(j["file"] for j in jobs)),
                "visible_jobs": {p: sum(j["visible"][p] for j in jobs) for p in PROFILES},
                "local_settings_on_demand_mach_services": demand,
+               "local_event_projections": len(events),
+               "local_event_mach_services": sum(events.values()),
                "dependency_checks": len(checks),
                "checks_with_issues": sum(bool(c["issues"]) for c in checks),
                "eligible_checks": {p: sum(p in c["eligible_in"] for c in checks) for p in PROFILES},
                "runtime": "unverified"}
-    return {"summary": summary, "dependencies": checks, "applications": applications,
+    return {"summary": summary, "local_events": events, "dependencies": checks, "applications": applications,
             "settings": settings, "jobs": jobs, "other_plists": other}
 
 

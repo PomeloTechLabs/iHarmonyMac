@@ -116,10 +116,21 @@ assert.equal(values.get('macHostWifi'), '未获取')
 const blocked = []
 wifi.isWifiActive = () => true
 wifi.ConnState = { CONNECTED: 4 }
-const connection = { connState: 4, rssi: -54, frequency: 5180, ssid: '测试 & Work' }
+const connection = {
+  connState: 4, rssi: -54, frequency: 5180, linkSpeed: 866,
+  bssid: '02:11:22:33:44:55', ssid: '测试 & Work'
+}
 const linked = () => { ++detailReads; return connection }
 wifi.getLinkedInfoSync = linked
+wifi.getScanInfoList = () => [{ bssid: '02:11:22:33:44:55', ssid: '测试 & Work', securityType: 5 }]
+// Before macHostWifiNetId is confirmed, details must not be read even when sharing is enabled.
 manager.setWifiSharing(true)
+await new Promise(resolve => setImmediate(resolve))
+assert.equal(values.get('macShareWifiName'), true)
+assert.equal(detailReads, 0)
+assert.equal(reports.at(-1).length, 7)
+// Disabling sharing prevents reading details even after macHostWifiNetId is set.
+manager.setWifiSharing(false)
 await new Promise(resolve => setImmediate(resolve))
 assert.equal(values.get('macShareWifiName'), false)
 values.set('macHostWifiNetId', netId)
@@ -131,46 +142,52 @@ const enable = async () => {
   await new Promise(resolve => setImmediate(resolve))
 }
 await enable()
-assert.deepEqual(reports.at(-1).slice(7), [-54, 5180, '测试 & Work'])
+assert.deepEqual(reports.at(-1).slice(7), [-54, 5180, '测试 & Work', 866, 4, '02:11:22:33:44:55'])
 assert(!Array.from(values.values()).some(v => String(v).includes(connection.ssid)))
 for (const name of ['<unknown ssid>', '***', 'a\nb', ' ', 'x'.repeat(33), '中'.repeat(11),
   ' <private> ', '<REDACTED>', '<hidden ssid>', '* * *', '\u2067x', '\ud800', '0x']) {
   connection.ssid = name
   await manager.refresh(true)
-  assert.deepEqual(reports.at(-1).slice(7), [-54, 5180, ''])
+  assert.deepEqual(reports.at(-1).slice(7), [-54, 5180, '', 866, 4, '02:11:22:33:44:55'])
 }
 connection.ssid = '中'.repeat(10) + 'OK'
 await manager.refresh(true)
 assert.equal(reports.at(-1)[9], connection.ssid)
-const short = () => {
-  assert.equal(values.get('macShareWifiName'), false)
+// Multicast/all-zero BSSIDs must be cleared.
+connection.bssid = '01:11:22:33:44:55'
+await manager.refresh(true)
+assert.equal(reports.at(-1)[12], '')
+connection.bssid = '02:11:22:33:44:55'
+const short = (expectShare = true) => {
+  assert.equal(values.get('macShareWifiName'), expectShare)
   assert.equal(reports.at(-1).length, 7)
 }
 connection.connState = 1
 await manager.refresh(true)
-short()
+short(true)
 connection.connState = 4
-// A changed default must fail closed before reading the name.
+// A changed default must fail closed before reading the name, while retaining user preference.
 const oldReads = detailReads
 netId++
 await enable()
-short()
+short(true)
 assert.equal(detailReads, oldReads)
 netId--
 for (const change of [() => { ++netId }, () => { iface = 'wlan1' }, () => { bearers = [1, 4] }]) {
   wifi.getLinkedInfoSync = () => { change(); return connection }
   await enable()
-  short()
+  short(true)
   netId = 11
   iface = 'wlan0'
   bearers = [1]
 }
 wifi.getLinkedInfoSync = () => { throw Error('unavailable') }
 await enable()
-short()
+short(true)
 wifi.getLinkedInfoSync = linked
 await enable()
 assert.equal(values.get('macShareWifiName'), true)
+assert.equal(reports.at(-1).length, 13)
 // Closing the switch must immediately retract all details and reject
 // a delayed worker carrying the previously authorized name and signal.
 const pendingResult = Promise.withResolvers()
@@ -179,11 +196,11 @@ taskpool.execute = () => pendingResult.promise
 const old = manager.refresh(true)
 taskpool.execute = execute
 manager.setWifiSharing(false)
-short()
+short(false)
 assert.equal(reports.at(-1)[6], 1)
-pendingResult.resolve([55, 1, 1, 1, 1, 0, -54, 5180, 65])
+pendingResult.resolve([55, 1, 1, 1, 1, 0, -54, 5180, 866, 4, 2, 17, 34, 51, 68, 85, 65])
 await old
-short()
+short(false)
 assert(!reports.some(r => r[9] === 'A'))
 manager.clearLinkDetails()
 assert.equal(reports.at(-1)[6], 0)

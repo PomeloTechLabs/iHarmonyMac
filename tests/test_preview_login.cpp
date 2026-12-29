@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "preview_login.h"
 #include "mac_boot.h"
+#include "mac_task_memory.h"
 #include <atomic>
 #include <cassert>
 #include <unistd.h>
@@ -8,6 +9,58 @@
 int main() {
   using namespace idroid::preview_login;
   using idroid::boot::Display;
+  {
+    DesktopRetry jobs{};
+    const auto s=DesktopRetry::second, start=100*s;
+    auto request=[&](const char* job, uint64_t dt, uint64_t input) {
+      return jobs.retry(job,start+dt,input ? start+input : 0);
+    };
+    assert(!request("com.apple.periodic",0,0));
+    assert(!request("com.apple.periodic",10*s,10*s));
+    assert(!request("com.apple.poll",10*s,10*s));
+    assert(!request("com.apple.late",10*s,8*s));
+    assert(!request("org.example",10*s,10*s));
+    assert(!request("com.apple.new",10*s,10*s));
+    assert(!request("com.apple.new",10*s+123,10*s));
+    assert(!request("com.apple.poll",11*s,10*s));
+    assert(!request("com.apple.poll",20*s,20*s));
+    assert(!request("com.apple.late",20*s,20*s));
+    assert(!request("com.apple.periodic",20*s,20*s));
+    assert(request("com.apple.new",20*s,20*s));
+    assert(!request("com.apple.new",20*s,20*s));
+    assert(!request("com.apple.new",30*s,30*s));
+    struct P {
+      bool used=true, exited=false, gui_client=false, content_worker=false, desktop_shell=true;
+      int host_pid=42, pid=12;
+      uint64_t start_ticks=100;
+      struct { unsigned euid=501; } cred;
+      const char* path=finder_path;
+    } table[3];
+    table[1].path="/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock";
+    table[2].used=false;
+    using Ledger=idroid::task_memory::ServiceBudget<512>;
+    Ledger::Total u{};
+    u.live=u.measured=150;
+    u.kib=2715148;
+    u.newest_ns=start;
+    auto fits=[&] { return jobs.fits(table,u,162,start,start-1,640); };
+    assert(u.defer(false,true,true) && fits());
+    assert(!jobs.fits(table,u,162,start,start,639));
+    assert(!jobs.fits(table,u,162,start,start-500000000ull,640));
+    u.measured--; assert(!fits()); u.measured++;
+    u.pending_kib=1; assert(!fits()); u.pending_kib=0;
+    u.newest_ns-=2*s; assert(!fits()); u.newest_ns=start;
+    u.live=u.measured=154; assert(!fits()); u.live=u.measured=151;
+    u.kib=2976ull<<10; assert(fits()); u.kib++; assert(!fits()); u.kib--;
+    table[1].exited=true; assert(!fits()); table[1].exited=false;
+    table[0].start_ticks=0; assert(!fits()); table[0].start_ticks=1;
+    table[2].used=true; table[2].gui_client=true; assert(!fits());
+    table[2].gui_client=false; table[2].content_worker=true; assert(!fits());
+    table[2].content_worker=false;
+    jobs.last_grant=start-14*s; assert(!fits());
+    jobs.last_grant=start-15*s; jobs.slot=2; jobs.pid=table[2].pid; assert(!fits());
+    table[2].pid++; assert(fits());
+  }
   for (bool compatible : {false, true}) for (bool small : {false, true})
     for (bool readback : {false, true}) for (bool legacy : {false, true}) {
       const auto display = Display::select(compatible, small, readback);

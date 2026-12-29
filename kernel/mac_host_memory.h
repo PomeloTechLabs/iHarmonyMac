@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "mac_task_memory.h"
+#include <cstdlib>
 #include <sys/sysinfo.h>
 
 namespace idroid::host_memory_stats {
@@ -17,10 +18,40 @@ struct Capacity {
     return static_cast<uint64_t>(static_cast<__uint128_t>(amount) * visible() / physical);
   }
 };
+constexpr bool tablet_12g_tier(uint64_t physical) {
+  return physical >= (10ull << 30) && physical < (14ull << 30);
+}
+constexpr bool pro_s_tier(uint64_t physical) {
+  return physical >= (20ull << 30) && physical < (28ull << 30);
+}
+constexpr bool compact_desktop_tier(uint64_t physical) {
+  return physical >= (10ull << 30) && physical < (28ull << 30);
+}
+// Compact imported desktops (12 GB tablets, 16 GB laptops, 24 GB Pro S)
+// benefit from the longer file-backed cache runs and capped guest RAM view.
+constexpr bool long_cache_runs(uint64_t physical, bool force_long, bool force_short) {
+  return force_long || (compact_desktop_tier(physical) && !force_short);
+}
+// HarmonyOS runs every guest task in the same app memory group. Advertise
+// a stable virtual machine size to guest allocators, never the changing
+// MemAvailable value. 12 GB hosts advertise 3 GiB; 16-24 GB hosts advertise
+// 4 GiB. It is neither a host quota nor an allocation limit.
+constexpr Capacity desktop_capacity(uint64_t physical, bool local) {
+  constexpr uint64_t gib=1ull<<30;
+  if (!local) return {physical, 0};
+  if (tablet_12g_tier(physical)) return {physical, 3*gib};
+  if (compact_desktop_tier(physical)) return {physical, 4*gib};
+  return {physical, 0};
+}
 inline Capacity capacity(uint64_t physical) {
 #if defined(MINE_GUEST_RAM_GIB)
   static_assert(MINE_GUEST_RAM_GIB >= 4 && MINE_GUEST_RAM_GIB <= 16);
   return {physical, uint64_t(MINE_GUEST_RAM_GIB) << 30};
+#elif defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+  static const bool local=std::getenv("MINE_TEST_VIRTUAL_DISPLAY") &&
+                          std::getenv("MINE_TEST_LOCAL_SERVICES") &&
+                          std::getenv("MINE_TEST_WINDOW_RESERVE");
+  return desktop_capacity(physical,local);
 #else
   return {physical, 0};
 #endif
@@ -29,6 +60,20 @@ inline Capacity capacity() {
   struct sysinfo si{};
   if (sysinfo(&si)) return {};
   return capacity(uint64_t(si.totalram) * si.mem_unit);
+}
+
+// Darwin's per-process availability query is advisory. Use the same
+// visible RAM as the other guest interfaces, never host swap or the
+// session's launch reservation. A valid low-memory sample can only
+// lower the estimate. Missing RSS is handled by the caller.
+constexpr uint64_t remaining_bytes(Capacity ram, uint64_t rss, uint64_t available = UINT64_MAX) {
+  const uint64_t total = ram.visible();
+  constexpr uint64_t floor = 1536ull << 20;
+  uint64_t limit = total / 2;
+  if (limit < floor) limit = floor;
+  if (limit > total) limit = total;
+  const auto remaining = rss >= limit ? 0 : limit - rss;
+  return available < remaining ? available : remaining;
 }
 // Counts are in guest pages, regardless of the host page size. These are
 // device statistics, never a headroom estimate for the application group.
@@ -40,6 +85,24 @@ inline uint32_t free_pages() {
   struct sysinfo si{};
   if (sysinfo(&si)) return 0;
   return pages(capacity(uint64_t(si.totalram)*si.mem_unit).project(uint64_t(si.freeram)*si.mem_unit));
+}
+
+// Darwin xsw_usage. Scale the host counters like HOST_VM_INFO on compact
+// desktops. This describes backing store, never extra launch headroom.
+struct SwapUsage {
+  uint64_t total{}, available{}, used{};
+  uint32_t page_size{16384}, encrypted{};
+};
+static_assert(sizeof(SwapUsage) == 32);
+inline bool swap_usage(const struct sysinfo& si, Capacity ram, SwapUsage& out) {
+  if (!si.mem_unit || si.freeswap > si.totalswap || si.totalswap > UINT64_MAX / si.mem_unit)
+    return false;
+  auto bytes = [&](uint64_t units) {
+    return ram.project(units * si.mem_unit) & ~uint64_t(16383);
+  };
+  const auto total = bytes(si.totalswap), available = bytes(si.freeswap);
+  out = {total, available, total - available};
+  return true;
 }
 
 // Estimate the host's available percentage from reclaimable and free
@@ -63,18 +126,32 @@ inline int read_level(FILE* f) {
   }
   return !ferror(f) && seen == 3 ? percent(available,total) : -1;
 }
+inline int read_level_text(const char* text) {
+  uint64_t total = 0, available = 0;
+  unsigned seen = 0;
+  bool bad = false;
+  task_memory::for_each_line(text, [&](const char* line) {
+    if (!strncmp(line,"MemTotal:",9)) {
+      if ((seen & 1) || !task_memory::kib(line+9,total)) { bad = true; return false; }
+      seen |= 1;
+    } else if (!strncmp(line,"MemAvailable:",13)) {
+      if ((seen & 2) || !task_memory::kib(line+13,available)) { bad = true; return false; }
+      seen |= 2;
+    }
+    return true;
+  });
+  return !bad && seen == 3 ? percent(available,total) : -1;
+}
 inline int level() {
-  if (FILE* f = fopen("/proc/meminfo","re")) {
-    const int result = read_level(f);
-    fclose(f);
+  char buf[8192];
+  size_t len = 0;
+  if (task_memory::read_proc_file("/proc/meminfo", buf, sizeof buf, len)) {
+    const int result = read_level_text(buf);
     if (result >= 0) return result;
   }
-  struct sysinfo si{};
-  if (!sysinfo(&si)) {
-    const int result = percent(si.freeram,si.totalram);
-    if (result >= 0) return result;
-  }
-  return 80;  // Preserve the previous fallback when both sources fail.
+  // sysinfo.freeram excludes reclaimable pages. Never use it as a
+  // substitute for MemAvailable when a desktop read is incomplete.
+  return 80;
 }
 
 struct Counts {
@@ -111,13 +188,39 @@ inline bool parse(FILE* f, Counts& out) {
          (seen & 192) == 192 ? pages(bytes[6]+bytes[7]) : 0};
   return true;
 }
+inline bool parse_text(const char* text, Counts& out) {
+  constexpr const char* names[] = {
+    "MemFree:", "Active:", "Inactive:", "Unevictable:",
+    "Active(file):", "Inactive(file):", "Active(anon):", "Inactive(anon):"
+  };
+  uint64_t bytes[8]{};
+  unsigned seen = 0;
+  bool bad = false;
+  task_memory::for_each_line(text, [&](const char* line) {
+    for (unsigned i = 0; i < 8; ++i) {
+      size_t n = strlen(names[i]);
+      if (strncmp(line, names[i], n)) continue;
+      if ((seen & (1u << i)) || !task_memory::kib(line+n, bytes[i])) { bad = true; return false; }
+      seen |= 1u << i;
+      break;
+    }
+    return true;
+  });
+  if (bad || (seen & 7) != 7 ||
+      bytes[4] > UINT64_MAX - bytes[5] || bytes[6] > UINT64_MAX - bytes[7]) return false;
+  out = {pages(bytes[0]), pages(bytes[1]), pages(bytes[2]), pages(bytes[3]),
+         (seen & 48) == 48 ? pages(bytes[4]+bytes[5]) : 0,
+         (seen & 192) == 192 ? pages(bytes[6]+bytes[7]) : 0};
+  return true;
+}
 inline Counts read_counts() {
   Counts c{};
-  FILE* f = fopen("/proc/meminfo", "re");
-  bool ok = f && parse(f, c);
-  if (f) fclose(f);
+  char buf[8192];
+  size_t len = 0;
+  const bool ok = task_memory::read_proc_file("/proc/meminfo", buf, sizeof buf, len) &&
+                  parse_text(buf, c);
   if (!ok) c.free = free_pages();
-#if defined(MINE_GUEST_RAM_GIB)
+#if defined(MINE_GUEST_RAM_GIB) || (defined(__OHOS__) && defined(MINE_TECH_PREVIEW))
   else c = c.project(capacity());
 #endif
   return c;

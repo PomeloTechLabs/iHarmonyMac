@@ -11,16 +11,41 @@
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
-// command < 0 selects dup2, otherwise F_DUPFD or F_DUPFD_CLOEXEC.
-int duplicate_fd(int from, int arg, int command);
+// command < 0 replaces a slot. flags are Darwin dup3 flags only.
+int duplicate_fd(int from, int arg, int command, int flags = 0);
 void socket_opened(int fd);
 void socket_listening(int fd);
 void socket_connecting(int fd);
 int close_fd(int fd);
 int set_status_flags(int fd, int flags);
+// A multi-step transfer must stop if either guest descriptor is closed
+// or replaced, even if the same number and inode come back before a wake.
+class TransferWatch {
+  TransferWatch* next;
+  bool replaced = false;
+  bool pinned = false;
+  friend void reset_after_exec();
+public:
+  const int file, socket;
+  TransferWatch(int input, int output);
+  ~TransferWatch();
+  TransferWatch(const TransferWatch&) = delete;
+  TransferWatch& operator=(const TransferWatch&) = delete;
+  bool live() const;
+  // Pin a validated regular file during a single file operation. Guest
+  // close and dup2 wait only on this fd, without holding the queue lock.
+  bool pin_file();
+  void unpin_file();
+  static void wait_file_locked(int fd);
+  ssize_t send(const void* data, size_t bytes) const;
+  static void forget_locked(int fd);
+};
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
 // In a new process: no knotes, kqueues or helper threads.
 void reset_after_fork();
+// An exec inside this process can still have retiring sibling threads.
+void reset_after_exec();
+bool watch_failed_spawn();
 trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369/374
 
 // Workqueue side: called when a worker starts or returns with KEVENT. Applies `changes`
@@ -37,7 +62,9 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
 // goes in the 8 bytes before it). 0 events: the workloop needs no thread now.
 int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
                      uint64_t data_buf, uint64_t data_size, uint64_t* data_left, bool returning,
-                     uint32_t thread);
+                     uint32_t thread, uint64_t thread_key);
+// Drop only the retiring thread's service claim, even after port name reuse.
+void workloop_retire(uint64_t id, uint64_t thread_key);
 
 // Applies changes to the workqueue kqueue only.
 void workq_apply(uint64_t changes, int nchanges);

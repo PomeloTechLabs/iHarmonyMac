@@ -87,6 +87,74 @@ struct PendingLogin {
 
 constexpr auto finder_path = "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder";
 
+// LaunchServices may need an unscoped XPC job before launchd has created
+// application.*. At that point there is no application PID to sponsor a
+// retry. Observe only final refusals, including those before any input.
+// A periodic job must not become interactive just because someone clicked.
+struct DesktopRetry {
+  static constexpr uint64_t second = 1000000000ull;
+  static constexpr unsigned cost_mib = 96;
+  struct Request {
+    uint64_t first{}, last{}, action{};
+    char label[128]{};
+  } pending[64]{};
+  uint64_t last_grant{};
+  int slot = -1, pid{};
+
+  bool retry(const char* label, uint64_t now, uint64_t action) {
+    if (!now || !label || std::strncmp(label,"com.apple.",10)) return false;
+    const auto n = strnlen(label,sizeof pending[0].label);
+    if (n<=10 || n==sizeof pending[0].label) return false;
+    Request* free = nullptr;
+    for (auto& r : pending) {
+      if (r.last>now) return false;
+      if (!r.last || now-r.last>40*second) {
+        if (!free) free=&r;
+        continue;
+      }
+      if (std::strcmp(r.label,label)) continue;
+      r.last=now;
+      if (!r.action || now-r.first<400000000ull) return false;
+      // Consume the first distinct retry. Do not turn a one-second poll
+      // or a later click on the desktop into a ten-second launchd retry.
+      r.action=0;
+      return now-r.first>=9*second && now-r.first<=15*second;
+    }
+    if (free) {
+      const bool recent = action && action<=now && now-action<2*second &&
+                          action>last_grant;
+      free->first=free->last=now;
+      free->action=recent ? action : 0;
+      std::memcpy(free->label,label,n+1);
+    }
+    return false;
+  }
+
+  // Only a spare ordinary position, never a web, GUI, or terminal slot.
+  // Preserve the launch burst, one free ordinary position and the full
+  // host margin. An executing proxy carries the normal agent reservation.
+  template<class Process, std::size_t N, class Usage>
+  bool fits(const Process (&table)[N], const Usage& u, unsigned ordinary,
+            uint64_t now, uint64_t checked, unsigned spare) const {
+    if (!checked || checked>now || now-checked>=500000000ull || spare!=640 ||
+        !u.newest_ns || now<u.newest_ns || now-u.newest_ns>=2*second ||
+        !u.live || u.live!=u.measured || ordinary<=8 || u.live>=ordinary-8 ||
+        u.pending_kib || !u.kib || u.kib>((3072ull-cost_mib)<<10) ||
+        (last_grant && (now<last_grant || now-last_grant<15*second))) return false;
+    if (std::size_t(slot)<N && table[slot].used && !table[slot].exited &&
+        table[slot].pid==pid) return false;
+    bool finder=false, dock=false;
+    for (const auto& p : table) {
+      if (!p.used || p.exited) continue;
+      if (p.gui_client || p.content_worker) return false;
+      if (!p.desktop_shell || p.host_pid<=1 || !p.start_ticks || p.cred.euid!=501) continue;
+      if (!std::strcmp(p.path,finder_path)) finder=true;
+      if (!std::strcmp(p.path,"/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock")) dock=true;
+    }
+    return finder && dock;
+  }
+};
+
 // Finder can be running while the first WindowManager job is still the
 // original xpcproxy. Observe this one launchd child under the process lock.
 // A later launch, exec, client or desktop permanently closes the window.

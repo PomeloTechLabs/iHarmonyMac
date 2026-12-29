@@ -24,8 +24,8 @@
 #include <string_view>
 #include <vector>
 #include <sys/stat.h>
-#if defined(__OHOS__)
-#include <fcntl.h>
+#if defined(__OHOS__) || defined(MINE_TEST_VIRTUAL_LINKS)
+#define MINE_HAS_VIRTUAL_LINKS 1
 #include <sys/syscall.h>
 #include <sys/xattr.h>
 #endif
@@ -33,6 +33,7 @@
 
 #include "darwin.h"
 #include "host_memory.h"
+#include "lock.h"
 #include "log.h"
 
 namespace idroid::path {
@@ -42,6 +43,9 @@ char g_root[kMax];
 char g_shm[kMax + 32];
 size_t g_root_len;
 char g_cwd[kMax] = "/";
+Lock cwd_lock;
+// Allocate a pathname only for threads that actually request an override.
+thread_local std::string thread_cwd;
 bool g_macos_paths;
 // Only a prefix of real directories is reusable. The epoch is inherited
 // across fork. Never remember misses, symlink targets or the final inode.
@@ -243,7 +247,7 @@ bool to_host(const char* guest, char* host) {
   return true;
 }
 
-#if defined(__OHOS__)
+#if defined(MINE_HAS_VIRTUAL_LINKS)
 // The disposable preview template ships with a virtual /etc/localtime
 // link. Leave the Data volume intact and respect a changed guest setting.
 constexpr std::string_view kTemplateTime = "/var/db/timezone/zoneinfo/US/Pacific";
@@ -252,6 +256,15 @@ struct stat zone_link{};
 bool template_link(const struct stat& st) {
   return !preview_zone.empty() && st.st_ino == zone_link.st_ino && st.st_dev == zone_link.st_dev &&
          st.st_ctim.tv_sec == zone_link.st_ctim.tv_sec && st.st_ctim.tv_nsec == zone_link.st_ctim.tv_nsec;
+}
+
+ssize_t link_value(char* value, ssize_t length, const struct stat& st) {
+  if (length == ssize_t(kTemplateTime.size()) && template_link(st) &&
+      !memcmp(value, kTemplateTime.data(), kTemplateTime.size())) {
+    memcpy(value, preview_zone.data(), preview_zone.size());
+    return static_cast<ssize_t>(preview_zone.size());
+  }
+  return length;
 }
 
 void apply_link_stat(struct stat* info, ssize_t length) {
@@ -265,12 +278,30 @@ void apply_path_link(const char* host, struct stat* info) {
     return lgetxattr(host, kLinkAttribute, nullptr, 0);
   }));
 }
+
+ssize_t descriptor_target(int fd, const struct stat& st, char* value, size_t size) {
+  ssize_t len = fgetxattr(fd, kLinkAttribute, value, size);
+  if (len >= 0 || errno != EBADF) return len;
+  // fgetxattr rejects O_PATH. Pin the marker inode while resolving
+  // its procfs handle. Never use the former filename or read its data.
+  const int pin = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (pin < 0) return -1;
+  char proc[48];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", pin);
+  struct stat pinned{};
+  if (!fstat(pin, &pinned) && pinned.st_dev == st.st_dev && pinned.st_ino == st.st_ino)
+    len = getxattr(proc, kLinkAttribute, value, size);
+  const int error = errno;
+  close(pin);
+  errno = error;
+  return len;
+}
 #endif
 
 }  // namespace
 
 bool virtual_link(const char* host) {
-#if defined(__OHOS__)
+#if defined(MINE_HAS_VIRTUAL_LINKS)
   return lgetxattr(host, kLinkAttribute, nullptr, 0) > 0;
 #else
   return false;
@@ -279,7 +310,7 @@ bool virtual_link(const char* host) {
 
 int lstat(const char* host, struct stat* info) {
   const int result = ::lstat(host, info);
-#if defined(__OHOS__)
+#if defined(MINE_HAS_VIRTUAL_LINKS)
   if (result == 0 && S_ISREG(info->st_mode))
     apply_path_link(host, info);
 #endif
@@ -290,33 +321,44 @@ int lstat(const char* host, struct stat* info) {
 // in the caller. Virtual symlinks have regular-file dirents on OHOS.
 bool directory_entry(int fd, const char* name, const char* host, uint64_t inode, struct stat* info) {
   if (fstatat(fd, name, info, AT_SYMLINK_NOFOLLOW) || info->st_ino != inode) return false;
-#if defined(__OHOS__)
+#if defined(MINE_HAS_VIRTUAL_LINKS)
   if (S_ISREG(info->st_mode)) apply_path_link(host, info);
 #endif
   return true;
 }
 
 void link_stat(int fd, struct stat* info) {
-#if defined(__OHOS__)
-  if (S_ISREG(info->st_mode)) apply_link_stat(info, fgetxattr(fd, kLinkAttribute, nullptr, 0));
+#if defined(MINE_HAS_VIRTUAL_LINKS)
+  if (S_ISREG(info->st_mode)) apply_link_stat(info, descriptor_target(fd, *info, nullptr, 0));
 #endif
 }
 
+ssize_t readlink_fd(int fd, char (&target)[kMax]) {
+  struct stat st{};
+  if (fstat(fd, &st)) return -1;
+  if (S_ISLNK(st.st_mode)) return ::readlinkat(fd, "", target, sizeof target);
+#if defined(MINE_HAS_VIRTUAL_LINKS)
+  if (S_ISREG(st.st_mode)) {
+    const auto len = descriptor_target(fd, st, target, sizeof target);
+    if (len > 0) return link_value(target, len, st);
+    if (len < 0 && errno != ENODATA && errno != ENOTSUP) return -1;
+  }
+#endif
+  errno = EINVAL;
+  return -1;
+}
+
 ssize_t readlink(const char* host, char* target, size_t size) {
-#if defined(__OHOS__)
+#if defined(MINE_HAS_VIRTUAL_LINKS)
   if (size == 0) {
     errno = EINVAL;
     return -1;
   }
   char value[kMax];
   ssize_t length = lgetxattr(host, kLinkAttribute, value, sizeof value);
-  if (!preview_zone.empty() && length == ssize_t(kTemplateTime.size()) &&
-      !memcmp(value, kTemplateTime.data(), kTemplateTime.size())) {
+  if (!preview_zone.empty() && length == ssize_t(kTemplateTime.size())) {
     struct stat st{};
-    if (!::lstat(host, &st) && template_link(st)) {
-      length = preview_zone.size();
-      memcpy(value, preview_zone.data(), preview_zone.size());
-    }
+    if (!::lstat(host, &st)) length = link_value(value, length, st);
   }
   if (length > 0) {
     const size_t copied = static_cast<size_t>(length) < size ? static_cast<size_t>(length) : size;
@@ -455,7 +497,7 @@ void configure_macos_firmlinks() {
 }
 
 bool configure_preview_timezone(const char* zone) {
-#if defined(__OHOS__)
+#if defined(MINE_HAS_VIRTUAL_LINKS)
   preview_zone.clear();
   if (!zone || !*zone || strlen(zone) > 96 || !has_macos_firmlinks()) return false;
   for (const char* c = zone; *c; ++c)
@@ -804,7 +846,43 @@ void init_console() {
 bool console_node(const char* host) {
   return host && g_console[0] && !strcmp(host, g_console);
 }
-const char* cwd() { return g_cwd; }
+void clear_thread_cwd() { thread_cwd.clear(); }
+
+static void adopt_cwd() {
+  if (thread_cwd.empty()) return;
+  strcpy(g_cwd, thread_cwd.c_str());
+  clear_thread_cwd();
+}
+
+pid_t fork_with_cwd(pid_t (*run)()) {
+  // The lock is process-private. Serialize the copy with process-wide chdir
+  // so neither the child nor a subsequent relative lookup sees a torn path.
+  pid_t pid;
+  int saved;
+  {
+    Hold hold(cwd_lock);
+    pid = run();
+    saved = errno;
+    if (!pid) adopt_cwd();
+  }
+  errno = saved;
+  return pid;
+}
+
+void adopt_exec_cwd() {
+  // Only the calling thread remains. Apply its directory before file actions.
+  new (&cwd_lock) Lock();
+  adopt_cwd();
+}
+
+static int set_directory(const char* resolved, bool thread_only) {
+  if (thread_only) thread_cwd = resolved;
+  else {
+    Hold hold(cwd_lock);
+    strcpy(g_cwd, resolved);
+  }
+  return 0;
+}
 
 // fd_guest_path derives the physical directory from /proc/self/fd, so its
 // parent components have already been resolved. Reuse it only if mapping
@@ -826,21 +904,35 @@ bool directory_mapping(int fd, const char* guest, char* mapped, uint64_t* inode)
   return false;
 }
 
-int chdir_fd(int fd, const char* guest) {
+int directory_name(int fd, const char* guest, char* resolved) {
   char mapped[kMax];
-  if (!directory_mapping(fd, guest, mapped)) return chdir(guest);
-  strcpy(g_cwd, guest);
+  if (directory_mapping(fd, guest, mapped)) {
+    strcpy(resolved, guest);
+    return 0;
+  }
+  struct stat opened{}, named{};
+  if (fstat(fd, &opened)) return darwin::err(errno);
+  if (!S_ISDIR(opened.st_mode)) return darwin::ENOTDIR_;
+  if (!guest || guest[0] != '/') return darwin::EBADF_;
+  if (int e = resolve(guest, true, mapped, resolved)) return e;
+  if (stat(mapped, &named)) return darwin::err(errno);
+  if (named.st_dev != opened.st_dev || named.st_ino != opened.st_ino) return darwin::ENOENT_;
   return 0;
 }
 
-int chdir(const char* guest) {
+int chdir_fd(int fd, const char* guest, bool thread_only) {
+  char resolved[kMax];
+  if (int e = directory_name(fd, guest, resolved)) return e;
+  return set_directory(resolved, thread_only);
+}
+
+int chdir(const char* guest, bool thread_only) {
   char host[kMax], resolved[kMax];
   if (int e = resolve(guest, true, host, resolved)) return e;
   struct stat st;
   if (stat(host, &st) != 0) return darwin::err(errno);
   if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
-  strcpy(g_cwd, resolved);
-  return 0;
+  return set_directory(resolved, thread_only);
 }
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
@@ -863,10 +955,15 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   size_t olen;
   if (path.front() == '/') {
     out[0] = '/'; out[1] = 0; olen = 1;
-  } else {
-    const char* b = base ? base : g_cwd;
+  } else if (base || !thread_cwd.empty()) {
+    const char* b = base ? base : thread_cwd.c_str();
     olen = strlen(b);
+    if (olen >= kMax) return darwin::ENAMETOOLONG_;
     memcpy(out, b, olen + 1);
+  } else {
+    Hold hold(cwd_lock);
+    olen = strlen(g_cwd);
+    memcpy(out, g_cwd, olen + 1);
   }
   int links = 0;
   size_t pos = 0;

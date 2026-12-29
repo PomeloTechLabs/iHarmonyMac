@@ -16,6 +16,7 @@
 #include "gen/trap_names.inc"
 #include "log.h"
 #include "signals.h"
+#include "mac_signal.h"
 #include "proc.h"
 #include "loader.h"
 #include "vm.h"
@@ -591,6 +592,22 @@ static void dispatch_call(ucontext_t* uc) {
   if ((n == gen::B_sigsuspend || n == gen::B_sigsuspend_nocancel ||
        n == gen::B_sigreturn || (n == gen::B_sigaction && a[0] == 20)) &&
       has_terminal() && terminal_signal(c, n, a)) return;
+  if (n==gen::B_sigreturn && loader::macos_profile() && c.th) {
+    auto& thread=c.th->signals;
+    if (!a[0] && (a[1]==0x40000000u || a[1]==0x80000000u)) {
+      thread.on_stack=a[1]==0x40000000u;
+      x[0]=0;
+      uc->uc_mcontext.pstate&=~(1ull<<29);
+      return;
+    }
+    const int error=mac_signal::resume(thread,uc->uc_mcontext,a[0],
+                                      uc==&c.th->fast_uc ? c.th->fast_q : nullptr);
+    if (error) {
+      x[0]=error;
+      uc->uc_mcontext.pstate|=1ull<<29;
+    }
+    return; // preserve the resumed x0 and carry flag
+  }
   Sys r = bsd(c, n, a);
 #if defined(__OHOS__) && !defined(NDEBUG)
   if (main_call.start) drag_meter::meter.finish(main_call, drag_meter::Bsd, n);

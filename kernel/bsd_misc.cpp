@@ -26,7 +26,8 @@
 
 #include "mac_hardware.h"
 #include "mac_persona.h"
-#include "mac_host_memory.h"
+#include "mac_audit.h"
+#include "mac_async_signal.h"
 #include "commpage.h"
 #include "loader.h"
 
@@ -81,12 +82,11 @@ PersonaTable* personas() {
   return g_personas;
 }
 
-#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+#if defined(MINE_MAC_FILEPORTS)
 Sys fileport_makeport(int fd, uint64_t name_out) {
-  uint32_t name=ipc::fileport_create(fd);
-  if (!name) return Sys::fail(d::err(errno));
-  memcpy(gp<uint8_t>(name_out),&name,sizeof name);
-  return Sys::ok(0);
+  if (reserved_endpoint(fd)) return Sys::fail(d::EBADF_);
+  const int error = ipc::fileport_create(fd, name_out);
+  return error ? Sys::fail(d::err(error)) : Sys::ok(0);
 }
 
 Sys fileport_makefd(uint32_t name) {
@@ -250,9 +250,13 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
       uint32_t cmd = static_cast<uint32_t>(a[0]);
-      if (loader::macos_profile() && (cmd == 1 || cmd == 2 || cmd == 35)) {
+      if (loader::macos_profile() && (cmd == 1 || cmd == 2 || cmd == 7 || cmd == 8 ||
+          (cmd >= 14 && cmd <= 17) || cmd == 35 || cmd == 100)) {
         *out = proc::memory_priority(cmd, static_cast<int32_t>(a[1]), static_cast<uint32_t>(a[2]),
                                     gp<void>(a[3]), a[4]);
+#if defined(MINE_DESKTOP_PROBE)
+        proc::observe_memory(cmd == 2 && (a[2] & 1) ? 106 : cmd, out->err);
+#endif
         return true;
       }
       switch (cmd) {
@@ -267,14 +271,21 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           return true;
       }
     }
+    case B_memorystatus_available_memory:
+      if (!loader::macos_profile()) return false;
+      *out = Sys::ok(ipc::self_memory_available_bytes());
+      return true;
     case B_memorystatus_get_level:
       if (loader::macos_profile()) {
-        int32_t level = host_memory_stats::level();
+        int32_t level = ipc::memory_available_percent();
         if (!vm::range_in_guest(a[0], sizeof level) ||
             copy_local(gp<int32_t>(a[0]), &level, sizeof level) != sizeof level)
           *out = Sys::fail(d::EFAULT_);
         else
           *out = Sys::ok();
+#if defined(MINE_DESKTOP_PROBE)
+        proc::observe_memory(107, out->err);
+#endif
         return true;
       }
       if (a[0]) { int32_t lvl = 80; memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
@@ -414,11 +425,29 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_csrctl:
       *out = Sys::fail(d::EPERM_);    // all protections on
       return true;
+    case B_record_system_event: {
+      if (!loader::macos_profile()) return false;
+      const int e=mac_audit::system_event(a[2],a[3]);
+      *out=e ? Sys::fail(e) : Sys::ok();
+      return true;
+    }
+    case B_getauid: case B_setauid: case B_audit: {
+      if (!g_macos_audit) return false;
+      const int e=n==B_audit ? mac_audit::audit(a[1]) : mac_audit::uid(a[0],n==B_setauid);
+      *out=e ? Sys::fail(e) : Sys::ok();
+      return true;
+    }
     case B_auditon: {
       constexpr uint64_t kGetSessionInfo = 32;  // A_GETSINFO_ADDR
       constexpr uint64_t kGetSessionFlags = 39;
       constexpr uint64_t kSetSessionFlags = 40;
       const uint64_t command = a[0];
+      if (g_macos_audit && (command==mac_audit::get_process || command==mac_audit::get_condition ||
+                            command==mac_audit::get_condition_old)) {
+        const int e=mac_audit::query(uint32_t(command),a[1],a[2]);
+        *out=e ? Sys::fail(e) : Sys::ok();
+        return true;
+      }
       if (!g_macos_audit ||
           (command != kGetSessionInfo && command != kGetSessionFlags && command != kSetSessionFlags)) {
         *out = Sys::ok();
@@ -501,11 +530,10 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_getaudit_addr: {
-      const proc::AuditInfo info = g_macos_audit ? proc::audit_info() : proc::AuditInfo{};
-      const size_t size = a[1] < sizeof(info) ? a[1] : sizeof(info);
-      const bool copied = size == 0 || (vm::range_in_guest(a[0], size) &&
-                          copy_local(gp<void>(a[0]), &info, size) == static_cast<ssize_t>(size));
-      *out = copied ? Sys::ok() : Sys::fail(d::EFAULT_);
+      const proc::AuditInfo empty{};
+      const int e=g_macos_audit ? mac_audit::current(a[0],a[1])
+          : mac_audit::store(a[0],&empty,std::min<uint64_t>(a[1],sizeof empty));
+      *out=e ? Sys::fail(e) : Sys::ok();
       return true;
     }
     case B_kas_info:
@@ -569,6 +597,11 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     case B_sigpending:
+      if (loader::macos_profile() && c.th) {
+        const int e=mac_signal::pending_set(*c.th,a[0]);
+        *out=e ? Sys::fail(e) : Sys::ok();
+        return true;
+      }
       if (a[0]) memset(gp<uint8_t>(a[0]), 0, 4);
       *out = Sys::ok();
       return true;

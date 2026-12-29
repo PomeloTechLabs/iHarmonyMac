@@ -16,6 +16,8 @@ inline int enable() {
 // original parent immutable for launch provenance and permission checks.
 struct State {
   bool adopted;
+  bool failed_spawn;  // No PID was returned to the guest for this child.
+  bool spawn_pending; // Child may bind its host PID before the parent commits.
   uint64_t exit_seen;
 };
 
@@ -31,7 +33,9 @@ unsigned adopt(Processes& processes, int departing) {
   for (auto& p : processes) {
     // Include an exited child whose original parent never waited for it.
     if (!p.used || p.pid <= 1 || p.pid == departing || parent(p) != departing) continue;
-    p.orphan = {true, 0};
+    p.orphan.adopted = true;
+    p.orphan.spawn_pending = false;  // No spawning parent left to commit.
+    p.orphan.exit_seen = 0;
     ++changed;
   }
   return changed;
@@ -39,7 +43,8 @@ unsigned adopt(Processes& processes, int departing) {
 
 template<class Process>
 bool monitor(const Process& p, int caller) {
-  return p.used && p.host_pid > 0 && parent(p) == caller && (!p.exited || p.orphan.adopted);
+  return p.used && p.host_pid > 0 && parent(p) == caller &&
+         (!p.exited || p.orphan.adopted || p.orphan.failed_spawn);
 }
 
 // Called only after waitid(WEXITED | WNOWAIT) confirms this host child is
@@ -48,8 +53,12 @@ bool monitor(const Process& p, int caller) {
 // releases a slot. The caller must successfully reap the exact child.
 template<class Process>
 bool collect(Process& p, int caller, int guest, int host, uint64_t now) {
-  if (caller != 1 || guest <= 1 || host <= 1 || !p.used || !p.exited ||
-      !p.orphan.adopted || p.host_pid != host || p.pid != guest || !now) return false;
+  if (guest <= 1 || host <= 1 || !p.used || !p.exited || parent(p) != caller ||
+      p.host_pid != host || p.pid != guest) return false;
+  // Only a successful spawn may have a guest waiter. A failed launch
+  // needs no adoption or grace period, but still requires an exact reap.
+  if (p.orphan.failed_spawn) return waitpid(host, nullptr, WNOHANG) == host;
+  if (caller != 1 || !p.orphan.adopted || !now) return false;
   auto& seen = p.orphan.exit_seen;
   if (!seen || now < seen) seen = now;
   if (now - seen < 2000000000ULL) return false;

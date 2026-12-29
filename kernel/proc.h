@@ -14,6 +14,7 @@
 
 namespace idroid::trap {
 bool has_terminal();
+Sys create_session();
 bool reserved_endpoint(int fd);
 bool launching_terminal();
 bool terminal_input(int fd);
@@ -24,6 +25,7 @@ namespace idroid::proc {
 
 // Sets up the process table with the first process (pid 1, task 0).
 void init_first(int32_t pid);
+bool ending();
 int32_t self_pid();
 void note_cow_text_kib(uint64_t kib);
 void publish_workqueue_count(uint32_t count);
@@ -54,6 +56,9 @@ trap::Sys kern_proc(unsigned n, int selector, int id, uint64_t buffer, uint64_t 
 int signal_terminal_job(int32_t session, int32_t group, uint64_t inode, int sig);
 trap::Sys set_group(int32_t pid, int32_t group, bool session);
 trap::Sys memory_priority(uint32_t cmd, int32_t pid, uint32_t flags, void* data, size_t size);
+#if defined(MINE_DESKTOP_PROBE)
+void observe_memory(unsigned operation, int error = 0);
+#endif
 trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg);
 uint32_t self_pidversion();
 #if defined(__OHOS__) && !defined(NDEBUG)
@@ -85,6 +90,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
+trap::Sys wait_id(const uint64_t* a);
 trap::Sys resource_usage(int who, uint64_t dest);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
 trap::Sys signal_by_token(int32_t pid, uint32_t version, int signum, bool terminate,
@@ -136,6 +142,8 @@ struct AuditInfo {
 };
 static_assert(sizeof(AuditInfo) == 48);
 AuditInfo audit_info();
+int set_audit_uid(uint32_t uid);
+int audit_info_for_pid(int32_t pid,AuditInfo& info);
 bool task_audit_token(int32_t pid, uint32_t token[8]);
 void sample_directory_service(int32_t pid);
 int audit_info_for_session(uint32_t asid, AuditInfo* info);
@@ -175,6 +183,7 @@ extern int g_nguest_env;
 extern const char* g_panel_env;
 // The persona a process runs in (kNoPersona: none, or no such process).
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
+uint32_t self_persona();
 uint32_t persona_of_pid(int32_t pid);
 bool coalitions_of_pid(int32_t pid, uint64_t* ids);
 int coalition_change(unsigned op, uint64_t& id, uint32_t flags);

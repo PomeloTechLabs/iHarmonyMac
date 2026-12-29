@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
+#include "stack_layout.h"
 #include "image_cdhash.h"
 #include "host_memory.h"
 #include "native_cache.h"
@@ -12,6 +13,11 @@
 #include "mac_cache_data.h"
 #include "mac_snapshot.h"
 #include "mac_pressure.h"
+#include "mac_host_memory.h"
+#if defined(__OHOS__)
+#include "mac_lazy_cache.h"
+#include <sys/uio.h>
+#endif
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -122,12 +128,25 @@ int g_nwr_maps = 0;
 int g_pac_snapshot = -1;
 uint64_t g_snapshot_ino = 0;
 unsigned g_snapshot_major = 0, g_snapshot_minor = 0;
+#if defined(__OHOS__)
+lazy_cache::SharedTable* g_lazy_table = nullptr;
+lazy_cache::LocalState g_lazy_local{};
+#endif
 bool restore_snapshot() {
   if (g_pac_snapshot < 0) return false;
+#if defined(__OHOS__)
+  const bool lazy_snap_ro = g_lazy_table && g_lazy_table->snap_ro_enabled != 0;
+#else
+  const bool lazy_snap_ro = false;
+#endif
   for (int i = 0; i < g_nwr_maps; ++i) {
     const auto& m = g_wr_maps[i];
+    if (lazy_snap_ro && (m.init_prot & 3) == 1) {
+      vm::mark(m.addr, m.size, true);
+      continue;
+    }
     void* dst = reinterpret_cast<void*>(m.addr);
-    if (reuse::map(dst, m.size, int(m.init_prot) & 3, MAP_PRIVATE | MAP_FIXED,
+    if (reuse::map(dst, m.size, int(m.init_prot) & 3, MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE,
              g_pac_snapshot, off_t(m.snapshot_offset)) != dst)
       fatal("remap PAC snapshot: %s", strerror(errno));
     vm::mark(m.addr, m.size, true);
@@ -275,7 +294,7 @@ bool shared_cache_text(uint64_t address, uint64_t length) {
 
 void* copy_executable(uint64_t addr, size_t rounded, int fd, uint64_t offset, size_t bytes, bool shared) {
   void* mapping = reuse::map(reinterpret_cast<void*>(addr), rounded, PROT_READ | PROT_WRITE,
-                       (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                       (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
   if (mapping == MAP_FAILED) return MAP_FAILED;
   auto* dest = static_cast<uint8_t*>(mapping);
   for (size_t done = 0; done < bytes;) {
@@ -480,10 +499,85 @@ cache_data::SourcePages input_pages;
 bool release_inputs=false;
 #endif
 
+bool g_lazy_boot_active = false;
+bool g_lazy_boot_overflow = false;
+bool g_initial_boot_done = false;
+uint32_t g_lazy_chunk_shift = lazy_cache::kDefaultChunkShift;
+
+bool reserve_lazy_text(uint64_t addr, uint64_t len, const char* host_path, uint64_t file_off) {
+  if (!g_lazy_boot_active || !g_lazy_table || g_lazy_boot_overflow) return false;
+  const int16_t fidx = g_lazy_table->add_file(host_path);
+  if (fidx < 0) {
+    g_lazy_boot_overflow = true;
+    return false;
+  }
+  const uint32_t saved_spans = g_lazy_table->span_count;
+  const uint32_t saved_chunks = g_lazy_table->chunk_count;
+  const uint64_t saved_lo = g_lazy_table->lo;
+  const uint64_t saved_hi = g_lazy_table->hi;
+  const uint64_t saved_total = g_lazy_table->total_bytes.load(std::memory_order_relaxed);
+  if (!g_lazy_table->add_span(addr, len, file_off, static_cast<uint16_t>(fidx), g_lazy_chunk_shift)) {
+    g_lazy_boot_overflow = true;
+    return false;
+  }
+  void* mapping = reuse::map(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
+                             MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+  if (mapping == MAP_FAILED) {
+    g_lazy_table->span_count = saved_spans;
+    g_lazy_table->chunk_count = saved_chunks;
+    g_lazy_table->lo = saved_lo;
+    g_lazy_table->hi = saved_hi;
+    g_lazy_table->total_bytes.store(saved_total, std::memory_order_relaxed);
+    g_lazy_boot_overflow = true;
+    return false;
+  }
+  return true;
+}
+
+int open_lazy_scan_fd(int* scan_fds, uint16_t fidx) {
+  if (!g_lazy_table || fidx >= g_lazy_table->file_count) return -1;
+  if (scan_fds[fidx] < 0) {
+    scan_fds[fidx] = open(g_lazy_table->files[fidx], O_RDONLY | O_CLOEXEC);
+  }
+  return scan_fds[fidx];
+}
+
+void close_lazy_scan_fds(int* scan_fds) {
+  if (!g_lazy_table) return;
+  for (uint32_t i = 0; i < g_lazy_table->file_count; ++i) {
+    if (scan_fds[i] >= 0) {
+      (void)posix_fadvise(scan_fds[i], 0, 0, POSIX_FADV_DONTNEED);
+      close(scan_fds[i]);
+      scan_fds[i] = -1;
+    }
+  }
+}
+
+bool eager_fill_lazy_range(int* scan_fds, uint64_t addr, uint64_t len) {
+  if (!g_lazy_table || !len) return false;
+  const uint64_t end = addr + len;
+  uint64_t cur = addr;
+  while (cur < end) {
+    const uint32_t c = g_lazy_table->find_chunk(cur);
+    if (c == lazy_cache::kNoChunk) return false;
+    const auto& ch = g_lazy_table->chunks[c];
+    if (g_lazy_table->chunk_state[c].load(std::memory_order_acquire) == lazy_cache::kEmpty) {
+      const uint16_t fidx = g_lazy_table->spans[ch.span_idx].file_idx;
+      const int fd = open_lazy_scan_fd(scan_fds, fidx);
+      if (fd < 0 || !lazy_cache::populate_chunk_rw(*g_lazy_table, c, fd, false, false, false))
+        return false;
+      g_lazy_table->chunk_eager[c] = 1;
+      g_lazy_table->chunk_state[c].store(lazy_cache::kReady, std::memory_order_release);
+    }
+    cur = ch.addr + ch.size;
+  }
+  return true;
+}
+
 // Start with the unmodified subcache as a read-only file mapping. Only
 // copy the complement of validated data pages into the normal shared
 // cache builder. This runs once, before the first task or any fixups.
-bool map_cache_data(const CacheMapping& cm, int fd, int file_error) {
+bool map_cache_data(const CacheMapping& cm, int fd, int file_error, const char* host_path) {
   static_assert(cache_data::page==vm::kPage);
   constexpr size_t limit=cache_data::max_ranges;
   const auto threshold=long_file_data ? cache_data::long_minimum : cache_data::minimum;
@@ -501,25 +595,36 @@ bool map_cache_data(const CacheMapping& cm, int fd, int file_error) {
   if (compact_file_data) cache_data::keep_large(spans,file_data_spans);
   if (spans.empty() || spans.size()>limit-file_data_spans) return false;
   const size_t before=pending_text.size();
+  const bool use_lazy = g_lazy_boot_active && g_lazy_table && !g_lazy_boot_overflow &&
+                        g_lazy_table->span_count + spans.size() + 1 <= lazy_cache::kMaxSpans;
 #if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
   // Stage the input views until the last copy succeeds. A fallback needs
   // the entire file again. Do not advise any retained file-backed span.
-  std::vector<cache_data::SourcePages::View> inputs(release_inputs ? spans.size()+1 : 0);
+  std::vector<cache_data::SourcePages::View> inputs(!use_lazy && release_inputs ? spans.size()+1 : 0);
 #endif
   uint64_t cursor=0, bytes=0;
   for (size_t i=0;i<=spans.size();++i) {
     const uint64_t end=i==spans.size() ? cm.size : spans[i].begin;
     if (end>cursor) {
       const auto len=end-cursor;
+      if (use_lazy) {
+        if (!reserve_lazy_text(cm.addr+cursor,len,host_path,cm.file_off+cursor)) {
+          pending_text.resize(before);
+          return false;
+        }
+        (void)posix_fadvise(fd,static_cast<off_t>(cm.file_off+cursor),static_cast<off_t>(len),
+                            POSIX_FADV_DONTNEED);
+      } else {
 #if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
-      if (release_inputs)
-        inputs[pending_text.size()-before].open_file(fd,cm.file_off+cursor,len);
+        if (release_inputs)
+          inputs[pending_text.size()-before].open_file(fd,cm.file_off+cursor,len);
 #endif
-      if (copy_executable(cm.addr+cursor,len,fd,cm.file_off+cursor,len,true)==MAP_FAILED) {
-        pending_text.resize(before);
-        return false; // caller replaces the entire view with the original layout
+        if (copy_executable(cm.addr+cursor,len,fd,cm.file_off+cursor,len,true)==MAP_FAILED) {
+          pending_text.resize(before);
+          return false; // caller replaces the entire view with the original layout
+        }
+        pending_text.push_back({cm.addr+cursor,len,cm.file_off+cursor,file_error});
       }
-      pending_text.push_back({cm.addr+cursor,len,cm.file_off+cursor,file_error});
     }
     if (i<spans.size()) {
       cursor=spans[i].end;
@@ -529,7 +634,7 @@ bool map_cache_data(const CacheMapping& cm, int fd, int file_error) {
   file_data_spans+=spans.size();
   file_data_bytes+=bytes;
 #if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
-  if (release_inputs)
+  if (!use_lazy && release_inputs)
     for (size_t i=before;i<pending_text.size();++i) input_pages.finish(inputs[i-before]);
 #endif
   return true;
@@ -591,6 +696,10 @@ bool pending_cache_page(uint64_t page, size_t len) {
   for (const auto& t : pending_text) {
     if (page >= t.addr && t.size >= len && page - t.addr <= t.size - len) return true;
   }
+  if (g_lazy_boot_active && g_lazy_table) {
+    const uint32_t c = g_lazy_table->find_chunk(page);
+    if (c != lazy_cache::kNoChunk && g_lazy_table->chunk_eager[c]) return true;
+  }
   return false;
 }
 #endif
@@ -615,7 +724,7 @@ void map_cache_file(const char* host_path, bool first) {
     // mprotect when it must. TPRO hardware is not there: dyld is told so (no
     // dyld_hw_tpro in apple[]).
     void* r = reuse::map(reinterpret_cast<void*>(cm.addr), cm.size, to_host_prot(cm.init_prot),
-                   MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
+                   MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, fd, static_cast<off_t>(cm.file_off));
 #if defined(__OHOS__)
     if (r == MAP_FAILED && (cm.init_prot & 4)) {
       const int file_error = errno;
@@ -623,27 +732,36 @@ void map_cache_file(const char* host_path, bool first) {
       const int prot = to_host_prot(cm.init_prot);
       const bool batch=share && !g_native_root.empty() && prot==(PROT_READ|PROT_EXEC) &&
                        !((cm.addr|cm.size)&(vm::kPage-1));
-      const bool split=batch && g_macos && !first && !cache_images.empty() &&
-                       map_cache_data(cm,fd,file_error);
+      const bool split=!g_lazy_boot_active && batch && g_macos && !first && !cache_images.empty() &&
+                       map_cache_data(cm,fd,file_error,host_path);
+      const bool lazy=!split && batch && !first && g_lazy_boot_active && !g_lazy_boot_overflow;
 #if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
       cache_data::SourcePages::View source;
-      const bool measure=release_inputs && batch && !split;
+      const bool measure=release_inputs && batch && !split && !lazy;
       if (measure) source.open_file(fd,cm.file_off,cm.size);
 #endif
-      r = split ? reinterpret_cast<void*>(cm.addr)
-                : copy_executable(cm.addr, cm.size, fd, cm.file_off, cm.size, share);
+      bool reserved_lazy = false;
+      if (split) {
+        r = reinterpret_cast<void*>(cm.addr);
+      } else if (lazy && reserve_lazy_text(cm.addr, cm.size, host_path, cm.file_off)) {
+        r = reinterpret_cast<void*>(cm.addr);
+        reserved_lazy = true;
+      } else {
+        r = copy_executable(cm.addr, cm.size, fd, cm.file_off, cm.size, share);
+      }
       if (r != MAP_FAILED) {
 #if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
         if (measure) input_pages.finish(source);
 #endif
         if (g_native_root.empty()) restore_block_abi(cm);
         if (batch) {
-          if (!split) pending_text.push_back({cm.addr, cm.size, cm.file_off, file_error});
+          if (!split && !reserved_lazy) pending_text.push_back({cm.addr, cm.size, cm.file_off, file_error});
         } else {
           finish_cache_text(r, cm.size, prot, file_error, host_path, cm.addr, cm.file_off, share);
         }
         if (share) g_shared_cache_text.push_back({cm.addr, cm.addr + cm.size});
-        ILOG(kLoad, "%s shared-cache code at %#llx", share ? "shared" : "copied",
+        ILOG(kLoad, "%s shared-cache code at %#llx",
+             reserved_lazy ? "lazy" : (share ? "shared" : "copied"),
              (unsigned long long)cm.addr);
       }
     }
@@ -683,6 +801,17 @@ void map_cache_file(const char* host_path, bool first) {
       } else {
         g_cache_overflow = true;
       }
+#if defined(__OHOS__)
+      if (g_lazy_boot_active && g_lazy_table && !g_lazy_boot_overflow &&
+          !(cm.init_prot & 4) && !(cm.max_prot & 2) && !(cm.init_prot & 2) &&
+          !(first && cm.file_off == 0) && !((cm.addr | cm.size) & (vm::kPage - 1))) {
+        const int16_t fidx = g_lazy_table->add_file(host_path);
+        if (fidx >= 0) {
+          (void)g_lazy_table->add_ro_span(cm.addr, cm.size, cm.file_off,
+                                          static_cast<uint16_t>(fidx), lazy_cache::kRoChunkShift);
+        }
+      }
+#endif
     }
     ILOG(kLoad, "cache %s: %#llx+%#llx prot %u", strrchr(host_path, '/') + 1,
          (unsigned long long)cm.addr, (unsigned long long)cm.size, cm.init_prot);
@@ -701,6 +830,11 @@ void map_cache_file(const char* host_path, bool first) {
     g_cache.dev = static_cast<uint32_t>(trap::volume_dev(host_path));
     g_cache.ino = st.st_ino;
   }
+#if defined(__OHOS__)
+  else if (g_lazy_boot_active) {
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  }
+#endif
   close(fd);
 }
 
@@ -713,7 +847,7 @@ void make_dynamic_region(const char* guest_dir) {
   uint64_t addr = g_cache.base + g_cache.dynamic_offset;
   uint64_t len = vm::round_up(g_cache.dynamic_size);
   if (reuse::map(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
-           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED)
     fatal("dynamic region: %s", strerror(errno));
   vm::mark(addr, len, true);
   auto* p = reinterpret_cast<uint8_t*>(addr);
@@ -781,6 +915,15 @@ bool is_safe_svc_next(uint32_t next) {
          (next & 0xFF00001Fu) == 0x54000003u ||      // b.lo
          (next & 0xFF00001Fu) == 0x54000002u;        // b.hs
 }
+
+// The fast return uses x17 as its jump target. A sigreturn stub restores
+// the interrupted instruction's x17 and FP state too, so keep the normal
+// signal entry for the arm64 mov w16/x16, #184; svc #0x80 sequence.
+constexpr bool restores_context(uint32_t previous) {
+  return (previous & 0x7fffffffu) == (0x52800010u | (184u<<5));
+}
+static_assert(restores_context(0xd2801710u) && restores_context(0x52801710u) &&
+              !restores_context(0xd28016f0u));
 
 // Finds a free guest range of `len` bytes in the shared region within ARM64 `b` range
 // (±120 MiB) of every address in [lo, hi).
@@ -935,6 +1078,11 @@ void patch_shared_cache_fast_svc() {
   // capacity hint only. Unknown layouts can still grow the vector.
   if (g_macos && !g_native_root.empty()) word_patches.reserve(72 * 1024);
   size_t total_svc = 0, total_tpidr = 0;
+#if defined(__OHOS__)
+  int scan_fds[lazy_cache::kMaxFiles];
+  for (uint32_t i = 0; i < lazy_cache::kMaxFiles; ++i) scan_fds[i] = -1;
+  std::vector<uint8_t> lazy_cmd_buf;
+#endif
 
   for (uint32_t idx = 0; idx < images[1]; ++idx) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
@@ -952,9 +1100,33 @@ void patch_shared_cache_fast_svc() {
     if (!do_svc && !do_tpidr && !iokit_svc && g_native_root.empty()) continue;
 
     uint32_t mh[8];
-    memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
-    if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
-    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
+    const uint8_t* cmds = nullptr;
+    bool in_lazy_span = false;
+#if defined(__OHOS__)
+    uint16_t lazy_fidx = 0;
+    uint64_t lazy_foff = 0;
+    if (g_lazy_boot_active && g_lazy_table && !g_lazy_boot_overflow &&
+        g_lazy_table->file_location(info.address, lazy_fidx, lazy_foff)) {
+      in_lazy_span = true;
+      const int fd = open_lazy_scan_fd(scan_fds, lazy_fidx);
+      if (fd < 0 || !lazy_cache::pread_full(fd, reinterpret_cast<uint8_t*>(mh), sizeof mh, lazy_foff)) {
+        g_lazy_boot_overflow = true;
+        continue;
+      }
+      if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
+      lazy_cmd_buf.resize(mh[5]);
+      if (mh[5] && !lazy_cache::pread_full(fd, lazy_cmd_buf.data(), mh[5], lazy_foff + 32)) {
+        g_lazy_boot_overflow = true;
+        continue;
+      }
+      cmds = lazy_cmd_buf.data();
+    } else
+#endif
+    {
+      memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
+      if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
+      cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
+    }
 
     std::vector<uint64_t> svc_sites;
     for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
@@ -970,6 +1142,18 @@ void patch_shared_cache_fast_svc() {
             uint64_t ssize = rd<uint64_t>(sect + 40);
             uint32_t sflags = rd<uint32_t>(sect + 64);
             if (!(sflags & 0x80000400u) || ssize < 4) continue;
+#if defined(__OHOS__)
+            if (in_lazy_span) {
+              if (!g_lazy_table->add_code_range(saddr, saddr + ssize)) {
+                g_lazy_boot_overflow = true;
+              }
+              if (!do_svc && !do_tpidr && !iokit_svc) continue;
+              if (!eager_fill_lazy_range(scan_fds, saddr, ssize)) {
+                g_lazy_boot_overflow = true;
+                continue;
+              }
+            }
+#endif
             const auto* w = reinterpret_cast<const uint32_t*>(saddr);
             uint64_t nw = ssize / 4;
             for (uint64_t i = 0; i < nw; ++i) {
@@ -984,7 +1168,7 @@ void patch_shared_cache_fast_svc() {
                 if (iokit_svc) ILOG(kLoad, "macOS IOKit SVC at %#llx",
                                     static_cast<unsigned long long>(saddr + i * 4));
                 if (g_fast_svc && (!g_tls_svc || !strcmp(name, "/usr/lib/system/libsystem_kernel.dylib")) &&
-                    i + 1 < nw && is_safe_svc_next(w[i + 1]))
+                    i + 1 < nw && is_safe_svc_next(w[i + 1]) && !(i && restores_context(w[i-1])))
                   svc_sites.push_back(saddr + i * 4);
                 else if (g_breakpoint_svc)
                   word_patches.emplace_back(saddr + i * 4, kGuestSvcBreak);
@@ -1024,6 +1208,19 @@ void patch_shared_cache_fast_svc() {
   }
 
   patch_pages_words(word_patches);
+#if defined(__OHOS__)
+  if (g_lazy_boot_active && g_lazy_table) {
+    g_lazy_table->sort_code_ranges();
+    for (uint32_t c = 0; c < g_lazy_table->chunk_count; ++c) {
+      if (!g_lazy_table->chunk_eager[c]) continue;
+      const auto& ch = g_lazy_table->chunks[c];
+      total_tpidr += lazy_cache::patch_tpidrro_in_chunk(
+          reinterpret_cast<uint8_t*>(ch.addr), ch.addr, ch.size,
+          g_lazy_table->code_ranges, g_lazy_table->code_count);
+    }
+    close_lazy_scan_fds(scan_fds);
+  }
+#endif
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 
@@ -1414,7 +1611,7 @@ static unsigned classify_fault_addr(uint64_t addr) {
   }
   if (application_images.lookup(addr).image.arch != mac_abi::Architecture::Unknown) return 4;  // app_text
   const uint64_t wide = vm::wide_base();
-  if (wide && addr >= wide && addr - wide < vm::kWideSize) return 6;  // wide window
+  if (wide && addr >= wide && addr - wide < vm::wide_size) return 6;  // wide window
   if (vm::in_guest(addr)) return 5;  // guest_other (heap/stack/mmap)
   return 8;  // host address
 }
@@ -1497,6 +1694,32 @@ void map_shared_cache(const char* guest_dir) {
   const char* long_data=getenv("MINE_TEST_CACHE_LONG");
   long_file_data=compact_file_data && long_data && strcmp(long_data,"0");
 #endif
+  g_lazy_boot_active = false;
+  g_lazy_boot_overflow = false;
+  if (!g_initial_boot_done && g_macos && !g_native_root.empty() &&
+      getenv("MINE_TEST_VIRTUAL_DISPLAY")) {
+    const char* lazy_env = getenv("MINE_TEST_LAZY_CACHE");
+    if (lazy_env && !strcmp(lazy_env, "1")) {
+      struct sysinfo si{};
+      const uint64_t phys = !sysinfo(&si) ? uint64_t(si.totalram) * si.mem_unit : 0;
+      g_lazy_chunk_shift = host_memory_stats::tablet_12g_tier(phys)
+          ? lazy_cache::kCompactChunkShift
+          : lazy_cache::kDefaultChunkShift;
+      if (const char* shift_env = getenv("MINE_TEST_LAZY_CACHE_SHIFT")) {
+        const int parsed = atoi(shift_env);
+        if (parsed >= int(lazy_cache::kMinChunkShift) && parsed <= int(lazy_cache::kMaxChunkShift))
+          g_lazy_chunk_shift = static_cast<uint32_t>(parsed);
+      }
+      g_lazy_table = shm::make<lazy_cache::SharedTable>();
+      if (g_lazy_table) {
+        g_lazy_table->chunk_shift = g_lazy_chunk_shift;
+        const long pg = sysconf(_SC_PAGESIZE);
+        g_lazy_table->page_size = (pg == 4096 || pg == 16384) ? static_cast<uint32_t>(pg) : 4096u;
+        g_lazy_local.reset();
+        g_lazy_boot_active = true;
+      }
+    }
+  }
 #endif
   g_nknown = 0;
   g_cache = SharedCache{};
@@ -1540,6 +1763,12 @@ void map_shared_cache(const char* guest_dir) {
         g_slides.data != 5065652) fatal("slide counts differ from offline 26B131 inventory");
   }
   if (!g_macos && gpu::present()) restore_metal_compositor();
+#if defined(__OHOS__)
+  if (g_lazy_boot_active && g_lazy_table) {
+    g_lazy_table->cache_base = g_cache.base;
+    g_lazy_table->sort_spans();
+  }
+#endif
   patch_shared_cache_fast_svc();
 #if defined(__OHOS__)
 #ifndef NDEBUG
@@ -1562,6 +1791,231 @@ void map_shared_cache(const char* guest_dir) {
     // intact. Private copies must never receive this advice.
     if (madvise(base, t.size, MADV_DONTNEED) == 0) unmapped_ptes += t.size;
   }
+  if (g_lazy_boot_active && g_lazy_table) {
+    auto fallback_eager = [&]() {
+      int fds[lazy_cache::kMaxFiles];
+      for (uint32_t i = 0; i < lazy_cache::kMaxFiles; ++i) fds[i] = -1;
+      for (uint32_t c = 0; c < g_lazy_table->chunk_count; ++c) {
+        const auto& ch = g_lazy_table->chunks[c];
+        if (g_lazy_table->chunk_state[c].load(std::memory_order_acquire) == lazy_cache::kEmpty) {
+          const uint16_t fidx = g_lazy_table->spans[ch.span_idx].file_idx;
+          const int fd = open_lazy_scan_fd(fds, fidx);
+          if (fd < 0 || !lazy_cache::populate_chunk_rw(*g_lazy_table, c, fd, true, false, false))
+            fatal("lazy cache fallback failed on chunk %u", c);
+        }
+        auto* base = reinterpret_cast<void*>(ch.addr);
+        finish_cache_text(base, ch.size, PROT_READ | PROT_EXEC, 0,
+                          "native shared cache fallback", ch.addr, ch.file_off, true, &sparse);
+        if (madvise(base, ch.size, MADV_DONTNEED) == 0) unmapped_ptes += ch.size;
+      }
+      close_lazy_scan_fds(fds);
+      g_lazy_table = nullptr;
+      g_lazy_local.reset();
+      ILOG(kLoad, "macOS lazy cache fell back to eager population");
+    };
+    if (g_lazy_boot_overflow || !g_lazy_table->chunk_count) {
+      fallback_eager();
+    } else {
+      uint64_t eager_bytes = 0;
+      for (uint32_t c = 0; c < g_lazy_table->chunk_count; ++c) {
+        if (!g_lazy_table->chunk_eager[c]) continue;
+        const auto& ch = g_lazy_table->chunks[c];
+        auto* base = reinterpret_cast<void*>(ch.addr);
+        // Keep spans uniform RW before forking filler so shadow-alias mremap
+        // sees a single unsplit VMA per span.
+        __builtin___clear_cache(static_cast<char*>(base), static_cast<char*>(base) + ch.size);
+        if (sparse.page > 0 && !sparse.error) {
+          sparse.skipped += pressure::sparse_zeros(base, ch.size, sparse.page, [&](void* p, size_t n) {
+            if (madvise(p, n, MADV_REMOVE)) { sparse.error = errno; return false; }
+            ++sparse.runs;
+            return true;
+          });
+        }
+        if (madvise(base, ch.size, MADV_DONTNEED) == 0) unmapped_ptes += ch.size;
+        g_lazy_table->spans[ch.span_idx].has_eager = 1;
+        g_lazy_table->eager_chunks.fetch_add(1, std::memory_order_relaxed);
+        eager_bytes += ch.size;
+      }
+      const pid_t parent_pid = getpid();
+      const pid_t filler = ::fork();
+      if (filler == 0) {
+        for (int i = 0; i < g_nwr_maps; ++i) {
+          (void)munmap(reinterpret_cast<void*>(g_wr_maps[i].addr), g_wr_maps[i].size);
+        }
+        for (uint32_t s = 0; s < g_lazy_table->ro_span_count; ++s) {
+          (void)munmap(reinterpret_cast<void*>(g_lazy_table->ro_spans[s].addr),
+                       g_lazy_table->ro_spans[s].size);
+        }
+        lazy_cache::run_filler_loop(g_lazy_table, parent_pid);
+      }
+      bool filler_ok = false;
+      if (filler > 0) {
+        for (unsigned attempt = 0; attempt < 25; ++attempt) {
+          if (g_lazy_table->filler_ready.load(std::memory_order_acquire) == 1) {
+            filler_ok = true;
+            break;
+          }
+          timespec ts{0, 200000000L};
+          lazy_cache::futex_wait_shared(&g_lazy_table->filler_ready, 0, &ts);
+        }
+      }
+      if (!filler_ok) {
+        if (filler > 0) (void)kill(filler, SIGKILL);
+        fallback_eager();
+      } else {
+        // First transition every unsplit lazy span to PROT_READ|PROT_EXEC.
+        for (uint32_t s = 0; s < g_lazy_table->span_count; ++s) {
+          const auto& sp = g_lazy_table->spans[s];
+          void* ptr = reinterpret_cast<void*>(sp.addr);
+          if (::mprotect(ptr, sp.size, PROT_READ | PROT_EXEC) != 0) {
+            lazy_cache::request_ohos_jit(g_lazy_local);
+            if (::mprotect(ptr, sp.size, PROT_READ | PROT_EXEC) != 0)
+              fatal("lazy cache span RX %#llx+%#llx: %s",
+                    (unsigned long long)sp.addr, (unsigned long long)sp.size, strerror(errno));
+          }
+        }
+        // Try setting up untouched RX shadow aliases outside guest VA so guest
+        // mappings can be collapsed via MAP_FIXED PROT_NONE (free_pgtables) and
+        // restored in one mremap(old_size=0) syscall.
+        uint64_t total_alias = 0;
+        for (uint32_t s = 0; s < g_lazy_table->span_count; ++s)
+          total_alias += g_lazy_table->spans[s].size;
+        uint64_t alias_base = 0;
+        constexpr uint64_t kAliasStep = 4ull << 30;
+        constexpr uint64_t kAliasHi = 0x7180000000ull;  // below kMacHeapLo
+        const uint64_t wide_lo = vm::wide_start;
+        const uint64_t wide_hi = wide_lo ? wide_lo + vm::wide_size : 0;
+        if (total_alias > 0) {
+          for (uint64_t cand = vm::kGuestHi; cand + total_alias <= kAliasHi; cand += kAliasStep) {
+            if (wide_lo && cand < wide_hi && cand + total_alias > wide_lo) continue;
+            void* r = ::mmap(reinterpret_cast<void*>(cand), total_alias, PROT_NONE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+            if (r == reinterpret_cast<void*>(cand)) {
+              alias_base = cand;
+              break;
+            }
+            if (r != MAP_FAILED) ::munmap(r, total_alias);
+          }
+        }
+        bool alias_ok = (alias_base != 0);
+        uint32_t moved = 0;
+        if (alias_ok) {
+          uint64_t cur = alias_base;
+          for (; moved < g_lazy_table->span_count; ++moved) {
+            auto& sp = g_lazy_table->spans[moved];
+            void* dst = reinterpret_cast<void*>(cur);
+            if (::mremap(reinterpret_cast<void*>(sp.addr), sp.size, sp.size,
+                         MREMAP_MAYMOVE | MREMAP_FIXED, dst) != dst) {
+              alias_ok = false;
+              break;
+            }
+            sp.alias_addr = cur;
+            cur += sp.size;
+          }
+        }
+        if (alias_ok) {
+          for (uint32_t s = 0; s < g_lazy_table->span_count; ++s) {
+            const auto& sp = g_lazy_table->spans[s];
+            void* r = ::mmap(reinterpret_cast<void*>(sp.addr), sp.size, PROT_NONE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+            if (r != reinterpret_cast<void*>(sp.addr)) {
+              alias_ok = false;
+              break;
+            }
+          }
+        }
+        if (alias_ok) {
+          // Verify zero-length mremap aliasing works on this kernel by mapping
+          // eager chunks (or chunk 0 if none are eager).
+          bool verified_mremap = false;
+          for (uint32_t c = 0; c < g_lazy_table->chunk_count; ++c) {
+            if (!g_lazy_table->chunk_eager[c]) continue;
+            const auto& ch = g_lazy_table->chunks[c];
+            const auto& sp = g_lazy_table->spans[ch.span_idx];
+            void* src = reinterpret_cast<void*>(sp.alias_addr + (ch.addr - sp.addr));
+            void* dst = reinterpret_cast<void*>(ch.addr);
+            if (::mremap(src, 0, ch.size, MREMAP_MAYMOVE | MREMAP_FIXED, dst) != dst) {
+              alias_ok = false;
+              break;
+            }
+            g_lazy_local.mark_rx_eager(c);
+            verified_mremap = true;
+          }
+          if (alias_ok && !verified_mremap && g_lazy_table->chunk_count > 0) {
+            const auto& ch = g_lazy_table->chunks[0];
+            const auto& sp = g_lazy_table->spans[ch.span_idx];
+            void* dst = reinterpret_cast<void*>(ch.addr);
+            if (::mremap(reinterpret_cast<void*>(sp.alias_addr), 0, ch.size,
+                         MREMAP_MAYMOVE | MREMAP_FIXED, dst) == dst) {
+              (void)::mmap(dst, ch.size, PROT_NONE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+            } else {
+              alias_ok = false;
+            }
+          }
+        }
+        if (alias_ok) {
+          g_lazy_table->alias_enabled = 1;
+          g_lazy_table->classify_ro_chunks();
+        } else {
+          // Cleanly restore original spans in place and fall back to mprotect mode.
+          for (uint32_t s = 0; s < moved; ++s) {
+            auto& sp = g_lazy_table->spans[s];
+            if (sp.alias_addr) {
+              void* dst = reinterpret_cast<void*>(sp.addr);
+              if (::mremap(reinterpret_cast<void*>(sp.alias_addr), sp.size, sp.size,
+                           MREMAP_MAYMOVE | MREMAP_FIXED, dst) != dst)
+                fatal("lazy cache alias rollback failed on span %u: %s", s, strerror(errno));
+              sp.alias_addr = 0;
+            }
+          }
+          if (alias_base) ::munmap(reinterpret_cast<void*>(alias_base), total_alias);
+          g_lazy_local.reset();
+          for (uint32_t c = 0; c < g_lazy_table->chunk_count; ++c) {
+            if (g_lazy_table->chunk_eager[c]) g_lazy_local.mark_rx_eager(c);
+          }
+          for (uint32_t s = 0; s < g_lazy_table->span_count; ++s) {
+            const auto& sp = g_lazy_table->spans[s];
+            uint32_t c = sp.first_chunk;
+            const uint32_t end_c = sp.first_chunk + sp.chunk_count;
+            while (c < end_c) {
+              while (c < end_c && g_lazy_table->chunk_eager[c]) ++c;
+              if (c >= end_c) break;
+              const uint64_t run_lo = g_lazy_table->chunks[c].addr;
+              uint64_t run_hi = run_lo;
+              while (c < end_c && !g_lazy_table->chunk_eager[c]) {
+                run_hi = g_lazy_table->chunks[c].addr + g_lazy_table->chunks[c].size;
+                ++c;
+              }
+              if (::mprotect(reinterpret_cast<void*>(run_lo), run_hi - run_lo, PROT_NONE) != 0)
+                fatal("lazy cache PROT_NONE %#llx+%#llx: %s",
+                      (unsigned long long)run_lo, (unsigned long long)(run_hi - run_lo), strerror(errno));
+            }
+          }
+        }
+        uint32_t eager_spans = 0;
+        uint64_t eager_span_bytes = 0;
+        for (uint32_t s = 0; s < g_lazy_table->span_count; ++s) {
+          if (g_lazy_table->spans[s].has_eager) {
+            ++eager_spans;
+            eager_span_bytes += g_lazy_table->spans[s].size;
+          }
+        }
+        ILOG(kLoad, "macOS lazy cache ready spans=%u chunks=%u eager=%u eagerSpans=%u(%lluMiB) roOnly=%u(%lluMiB) totalMiB=%llu eagerMiB=%llu codeRanges=%u chunkKiB=%u alias=%u aliasBase=%#llx filler=%d",
+             g_lazy_table->span_count, g_lazy_table->chunk_count,
+             g_lazy_table->eager_chunks.load(std::memory_order_relaxed),
+             eager_spans, (unsigned long long)(eager_span_bytes >> 20),
+             g_lazy_table->ro_only_chunks.load(std::memory_order_relaxed),
+             (unsigned long long)(g_lazy_table->ro_only_bytes.load(std::memory_order_relaxed) >> 20),
+             (unsigned long long)(g_lazy_table->total_bytes.load(std::memory_order_relaxed) >> 20),
+             (unsigned long long)(eager_bytes >> 20),
+             g_lazy_table->code_count, 1u << (g_lazy_table->chunk_shift - 10),
+             unsigned(g_lazy_table->alias_enabled), (unsigned long long)alias_base, int(filler));
+      }
+    }
+    g_lazy_boot_active = false;
+  }
+  g_initial_boot_done = true;
   if (g_macos) ILOG(kLoad,"macOS shared cache file data KiB=%llu ranges=%zu images=%zu",
                     (unsigned long long)(file_data_bytes>>10),file_data_spans,cache_images.size());
   cache_images.clear();
@@ -1630,11 +2084,76 @@ void map_shared_cache(const char* guest_dir) {
        (unsigned long long)g_cache.base, (unsigned long long)g_cache.size,
        (unsigned long long)g_cache.dyld_mh, (unsigned long long)g_cache.dyld_entry,
        g_nro_ranges, g_nwr_maps, g_nwr_files);
+#if defined(__OHOS__)
+  if (g_lazy_table) {
+    // Also convert read-only (__DATA_CONST / __AUTH_CONST / __TPRO_CONST)
+    // snapshot mappings into on-demand lazy RO chunks backed by g_pac_snapshot.
+    // This eliminates ~300-450 MiB of per-process PTEs across 150+ daemons,
+    // keeping 12 GB HarmonyOS tablets well below HMKernel's ~3% PageTables cliff.
+    bool snap_ro_added = false;
+    bool snap_ro_all = (g_pac_snapshot >= 0 && g_nwr_maps > 0);
+    if (snap_ro_all) {
+      g_lazy_table->snap_fd = g_pac_snapshot;
+      const uint32_t saved_spans = g_lazy_table->ro_span_count;
+      const uint32_t saved_chunks = g_lazy_table->ro_chunk_count;
+      const uint64_t saved_lo = g_lazy_table->ro_lo;
+      const uint64_t saved_hi = g_lazy_table->ro_hi;
+      for (int m = 0; m < g_nwr_maps; ++m) {
+        const auto& wm = g_wr_maps[m];
+        if ((wm.init_prot & 3) != 1) continue;
+        if ((wm.addr | wm.size) & (vm::kPage - 1)) {
+          snap_ro_all = false;
+          break;
+        }
+        if (!g_lazy_table->add_ro_span(wm.addr, wm.size, wm.snapshot_offset,
+                                       lazy_cache::kSnapFileIdx, lazy_cache::kRoChunkShift)) {
+          snap_ro_all = false;
+          break;
+        }
+        snap_ro_added = true;
+      }
+      if (!snap_ro_all) {
+        g_lazy_table->ro_span_count = saved_spans;
+        g_lazy_table->ro_chunk_count = saved_chunks;
+        g_lazy_table->ro_lo = saved_lo;
+        g_lazy_table->ro_hi = saved_hi;
+        g_lazy_table->snap_fd = -1;
+        snap_ro_added = false;
+      }
+    }
+    if (g_lazy_table->ro_span_count > 0) {
+      g_lazy_table->sort_ro_spans();
+      uint64_t ro_bytes = 0, snap_ro_bytes = 0;
+      bool ro_ok = true;
+      for (uint32_t s = 0; s < g_lazy_table->ro_span_count; ++s) {
+        const auto& sp = g_lazy_table->ro_spans[s];
+        void* r = ::mmap(reinterpret_cast<void*>(sp.addr), sp.size, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        if (r != reinterpret_cast<void*>(sp.addr)) {
+          ro_ok = false;
+          break;
+        }
+        ro_bytes += sp.size;
+        if (sp.file_idx == lazy_cache::kSnapFileIdx) snap_ro_bytes += sp.size;
+      }
+      if (ro_ok) {
+        g_lazy_table->ro_enabled = 1;
+        if (snap_ro_added) g_lazy_table->snap_ro_enabled = 1;
+        ILOG(kLoad, "macOS lazy ro cache ready spans=%u chunks=%u totalMiB=%llu snapRoMiB=%llu",
+             g_lazy_table->ro_span_count, g_lazy_table->ro_chunk_count,
+             (unsigned long long)(ro_bytes >> 20), (unsigned long long)(snap_ro_bytes >> 20));
+      }
+    }
+  }
+#endif
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
   if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
+#if defined(__OHOS__)
+    lazy_cache::reset_local_on_exec(g_lazy_table, g_lazy_local);
+#endif
     g_slides = {};
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino, g_cache_path);
@@ -1650,7 +2169,7 @@ void reset_and_map_shared_cache(const char* guest_dir) {
         if (g_wr_maps[m].file_idx != f) continue;
         const WrMap& wm = g_wr_maps[m];
         void* r = reuse::map(reinterpret_cast<void*>(wm.addr), wm.size, to_host_prot(wm.init_prot),
-                       MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(wm.file_off));
+                       MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, fd, static_cast<off_t>(wm.file_off));
         if (r == MAP_FAILED)
           fatal("remap %s @%#llx: %s", g_wr_files[f], (unsigned long long)wm.addr, strerror(errno));
         if (!g_native_root.empty() &&
@@ -1890,7 +2409,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out,
           else
 #endif
             r = reuse::map(reinterpret_cast<void*>(vmaddr), mapped, finalize ? prot | PROT_WRITE : prot,
-                     MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(base + fileoff));
+                     MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, fd, static_cast<off_t>(base + fileoff));
           if (r == MAP_FAILED) {
             const int error = errno;
             logf("map %s %s: %s", guest_path, name, strerror(error));
@@ -1910,7 +2429,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out,
               uint64_t nw = filesize / 4;
               std::vector<uint64_t> sites;
               for (uint64_t k : candidates) {
-                if (g_fast_svc && !g_tls_svc && k + 1 < nw && is_safe_svc_next(w[k + 1]))
+                if (g_fast_svc && !g_tls_svc && k + 1 < nw && is_safe_svc_next(w[k + 1]) &&
+                    !(k && restores_context(w[k-1])))
                   sites.push_back(vmaddr + k * 4);
                 else if (g_breakpoint_svc)
                   w[k] = kGuestSvcBreak;
@@ -1942,7 +2462,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out,
         }
         if (vmsize > mapped) {
           void* r = reuse::map(reinterpret_cast<void*>(vmaddr + mapped), vmsize - mapped,
-                         to_host_prot(initprot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                         to_host_prot(initprot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
         }
         vm::mark(vmaddr, vmsize, true);
@@ -2005,7 +2525,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   if (!vm::is_free(lo - vm::kPage, kSize + vm::kPage)) fatal("stack range taken");
   vm::mark(lo - vm::kPage, kSize + vm::kPage, true);  // guard page stays PROT_NONE
   if (reuse::map(reinterpret_cast<void*>(lo), kSize, PROT_READ | PROT_WRITE,
-           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED)
     fatal("stack: %s", strerror(errno));
   *stack_lo = lo;
   *stack_hi = kTop;
@@ -2045,34 +2565,78 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   int nenv = 0;
   while (envp && envp[nenv]) ++nenv;
 
-  // Strings at the top, then the pointer block below them.
-  uint64_t sp = kTop;
-  auto push_str = [&](const char* s) {
-    size_t n = strlen(s) + 1;
-    sp -= n;
-    memcpy(reinterpret_cast<void*>(sp), s, n);
-    return sp;
-  };
-  uint64_t* ptrs = static_cast<uint64_t*>(alloca(sizeof(uint64_t) * (argc + nenv + napple + 1 + 8)));
-  int np = 0;
-  ptrs[np++] = exe.mh;
-  ptrs[np++] = static_cast<uint64_t>(argc);
-  for (int i = 0; i < argc; ++i) ptrs[np++] = push_str(argv[i]);
-  ptrs[np++] = 0;
-  for (int i = 0; i < nenv; ++i) ptrs[np++] = push_str(envp[i]);
-  ptrs[np++] = 0;
-  constexpr char prefix[] = "executable_path=";
-  push_str(guest_path);
-  sp -= sizeof(prefix) - 1;
-  memcpy(reinterpret_cast<void*>(sp), prefix, sizeof(prefix) - 1);
-  ptrs[np++] = sp;
-  for (int i = 0; i < napple; ++i) ptrs[np++] = push_str(apple[i]);
-  ptrs[np++] = 0;
-  sp &= ~15ull;
-  sp -= np * 8;
-  sp &= ~15ull;
-  memcpy(reinterpret_cast<void*>(sp), ptrs, np * 8);
+  char host_exe[path::kMax], canonical_exe[path::kMax];
+  const char* exe_path =
+      path::resolve(guest_path, true, host_exe, canonical_exe) == 0 ? canonical_exe : guest_path;
+  char exec_apple[path::kMax + 32];
+  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", exe_path);
+
+  const char* apple_ptrs[12];
+  for (int i = 0; i < napple; ++i) apple_ptrs[i] = apple[i];
+  const uint64_t sp =
+      layout_stack_args(lo, kTop, exe.mh, exec_apple, argc, argv, nenv, envp, napple, apple_ptrs);
+  if (!sp) fatal("stack args overflow");
   return sp;
 }
+
+#if defined(__OHOS__)
+bool fault_lazy_cache(uint64_t addr, uint64_t pc) {
+  return lazy_cache::handle_fault(g_lazy_table, g_lazy_local, addr, pc);
+}
+
+bool prepare_cache_read(uint64_t addr, size_t len) {
+  return lazy_cache::prepare_read(g_lazy_table, g_lazy_local, addr, len);
+}
+
+bool prepare_cache_iov(const void* iov, int count) {
+  return lazy_cache::prepare_iov(g_lazy_table, g_lazy_local, static_cast<const iovec*>(iov), count);
+}
+
+bool prepare_lazy_ro_protect(uint64_t addr, size_t len, bool pin_writable) {
+  return lazy_cache::prepare_ro_protect(g_lazy_table, g_lazy_local, addr, len, pin_writable);
+}
+
+uint32_t trim_idle_ptes() {
+  return lazy_cache::trim_idle_ptes(g_lazy_table, g_lazy_local);
+}
+
+uint32_t lazy_mapped_chunks() {
+  return g_lazy_table ? g_lazy_local.reclaimable_total() : 0;
+}
+
+void before_fork_lazy_cache() {
+  if (g_lazy_table) g_lazy_local.lock();
+}
+
+void after_fork_lazy_cache(bool is_child) {
+  if (!g_lazy_table) return;
+  if (is_child) g_lazy_local.reset_lock_after_fork();
+  else g_lazy_local.unlock();
+}
+
+void log_lazy_cache_stats() {
+  if (!g_lazy_table) return;
+  ILOG(kLoad, "macOS lazy cache chunks=%u/%u eager=%u roOnly=%u populatedMiB=%llu/%llu sparseMiB=%llu faults=%llu rxRoFaults=%llu rxRoUpgrades=%llu roFaults=%llu fills=%llu fillMs=%llu alias=%u ro=%u snapRo=%u execReset=%llu idleTrims=%llu(%llu)",
+       g_lazy_table->ready_chunks.load(std::memory_order_relaxed),
+       g_lazy_table->chunk_count,
+       g_lazy_table->eager_chunks.load(std::memory_order_relaxed),
+       g_lazy_table->ro_only_chunks.load(std::memory_order_relaxed),
+       (unsigned long long)(g_lazy_table->populated_bytes.load(std::memory_order_relaxed) >> 20),
+       (unsigned long long)(g_lazy_table->total_bytes.load(std::memory_order_relaxed) >> 20),
+       (unsigned long long)(g_lazy_table->sparse_bytes.load(std::memory_order_relaxed) >> 20),
+       (unsigned long long)g_lazy_table->fault_count.load(std::memory_order_relaxed),
+       (unsigned long long)g_lazy_table->rx_ro_fault_count.load(std::memory_order_relaxed),
+       (unsigned long long)g_lazy_table->rx_ro_upgrade_count.load(std::memory_order_relaxed),
+       (unsigned long long)g_lazy_table->ro_fault_count.load(std::memory_order_relaxed),
+       (unsigned long long)g_lazy_table->fill_count.load(std::memory_order_relaxed),
+       (unsigned long long)(g_lazy_table->fill_ns.load(std::memory_order_relaxed) / 1000000ull),
+       unsigned(g_lazy_table->alias_enabled),
+       unsigned(g_lazy_table->ro_enabled),
+       unsigned(g_lazy_table->snap_ro_enabled),
+       (unsigned long long)g_lazy_table->exec_reset_chunks.load(std::memory_order_relaxed),
+       (unsigned long long)g_lazy_table->idle_trim_runs.load(std::memory_order_relaxed),
+       (unsigned long long)g_lazy_table->idle_trimmed_chunks.load(std::memory_order_relaxed));
+}
+#endif
 
 }  // namespace idroid::loader

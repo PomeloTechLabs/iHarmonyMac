@@ -150,6 +150,43 @@ class ObserveDesktopMemory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             desktop.group_memory(dump_row(1, 51200), tracked, set("12"), set("12"))
 
+    def test_combined_readings_bracket_one_dump(self):
+        dumps = 0
+        def shell(command):
+            nonlocal dumps
+            if command.startswith("hidumper"):
+                dumps += 1
+                return dump_row(1, 100) + "".join(dump_row(i, 100) for i in range(1, 6))
+            if command.startswith("grep "):
+                return "".join(f"Pid: {i}\nUid: 99\nRssAnon: {10+dumps} kB\n"
+                               "VmPTE: 2 kB\nVmSwap: 3 kB\n" for i in range(1, 6))
+            return fake_shell(command)
+
+        result, = desktop.observe(shell, [], 0, 1, True, True)
+        self.assertEqual(dumps, 1)
+        self.assertEqual((result["joined"], result["left"], result["missingStable"]), (0, 0, 0))
+        self.assertEqual((result["pssKiB"], result["swapPssKiB"]), (500, 60))
+        self.assertEqual((result["before"]["footprintKiB"], result["after"]["footprintKiB"]), (75, 80))
+        self.assertNotIn("faults", result["before"])
+
+    def test_combined_reports_turnover_and_missing_stable(self):
+        dumped = False
+        def shell(command):
+            nonlocal dumped
+            if command.startswith("hidumper"):
+                dumped = True
+                return "".join(dump_row(i, 100) for i in range(1, 6))
+            if command.startswith("grep "):
+                return "".join(f"Pid: {i}\nUid: 99\nRssAnon: 4 kB\n"
+                               "VmPTE: 1 kB\nVmSwap: 0 kB\n" for i in range(1, 9))
+            if command.startswith("ps "):
+                return fake_shell(command).replace("5 99", "8 99" if dumped else "5 99") + "\n9 99 60 X"
+            return fake_shell(command)
+
+        result, = desktop.observe(shell, [], 0, 1, True, True)
+        self.assertEqual((result["joined"], result["left"], result["missingStable"]), (1, 1, 1))
+        self.assertEqual((result["before"]["missingStatus"], result["after"]["missingStatus"]), (1, 1))
+
     def test_fail_on_restart_during_dump(self):
         def shell(command):
             nonlocal dumped

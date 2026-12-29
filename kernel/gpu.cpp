@@ -368,20 +368,22 @@ void tell_gone_ports() {
 
 int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                     uint64_t struct_out_max, std::vector<uint64_t>& out,
-                    std::vector<uint8_t>& struct_out, gpulink::Op op = gpulink::kMethod) {
+                    std::vector<uint8_t>& struct_out, gpulink::Op op = gpulink::kMethod,
+                    const iosurface::GpuPages* pinned = nullptr) {
   if (in.size() > gpulink::kScalars || out.size() > gpulink::kScalars ||
       struct_in.size() > gpulink::kStructMax)
     return kIOReturnBadArgument;
-  if (selector == kRgfxSelSurfaceBlock && in.size() == 6 && op == gpulink::kMethod) {
+  if (selector == kRgfxSelSurfaceBlock && op == gpulink::kMethod && !pinned) {
+    if (in.size() != 6) return kIOReturnBadArgument;
     // A surface's block in place (base, length, size, 1, IOSurfaceID, cacheable): the host
     // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.
-    uint64_t at = 0, length = 0;
-    if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
-      return kIOReturnUnsupported;
+    iosurface::GpuPages pages(static_cast<uint32_t>(in[4]), in[0], in[1]);
+    if (!pages) return kIOReturnUnsupported;
     std::vector<uint64_t> more(in);
-    more.push_back(at);
-    more.push_back(length);
-    return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op);
+    more[5] = gpulink::surface_cache_flags(in[5], pages.may_defer);
+    more.push_back(pages.offset);
+    more.push_back(pages.length);
+    return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op, &pages);
   }
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.

@@ -60,9 +60,14 @@ struct Pool {
     return tokens[i]=token;
   }
 
+  bool valid(uint64_t token) const {
+    const unsigned i=token&255;
+    return token && i<capacity && tokens[i]==token;
+  }
+
   int get(uint64_t token) const {
     const unsigned i=token&255;
-    if (!token || i>=capacity || tokens[i]!=token) { errno=EINVAL; return -1; }
+    if (!valid(token)) { errno=EINVAL; return -1; }
     uint64_t seen=0;
     iovec vec{&seen,sizeof seen};
     alignas(cmsghdr) unsigned char bytes[CMSG_SPACE(sizeof(int))]{};
@@ -86,6 +91,34 @@ struct Pool {
     }
     if (result<0) errno=EMFILE;
     return result;
+  }
+
+  // iDroid e4d1fbb7. A temporary copy of a regular file must never be
+  // closed by SETEXEC: that drops *all* this process's locks on its inode.
+  // Fill lower holes with queue descriptors only. No extra file reference
+  // is installed in the spawning parent or left behind on failure.
+  int receive_at(uint64_t token,int target) const {
+    if (!valid(token)) { errno=EINVAL; return -1; }
+    if (unsigned(target)>=1024) { errno=EBADF; return -1; }
+    uint16_t holes[1024];
+    unsigned count=0;
+    int fd=-1;
+    for (int low=0;low<=target;) {
+      const int copy=fcntl(endpoints[token&255],F_DUPFD_CLOEXEC,low);
+      if (copy<0) break;
+      if (copy>=target) {
+        close(copy);
+        if (copy==target) fd=get(token);
+        else errno=EBUSY;
+        break;
+      }
+      holes[count++]=uint16_t(copy);
+      low=copy+1;
+    }
+    const int saved=errno;
+    while (count) close(holes[--count]);
+    errno=saved;
+    return fd;
   }
 
   void drop(uint64_t token) {

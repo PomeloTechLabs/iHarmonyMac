@@ -52,6 +52,7 @@ void reset_after_fork();
 void port_gone(uint32_t id);
 // A task's mappings can outlive all its threads. Transfer their ledger
 // before the IPC slot is reused, release the pixels outside the IPC lock.
+struct ClientRow;
 struct ClientExit {
   ClientExit() = default;
   ClientExit(const ClientExit&) = delete;
@@ -62,7 +63,7 @@ struct ClientExit {
   static void collect(bool running);
   ~ClientExit();
  private:
-  uint32_t* counts = nullptr;
+  ClientRow* counts = nullptr;
   int task = -1;
 };
 pid_t fork_clients(int child, pid_t (*run)());
@@ -84,8 +85,19 @@ void unhold(uint32_t id);
 // For the GPU (the bundle's ask for a surface's block in place): where the pixels of surface
 // `id`, which this process maps at `base` and asks `length` bytes of, lie in the surface RAM,
 // as whole pages. False for a surface that lies in none, or is not that. The surface's CPU
-// locks go to the GPU's host from here on.
-bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length);
+// locks go to the GPU's host from here on. Keep both the mapping and
+// backing allocation until the host has answered registration.
+class GpuPages {
+  uint32_t held = 0;
+ public:
+  uint64_t offset = 0, length = 0;
+  bool may_defer = false;
+  GpuPages(uint32_t id, uint64_t base, uint64_t required);
+  ~GpuPages();
+  GpuPages(const GpuPages&) = delete;
+  GpuPages& operator=(const GpuPages&) = delete;
+  explicit operator bool() const { return held != 0; }
+};
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 bool cpu_reads(uint32_t id, bool require_ready = false);

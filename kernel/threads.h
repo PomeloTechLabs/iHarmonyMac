@@ -32,11 +32,12 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a);
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a);
 trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a);
 
-// In a new process (fork) or after exec: forget the workqueue and workers of
-// the old image (their host threads are gone).
+// Real fork only. No other host thread survived in the child.
 void reset_after_fork();
-// exec: other guest threads of the process end.
+// In-place exec. Hold off new work until libpthread registers again.
 void kill_others();
+void registered();
+void discard_exec_worker();
 
 // The workqueue kqueue has deliverable events: make sure a worker will collect them.
 void kevent_request(bool manager);

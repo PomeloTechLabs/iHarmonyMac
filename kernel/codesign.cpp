@@ -10,7 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 
+#include "codesign_der.h"
 #include "darwin.h"
 #include "host_memory.h"
 #include "loader.h"
@@ -115,6 +117,16 @@ bool load(const char* guest_path, Sig* s) {
     free(cmds);
   }
   close(fd);
+  if (s->ents && s->ents_len > 8 && !s->der) {
+    auto der = codesign_der::transmute_xml_to_der(s->ents + 8, s->ents_len - 8);
+    if (!der.empty()) {
+      s->der = static_cast<uint8_t*>(malloc(der.size()));
+      if (s->der) {
+        memcpy(s->der, der.data(), der.size());
+        s->der_len = static_cast<uint32_t>(der.size());
+      }
+    }
+  }
   return ok;
 }
 
@@ -186,6 +198,25 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
     snprintf(out, cap, "true");
   }
   return true;
+}
+
+// A string, array or other truthy value returned by entitlement() does
+// not grant this privilege. Only consult the imported read-only system.
+bool memory_transfer_entitled(const char* guest_path) {
+  if (!guest_path || !loader::macos_profile()) return false;
+  const std::string_view image(guest_path);
+  if (!image.starts_with("/System/Library/") && !image.starts_with("/usr/")) return false;
+  char host[path::kMax];
+  if (path::resolve(guest_path, true, host) || !readonly_file(host)) return false;
+  std::lock_guard<std::mutex> lock(g_sig_mu);
+  const auto* s = sig_of(guest_path);
+  if (!s->ents || s->ents_len <= 8) return false;
+  const std::string_view xml(reinterpret_cast<const char*>(s->ents + 8), s->ents_len - 8);
+  constexpr std::string_view key = "<key>com.apple.private.memory.ownership_transfer</key>";
+  const auto pos = xml.find(key);
+  if (pos == xml.npos || xml.find(key, pos + key.size()) != xml.npos) return false;
+  const auto value = xml.find_first_not_of(" \t\r\n", pos + key.size());
+  return value != xml.npos && xml.substr(value).starts_with("<true/>");
 }
 
 // csops(pid, ops, useraddr, usersize) / csops_audittoken(..., token)

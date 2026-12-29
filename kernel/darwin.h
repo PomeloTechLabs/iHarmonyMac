@@ -29,8 +29,9 @@ enum : int {
   O_APPEND_ = 0x8, O_SHLOCK_ = 0x10, O_EXLOCK_ = 0x20, O_ASYNC_ = 0x40, O_SYNC_ = 0x80, O_NOFOLLOW_ = 0x100,
   O_CREAT_ = 0x200, O_TRUNC_ = 0x400, O_EXCL_ = 0x800, O_EVTONLY_ = 0x8000,
   O_NOCTTY_ = 0x20000, O_DIRECTORY_ = 0x100000, O_SYMLINK_ = 0x200000, O_DSYNC_ = 0x400000,
-  O_CLOEXEC_ = 0x1000000, O_NOFOLLOW_ANY_ = 0x20000000,
+  O_CLOEXEC_ = 0x1000000, O_CLOFORK_ = 0x08000000, O_NOFOLLOW_ANY_ = 0x20000000,
 };
+inline constexpr int FD_CLOFORK_ = 2;
 int open_flags_to_linux(int darwin_flags);
 
 // mmap(2).

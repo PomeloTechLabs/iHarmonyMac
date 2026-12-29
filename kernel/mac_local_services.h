@@ -56,6 +56,91 @@ constexpr bool omit_container_idle_job(std::string_view file, bool daemon) {
   return false;
 }
 
+// Compact 12 GB HarmonyOS tablet profile (10-14 GiB host RAM only).
+// HongMeng HKIP caps system-wide MMU PageTables at ~2.7% of RAM (~320 MiB on
+// 12 GB, ~150 MiB left for the entire macOS session). Hiding non-essential
+// background telemetry, ML/Spotlight indexing, Photos/Store/Game/Bluetooth/P2P
+// daemons saves ~35-45 processes (~45-55 MiB VmPTE) while keeping desktop,
+// Finder, Dock, Safari, Wi-Fi, Audio, WeChat, and Apple Account sign-in intact.
+constexpr bool omit_compact_12g_job(std::string_view file, bool daemon) {
+  if (file.size() <= 16 || !file.starts_with("com.apple.") || !file.ends_with(".plist")) return false;
+  file.remove_prefix(10);
+  file.remove_suffix(6);
+  if (daemon) {
+    constexpr std::string_view skip_daemons[] = {
+      "spindump", "SubmitDiagInfo", "tailspind", "powerdatad",
+      "ecosystemanalyticsd", "audioanalyticsd", "wifianalyticsd", "wifivelocityd",
+      "memory-maintenance", "deleted_helper",
+      "locationd", "wifip2pd", "countryd", "BTServer.le", "accessoryd",
+      "bridgeOSUpdateProxy", "cameraispd", "cameraispdarwinsimd",
+      "liquiddetectiond", "griddatad", "lskdd", "oahd",
+      "appstored", "installcoordinationd", "mobileassetd",
+      "assetsubscriptiond", "fpassetmanagerd", "eligibilityd",
+      "GameController.gamecontrollerd", "gamepolicyd",
+      "GSSCred", "systemstatusd", "xpc.otherbsd", "otherbsd",
+      "contextstored", "remotemanagementd",
+      "watchdogd", "endpointsecurity.endpointsecurityd", "cryptexd", "security.cryptexd",
+      "WiFiCloudAssets", "wifi.WiFiCloudAssets",
+      "metadata.mds", "metadata.mds.index", "metadata.mds.index.readonly",
+      "metadata.mds.scan", "metadata.mds.spindump",
+      "perfpowermetricd", "PerfPowerTelemetryClient",
+      "ctkd", "CryptoTokenKit.ahp", "adid", "fairplayd", "fairplaydeviceidentityd",
+      "AppSSODaemon", "AppSSOAgent.login", "carboncore.csnameddata",
+      "sbd", "SetStoreUpdateService", "NetAuthSysAgent", "languageassetd"
+    };
+    for (auto name : skip_daemons) if (file == name) return true;
+    return false;
+  }
+  constexpr std::string_view skip_agents[] = {
+    "spindump_agent", "ScreenTimeAgent", "ScreenTimeSettingsAgent",
+    "UsageTrackingAgent", "FamilyControlsAgent",
+    "diagnosticextensionsd", "diagnosticspushd", "dprivacyd", "metrickitd",
+    "feedbackd", "betaenrollmentagent", "RemoteManagementAgent", "DeviceConfigurationAgent",
+    "photolibraryd", "cloudphotod", "photoanalysisd",
+    "corespotlightd", "spotlightknowledged", "spotlightknowledged.updater",
+    "textunderstandingd", "assistantd", "intelligenceplatformd",
+    "knowledgeconstructiond", "proactived", "sensingpredictd",
+    "mlhostd", "mlruntimed", "privatecloudcomputed",
+    "GenerativeFunctions.agentstored", "ModelCatalogAgent", "imageplaygroundd",
+    "siriactionsd", "siriappintentsd", "linkd",
+    "bluetoothuserd", "bluetoothUIServer",
+    "GameController.gamecontrolleragentd", "GamePolicyAgent", "gamed",
+    "WiFiCloudAssets", "wifi.WiFiCloudAssets",
+    "SpacesTouchBarAgent", "controlstrip", "TMHelperAgent",
+    "usbnotificationagent", "midiserver", "rcd",
+    "remindd", "donotdisturbd", "calaccessd", "mobiletimerd",
+    "coreservices.useractivityd", "usernotificationsd",
+    "syncdefaultsd", "bird",
+    "appstoreagent", "appstorecomponentsd", "storekitagent", "storelegacy",
+    "backgroundassets.user", "jetpackassetd",
+    "peopled", "stickersd", "tipsd", "weatherd", "newsd", "watchlistd",
+    "homeenergyd", "financed", "passd", "bookdatastored", "voicebankingd",
+    "asktod", "callverificationd", "facetimemessagestored", "imtransferagent",
+    "email.maild", "Maps.mapssyncd", "Maps.pushdaemon",
+    "AddressBook.SourceSync", "geoanalyticsd",
+    "AMPArtworkAgent", "intelligentroutingd",
+    "iCloudNotificationAgent", "iCloudUserNotifications",
+    "icloudmailagent", "icloudwebd", "familynotificationd",
+    "managedappdistributionagent", "mbproximityhelper", "companiond",
+    "businessservicesd", "ciphermld", "cksharingmanagementd",
+    "dataaccess.dataaccessd", "ensemble", "ndoagent", "seserviced",
+    "swtransparencyd", "timezoneupdates.tznotify", "toolkitd",
+    "SSInvitationAgent", "FeatureAccessAgent", "avatarsd",
+    "languageassetd", "locationaccessstored",
+    "xpc.otherbsd", "diagnostics_agent", "SoftwareUpdateNotificationManager",
+    "ReportCrash", "CrashReporterSupportHelper", "askpermissiond",
+    "familycircled", "transparencyd", "FolderActionsDispatcher",
+    "helpd", "CoreLocationAgent", "quicklook.ThumbnailsAgent",
+    "quicklook.ui.helper", "IMDPersistenceAgent",
+    "SiriNCService", "siri.launcher", "Siri", "SiriUI", "ScriptMenuApp",
+    "ctkd", "CryptoTokenKit.ahp.agent", "carboncore.csnameddata",
+    "mbbackgrounduseragent", "pbs", "systemsettingsagent",
+    "NetAuthSysAgent", "sbd", "SetStoreUpdateService"
+  };
+  for (auto name : skip_agents) if (file == name) return true;
+  return false;
+}
+
 // A job label is not necessarily a Mach service. Match only advertised
 // client interfaces on 26B131, never APS delegates or cache maintenance.
 // Discovery and scheduling use the same catalog. launchd retains the

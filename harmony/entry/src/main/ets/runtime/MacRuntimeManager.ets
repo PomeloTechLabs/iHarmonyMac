@@ -5,6 +5,7 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { taskpool } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { connection } from '@kit.NetworkKit';
+import { wifiManager } from '@kit.ConnectivityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { MacPreferences } from './MacPreferences';
 import { MacJournal } from './MacJournal';
@@ -75,6 +76,8 @@ export class MacRuntimeManager {
   private static networkTimeout: number = -1;
   private static networkTimer: number = -1;
   private static networkObserver: connection.NetConnection | undefined = undefined;
+  private static wifiStateHandler: ((state: number) => void) | undefined = undefined;
+  private static wifiConnHandler: ((state: number) => void) | undefined = undefined;
   private static linkSnapshot: string = '';
   private static wifiNetId: number = 0;
 
@@ -149,8 +152,11 @@ export class MacRuntimeManager {
     validated: boolean = false, netId: number = 0): void {
     const unit = bearer === 1 ? MacRuntimeManager.stationUnit(props?.interfaceName ?? '') : 0;
     const station = unit > 0 && Number.isSafeInteger(netId) && netId > 0 ? netId : 0;
-    if (station !== MacRuntimeManager.wifiNetId || unit !== (AppStorage.get<number>('macHostWifiUnit') ?? 0)) {
-      AppStorage.setOrCreate('macShareWifiName', false);
+    const prevUnit = AppStorage.get<number>('macHostWifiUnit') ?? 0;
+    const prevBearer = AppStorage.get<number>('macHostBearer') ?? 0;
+    const prevLabel = AppStorage.get<string>('macHostNetwork') ?? '';
+    const linkChanged = station !== MacRuntimeManager.wifiNetId || unit !== prevUnit || bearer !== prevBearer;
+    if (station !== MacRuntimeManager.wifiNetId || unit !== prevUnit) {
       MacHostDevices.clearLinkDetails();
     }
     MacRuntimeManager.wifiNetId = station;
@@ -158,15 +164,20 @@ export class MacRuntimeManager {
       AppStorage.setOrCreate('macHostWifiNetId', station);
     }
     MacRuntimeManager.publishLink(props, validated, unit > 0);
-    if (AppStorage.get<number>('macHostWifiUnit') !== unit) {
+    if (prevUnit !== unit) {
       AppStorage.setOrCreate('macHostWifiUnit', unit);
     }
-    if (AppStorage.get<number>('macHostBearer') !== bearer) {
+    if (prevBearer !== bearer) {
       AppStorage.setOrCreate('macHostBearer', bearer);
     }
-    if (AppStorage.get<string>('macHostNetwork') !== label) {
+    if (prevLabel !== label) {
       AppStorage.setOrCreate('macHostNetwork', label);
       hilog.info(0x1200, 'IHarmony', 'macOS host network %{public}s', label);
+    }
+    if (linkChanged || prevLabel !== label) {
+      if (typeof MacHostDevices.refresh === 'function') {
+        void MacHostDevices.refresh(true);
+      }
     }
   }
 
@@ -183,12 +194,11 @@ export class MacRuntimeManager {
   // the current default once for this burst. An event can revoke consent
   // immediately but cannot establish which network is the current default.
   private static networkChanged(lost: boolean = false): void {
-    // Suspend sharing while resolving an event. An unchanged default can
-    // resume after a properties update, but a lost connection never can.
+    // Suspend stale link details while resolving an event, without discarding
+    // the user's sync preference so reconnects and handovers sync automatically.
     AppStorage.setOrCreate('macHostWifiNetId', 0);
     if (lost) {
       MacRuntimeManager.wifiNetId = 0;
-      AppStorage.setOrCreate('macShareWifiName', false);
     }
     AppStorage.setOrCreate('macHostLinkEpoch', (AppStorage.get<number>('macHostLinkEpoch') ?? 0) + 1);
     MacHostDevices.clearLinkDetails(!lost);
@@ -257,37 +267,68 @@ export class MacRuntimeManager {
       MacRuntimeManager.setNetwork('状态未知', 0);
     }, 3500);
     try {
-      const net = await connection.getDefaultNet();
-      if (epoch !== MacRuntimeManager.networkEpoch) { return; }
-      if (net.netId <= 0) {
-        MacRuntimeManager.setNetwork('未连接', 0);
-        return;
+      // A rejected property read used to publish {} even while the same
+      // network was still validated. Sample the entire default once more,
+      // under the original deadline. Never reuse addresses or validation.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          if (await MacRuntimeManager.readDefaultNetwork(epoch, attempt === 1)) { return; }
+        } catch (_) {
+          if (epoch !== MacRuntimeManager.networkEpoch) { return; }
+          if (attempt === 1) {
+            MacRuntimeManager.setNetwork('状态未知', 0);
+            return;
+          }
+        }
+        if (epoch !== MacRuntimeManager.networkEpoch) { return; }
+        AppStorage.setOrCreate('macHostWifiNetId', 0);
+        MacHostDevices.clearLinkDetails();
       }
-      const info = await connection.getNetCapabilities(net);
-      if (epoch !== MacRuntimeManager.networkEpoch) { return; }
-      const bearer = MacRuntimeManager.defaultBearer(info.bearerTypes);
-      const names = ['网络', 'Wi-Fi', '以太网', '移动网络', 'VPN', '蓝牙网络', '其他网络'];
-      const portal = info.networkCap?.includes(connection.NetCap.NET_CAPABILITY_PORTAL) ?? false;
-      const checking = info.networkCap?.includes(connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY) ?? false;
-      const validated = !checking && !portal &&
-        (info.networkCap?.includes(connection.NetCap.NET_CAPABILITY_VALIDATED) ?? false);
-      const status = portal ? '需登录' : (checking ? '验证中' : (validated ? '已联网' : '未验证'));
-      let props: connection.ConnectionProperties | undefined = undefined;
-      try { props = await connection.getConnectionProperties(net); } catch (_) {}
-      if (epoch !== MacRuntimeManager.networkEpoch) { return; }
-      // Also catch a switch while running in poll-only mode.
-      const current = await connection.getDefaultNet();
-      if (epoch !== MacRuntimeManager.networkEpoch) { return; }
-      if (current.netId !== net.netId) {
-        MacRuntimeManager.networkChanged(true);
-        return;
-      }
-      MacRuntimeManager.setNetwork(names[bearer] + ' · ' + status, bearer, props, validated, net.netId);
-    } catch (_) {
-      if (epoch === MacRuntimeManager.networkEpoch) { MacRuntimeManager.setNetwork('状态未知', 0); }
     } finally {
       if (epoch === MacRuntimeManager.networkEpoch) { MacRuntimeManager.invalidateNetworkRequest(); }
     }
+  }
+
+  private static async readDefaultNetwork(epoch: number, lastAttempt: boolean): Promise<boolean> {
+    const net = await connection.getDefaultNet();
+    if (epoch !== MacRuntimeManager.networkEpoch) { return true; }
+    if (net.netId <= 0) {
+      MacRuntimeManager.setNetwork('未连接', 0);
+      return true;
+    }
+    const info = await connection.getNetCapabilities(net);
+    if (epoch !== MacRuntimeManager.networkEpoch) { return true; }
+    const bearer = MacRuntimeManager.defaultBearer(info.bearerTypes);
+    const names = ['网络', 'Wi-Fi', '以太网', '移动网络', 'VPN', '蓝牙网络', '其他网络'];
+    const portal = info.networkCap?.includes(connection.NetCap.NET_CAPABILITY_PORTAL) ?? false;
+    const checking = info.networkCap?.includes(connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY) ?? false;
+    const validated = !checking && !portal &&
+      (info.networkCap?.includes(connection.NetCap.NET_CAPABILITY_VALIDATED) ?? false);
+    const status = portal ? '需登录' : (checking ? '验证中' : (validated ? '已联网' : '未验证'));
+    let props: connection.ConnectionProperties | undefined = undefined;
+    try { props = await connection.getConnectionProperties(net); } catch (_) {}
+    if (epoch !== MacRuntimeManager.networkEpoch) { return true; }
+    if (!props && !lastAttempt) { return false; }
+    // Also catch a switch while running in poll-only mode.
+    const current = await connection.getDefaultNet();
+    if (epoch !== MacRuntimeManager.networkEpoch) { return true; }
+    if (current.netId !== net.netId) {
+      MacRuntimeManager.networkChanged(true);
+      return true;
+    }
+    MacRuntimeManager.setNetwork(names[bearer] + ' · ' + status, bearer, props, validated, net.netId);
+    return true;
+  }
+
+  static refreshAfterResume(): void {
+    if (MacRuntimeManager.pollTimer < 0) { return; }
+    // Cancel suspended queries and the debounce timer before sampling.
+    if (MacRuntimeManager.networkTimer >= 0) {
+      clearTimeout(MacRuntimeManager.networkTimer);
+      MacRuntimeManager.networkTimer = -1;
+    }
+    MacRuntimeManager.nextNetworkCheck = 0;
+    void MacRuntimeManager.refreshNetwork();
   }
 
   static initAppStorage(): void {
@@ -318,7 +359,29 @@ export class MacRuntimeManager {
 
   static attachContext(context: common.UIAbilityContext): void {
     MacRuntimeManager.filesDir = desktopFiles(context);
+    AppStorage.setOrCreate('macShareWifiName', MacPreferences.loadWifiSharing(context));
+    MacRuntimeManager.watchWifi();
     MacRuntimeManager.ensurePolling();
+  }
+
+  private static watchWifi(): void {
+    if (MacRuntimeManager.wifiStateHandler) { return; }
+    try {
+      const onState = (_state: number): void => {
+        MacRuntimeManager.networkChanged(true);
+        void MacHostDevices.refresh(true);
+      };
+      const onConn = (_state: number): void => {
+        MacRuntimeManager.networkChanged(true);
+        void MacHostDevices.refresh(true);
+      };
+      wifiManager.on('wifiStateChange', onState);
+      wifiManager.on('wifiConnectionChange', onConn);
+      MacRuntimeManager.wifiStateHandler = onState;
+      MacRuntimeManager.wifiConnHandler = onConn;
+    } catch (_) {
+      // Devices without ConnectivityKit Wi-Fi events still sync via NetworkKit + polling.
+    }
   }
 
   static ensurePolling(): void {
@@ -330,7 +393,9 @@ export class MacRuntimeManager {
     AppStorage.setOrCreate('macHostBearer', 0);
     AppStorage.setOrCreate('macHostWifiUnit', 0);
     AppStorage.setOrCreate('macHostWifiNetId', 0);
-    AppStorage.setOrCreate('macShareWifiName', false);
+    if (AppStorage.get<boolean>('macShareWifiName') === undefined) {
+      AppStorage.setOrCreate('macShareWifiName', true);
+    }
     MacRuntimeManager.watchNetwork();
     MacRuntimeManager.pollNow();
   }
@@ -338,8 +403,15 @@ export class MacRuntimeManager {
   static stopPolling(): void {
     MacRuntimeManager.wifiNetId = 0;
     AppStorage.setOrCreate('macHostWifiNetId', 0);
-    AppStorage.setOrCreate('macShareWifiName', false);
     MacHostDevices.clearLinkDetails();
+    if (MacRuntimeManager.wifiStateHandler) {
+      try { wifiManager.off('wifiStateChange', MacRuntimeManager.wifiStateHandler); } catch (_) {}
+      MacRuntimeManager.wifiStateHandler = undefined;
+    }
+    if (MacRuntimeManager.wifiConnHandler) {
+      try { wifiManager.off('wifiConnectionChange', MacRuntimeManager.wifiConnHandler); } catch (_) {}
+      MacRuntimeManager.wifiConnHandler = undefined;
+    }
     if (MacRuntimeManager.pollTimer >= 0) {
       clearInterval(MacRuntimeManager.pollTimer);
       MacRuntimeManager.pollTimer = -1;

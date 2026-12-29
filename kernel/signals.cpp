@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "signals.h"
+#include "mac_qos.h"
+#include "threads.h"
 #include "mac_thread_exit.h"
+#include "mac_cancel.h"
+#include "mac_exception.h"
+#include "mac_signal.h"
+#include "mac_async_signal.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +33,7 @@
 #include "host_memory.h"
 
 #include "isa_compat.h"
+#include "ipc.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
@@ -147,11 +154,12 @@ void live_remove(ThreadHost* th) {
   }
 }
 
-ThreadHost* live_find(uint32_t port) {
-  if (!port) return nullptr;
+// Hold RetiredHold for the duration of any access through this pointer.
+ThreadHost* live_find(uint64_t key) {
+  if (!key) return nullptr;
   for (auto& slot : g_live) {
     ThreadHost* th = slot.load(std::memory_order_acquire);
-    if (th && __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) return th;
+    if (th && __atomic_load_n(&th->thread_key, __ATOMIC_ACQUIRE) == key) return th;
   }
   return nullptr;
 }
@@ -197,8 +205,27 @@ inline void call_enter(ThreadHost* th, ucontext_t* uc) {
   __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
 }
 
-inline void call_leave(ThreadHost* th, ucontext_t* uc) {
+inline void call_leave(ThreadHost* th, ucontext_t* uc,bool syscall_return=true) {
   check_exec_epoch(th);
+  if (syscall_return) mac_qos::sync_host(*th);
+  // Defer asynchronous guest callbacks until all trap locks have been
+  // released. A guest default termination must never raise a host signal.
+  if (syscall_return && (th->suspended_signal || mac_signal::armed.load(std::memory_order_relaxed) ||
+                         (mac_signal::pending(*th)&~th->signals.mask))) {
+    const auto n=mac_signal::dispatch(*th,uc->uc_mcontext,uc==&th->fast_uc ? th->fast_q : nullptr);
+    if (n) {
+      if (n == 6) {
+        logf("ikernel: guest abort (%s pid %d): pc %#llx lr %#llx",
+             g_exe_path, proc::self_pid(),
+             static_cast<unsigned long long>(uc->uc_mcontext.pc),
+             static_cast<unsigned long long>(uc->uc_mcontext.regs[30]));
+        log_guest_frames(uc->uc_mcontext.regs[29]);
+        log_crash_messages();
+      }
+      proc::on_exit(int(n));
+      _exit(128+int(n));
+    }
+  }
   int32_t was = __atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST);
   if (was == 2 || load(&th->suspend_count) > 0) park(th, uc);
   th->in_call = nullptr;
@@ -210,42 +237,99 @@ void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
   if (load(&th->suspend_count) > 0) park(th, uc);
 }
 
+bool thread_mark_cancel(uint32_t port) {
+  uint64_t key = 0;
+  if (ipc::kobject_of(port, &key, true) != mig::Kobj::kThread) return false;
+  RetiredHold hold;
+  auto* th = live_find(key);
+  if (!th || __atomic_load_n(&th->exec_epoch, __ATOMIC_ACQUIRE) != image_epoch.load()) return false;
+  mac_cancel::mark(*th);
+  return true;
+}
+
 bool thread_port_live(uint32_t port) {
+  uint64_t key = 0;
+  if (ipc::kobject_of(port, &key, true) != mig::Kobj::kThread) return false;
   // A retiring thread leaves the live table before publishing its block
   // under this lock. Keep the block mapped until the lookup is finished.
   RetiredHold hold;
-  return live_find(port) != nullptr;
+  return live_find(key) != nullptr;
 }
 
-int thread_suspend_port(uint32_t port) {
-  ThreadHost* th = live_find(port);
-  if (!th) {
-    logf("ikernel: thread_suspend: no thread of port %#x", port);
-    return 4;  // KERN_INVALID_ARGUMENT
+int thread_post_signal(uint32_t port,unsigned number) {
+  if (!mac_signal::valid(number)) return darwin::EINVAL_;
+  uint64_t key=0;
+  if (ipc::kobject_of(port,&key,true)!=mig::Kobj::kThread) return darwin::ESRCH_;
+  Hold actions(mac_signal::gate);
+  RetiredHold hold;
+  auto* th=live_find(key);
+  if (!th || __atomic_load_n(&th->exec_epoch,__ATOMIC_ACQUIRE)!=image_epoch.load())
+    return darwin::ESRCH_;
+  return mac_signal::post_locked(number,th,nullptr);
+}
+
+// Called under mac_signal::gate, with the same lock order as a post.
+void discard_directed_signals(uint32_t bits) {
+  RetiredHold hold;
+  for (auto& slot:g_live) {
+    auto* th=slot.load(std::memory_order_acquire);
+    if (th && (__atomic_load_n(&th->pending_signals,__ATOMIC_RELAXED)&bits))
+      __atomic_fetch_and(&th->pending_signals,~bits,__ATOMIC_RELEASE);
   }
-  if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
-  // Like XNU thread_suspend, count a self-hold but never wait for self
-  // while servicing MIG. call_leave parks after the reply is posted
-  // and all IPC locks have been released. A racing resume cancels it.
-  if (th == g_tls_th) return 0;
+}
+
+uint32_t live_thread_keys(uint64_t* keys, uint32_t capacity) {
+  RetiredHold hold;
+  const auto epoch = image_epoch.load(std::memory_order_acquire);
+  uint32_t count = 0;
+  for (auto& slot : g_live) {
+    if (count == capacity) break;
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th) continue;
+    const auto key = __atomic_load_n(&th->thread_key, __ATOMIC_ACQUIRE);
+    if (key && __atomic_load_n(&th->exec_epoch, __ATOMIC_ACQUIRE) == epoch)
+      keys[count++] = key;
+  }
+  return count;
+}
+
+int thread_suspend_port(uint64_t key) {
   for (int tries = 0; tries < 500; ++tries) {
-    if (load(&th->stopped)) return 0;
-    int32_t in = 1;
-    if (__atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
-        in == 2)
-      return 0;
-    if (syscall(SYS_tgkill, getpid(), th->host_tid, kSuspendSignal) != 0 && errno == ESRCH) return 0;
+    int32_t* stopped;
+    {
+      RetiredHold hold;
+      ThreadHost* th = live_find(key);
+      if (!th) return 4;
+      if (!tries) {
+        if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
+        // call_leave parks a self-hold after the reply has been posted.
+        if (th == g_tls_th) return 0;
+      }
+      if (load(&th->stopped)) return 0;
+      int32_t in = 1;
+      if (__atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
+          in == 2)
+        return 0;
+      if (syscall(SYS_tgkill, getpid(), th->host_tid, kSuspendSignal) != 0 && errno == ESRCH) return 0;
+      stopped = &th->stopped;
+    }
+    // The host futex syscall may fail if the stack retired. Re-resolve the
+    // key before dereferencing any fields. Never block stack reuse here.
     struct timespec ts = {0, 2 * 1000 * 1000};
-    futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
+    futex(stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
   }
+  RetiredHold hold;
+  ThreadHost* th = live_find(key);
+  if (!th) return 4;
   logf("ikernel: thread_suspend: thread %d did not stop in a second", th->host_tid);
   __atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
   return 5;  // KERN_FAILURE
 }
 
-int thread_resume_port(uint32_t port) {
-  ThreadHost* th = live_find(port);
+int thread_resume_port(uint64_t key) {
+  RetiredHold hold;
+  ThreadHost* th = live_find(key);
   if (!th) return 4;
   for (int32_t c = load(&th->suspend_count);;) {
     if (c <= 0) return 5;  // KERN_FAILURE: not suspended
@@ -256,30 +340,41 @@ int thread_resume_port(uint32_t port) {
   }
 }
 
-int thread_info_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
-  ThreadHost* th = live_find(port);
-  if (!th || th->host_tid <= 0) return 4;
-  const int tid = th->host_tid;
-  if (flavor == 4 && *count >= 6) {  // THREAD_IDENTIFIER_INFO
-    // thread_selfid() uses the same host tid. Only expose the guest TSD.
-    const uint64_t fields[3] = {static_cast<uint64_t>(tid), th->tsd, 0};
-    memcpy(out, fields, sizeof fields);
-    *count = 6;
-    return 0;
+int thread_policy_port(uint64_t key,const qos_nice::PolicyAction* change,int rel,uint32_t& state) {
+  RetiredHold hold;
+  auto* th=live_find(key);
+  if (!th || __atomic_load_n(&th->exec_epoch,__ATOMIC_ACQUIRE)!=image_epoch.load() ||
+      __atomic_load_n(&th->exec_retired,__ATOMIC_ACQUIRE)) return 4;
+  if (change) mac_qos::apply(*th,*change,rel);
+  state=mac_qos::read(*th);
+  return 0;
+}
+
+int thread_info_port(uint64_t key, uint32_t flavor, uint32_t* out, uint32_t* count) {
+  int tid;
+  {
+    RetiredHold hold;
+    ThreadHost* th = live_find(key);
+    if (!th || th->host_tid <= 0) return 4;
+    tid = th->host_tid;
+    if (flavor == 4 && *count >= 6) {  // THREAD_IDENTIFIER_INFO
+      // thread_selfid() uses the same host tid. Only expose the guest TSD.
+      const uint64_t fields[3] = {static_cast<uint64_t>(tid), th->tsd, 0};
+      memcpy(out, fields, sizeof fields);
+      *count = 6;
+      return 0;
+    }
+    if (flavor == 10) {  // THREAD_SCHED_TIMESHARE_INFO, policy_timeshare_info
+      // Report the requested Mach priority independently of host nice.
+      if (*count < 5) return 4;
+      const uint32_t max_user = 63, base = mac_qos::priority(mac_qos::read(*th));
+      const uint32_t fields[5] = {max_user, base, base, 0, 0};
+      memcpy(out, fields, sizeof fields);
+      *count = 5;
+      return 0;
+    }
+    if (flavor != 3 || *count < 10) return 4;  // THREAD_BASIC_INFO
   }
-  if (flavor == 10) {  // THREAD_SCHED_TIMESHARE_INFO, policy_timeshare_info
-    // BASIC_INFO reports POLICY_TIMESHARE. The guest currently models
-    // nice 0 with no priority depression or dynamic scheduling boosts.
-    // These are Mach priorities, not the host's scheduler parameters.
-    if (*count < 5) return 4;
-    constexpr uint32_t max_user = 63, base = 31;
-    const uint32_t fields[5] = {max_user, base, base, 0, 0};
-    if (live_find(port) != th || th->host_tid != tid) return 4;
-    memcpy(out, fields, sizeof fields);
-    *count = 5;
-    return 0;
-  }
-  if (flavor != 3 || *count < 10) return 4;  // THREAD_BASIC_INFO
   char name[64], line[1024];
   snprintf(name, sizeof name, "/proc/self/task/%d/stat", tid);
   int fd = open(name, O_RDONLY | O_CLOEXEC);
@@ -294,7 +389,9 @@ int thread_info_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* co
   if (!end || sscanf(end + 1, " %c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu",
                      &state, &user, &system) != 3) return 5;
   const long hz = sysconf(_SC_CLK_TCK);
-  if (hz <= 0 || th != live_find(port) || th->host_tid != tid) return 5;
+  RetiredHold hold;
+  ThreadHost* th = live_find(key);
+  if (hz <= 0 || !th || th->host_tid != tid) return 5;
   uint32_t suspended = std::max(0, load(&th->suspend_count));
   out[0] = user / hz;
   out[1] = user % hz * 1000000 / hz;
@@ -311,8 +408,9 @@ int thread_info_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* co
   return 0;
 }
 
-int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
-  ThreadHost* th = live_find(port);
+int thread_get_state_port(uint64_t key, uint32_t flavor, uint32_t* out, uint32_t* count) {
+  RetiredHold hold;
+  ThreadHost* th = live_find(key);
   if (!th) return 4;
   constexpr uint32_t kWords = 68;  // ARM_THREAD_STATE64_COUNT
   uint32_t head = flavor == 1 ? 2 : 0;
@@ -351,9 +449,12 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 }
 
 void thread_retire() {
-  ThreadHost* th = current_thread();
+  // A worker can be withdrawn on its original pthread stack, before
+  // the first guest instruction has switched to the alternate stack.
+  ThreadHost* th = g_tls_th ? g_tls_th : current_thread();
   if (!th) return;
   dump_signal_mask(SIG_BLOCK);
+  threads::discard_exec_worker();
   live_remove(th);
 #if defined(__OHOS__)
   if (loader::g_tls_svc && th->host_tpidr) {
@@ -392,8 +493,17 @@ void thread_retire() {
 }
 
 void retire_previous_image_threads() {
-  if (g_tls_th)
-    g_tls_th->exec_epoch = image_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+  if (!g_tls_th) return;
+  RetiredHold hold;
+  const auto epoch = image_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+  __atomic_store_n(&g_tls_th->exec_epoch, epoch, __ATOMIC_RELEASE);
+  // Thread stacks cannot be recycled under this lock. Make blocked Mach
+  // calls reach call_leave even when their ports survive the exec.
+  for (auto& slot : g_live) {
+    auto* th = slot.load(std::memory_order_acquire);
+    if (th && __atomic_load_n(&th->exec_epoch, __ATOMIC_ACQUIRE) != epoch)
+      ipc::retire_mach_wait(*th);
+  }
 }
 
 void discard_inherited_thread_stacks() {
@@ -465,6 +575,7 @@ ThreadHost* thread_prepare(bool disable_address_pac, stack_t* previous) {
   memset(th, 0, offsetof(ThreadHost, fast_q));
   th->fast_uc.uc_mcontext.fault_address = 0;
   th->exec_epoch = image_epoch.load(std::memory_order_acquire);
+  th->thread_key = 0;
   th->magic = ThreadHost::kMagic;
   uint64_t x18;
   asm volatile("mov %0, x18" : "=r"(x18));
@@ -477,6 +588,13 @@ ThreadHost* thread_prepare(bool disable_address_pac, stack_t* previous) {
   th->stopped = 0;
   th->stopped_uc = nullptr;
   th->call_state = 0;
+  th->mach_wait_word = nullptr;
+  th->exec_retired = 0;
+  th->cancel_flags = 0;
+  th->qos_policy=0;
+  th->qos_applied=UINT32_MAX;
+  th->pending_signals=th->suspended_signal=th->suspended_mask=0;
+  th->signals = {};
   g_tls_th = th;
   live_add(th);
 #if defined(__OHOS__)
@@ -986,6 +1104,49 @@ extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
   call_leave(th, uc);
 }
 
+// Enter only for a synchronous fault in the guest after local recovery and
+// instruction emulation have declined it. Do not route a host signal frame.
+static bool offer_guest_exception(int sig, const siginfo_t* si, ucontext_t* uc) {
+  auto& m=uc->uc_mcontext;
+  if (si->si_code<=0 || !loader::macos_profile() || !vm::range_in_guest(m.pc,4) ||
+      !vm::in_guest(m.sp)) return false;
+  auto* th=current_thread();
+  if (!th || __atomic_load_n(&th->call_state,__ATOMIC_ACQUIRE)) return false;
+  uint32_t instruction=0;
+  if (sig==SIGILL || sig==SIGFPE) read_guest(m.pc,&instruction,sizeof instruction);
+  const auto fault=mac_exception::describe(sig,si->si_code,
+      reinterpret_cast<uint64_t>(si->si_addr),m.pc,instruction);
+  const auto key=__atomic_load_n(&th->thread_key,__ATOMIC_ACQUIRE);
+  const bool mach=ipc::exception_has_handler(key,fault.type);
+  call_enter(th,uc);
+  bool handled=false;
+  if (mach) {
+    if (!key) th->thread_port=ipc::thread_port_create(th->thread_key);
+    if (th->thread_key) {
+      auto state=mac_exception::capture(m);
+      handled=ipc::exception_raise(th->thread_key,th->host_tid,fault,state);
+      if (handled) mac_exception::resume(m,state);
+    }
+  }
+  proc::stay_if_ending();
+  if (!handled) {
+    const auto address=reinterpret_cast<uint64_t>(si->si_addr);
+    unsigned number=proc::linux_signal_to_darwin(sig);
+    int code=si->si_code;
+    // XNU reports a protection failure on an allocated page as SIGBUS.
+    // OHOS can use MAPERR even for write-protected allocated pages.
+    if (sig==SIGSEGV && (code==SEGV_ACCERR || code==SEGV_MAPERR) &&
+        address>=vm::kGuestLo && address<vm::kGuestHi &&
+        !vm::is_free(vm::round_down(address),vm::kPage)) {
+      number=10;
+      code=BUS_ADRERR;
+    }
+    handled=mac_signal::deliver(th->signals,m,number,code,address);
+  }
+  call_leave(th,uc,false);
+  return handled;
+}
+
 extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   auto* uc = static_cast<ucontext_t*>(ctx);
 #if defined(__OHOS__)
@@ -1007,6 +1168,10 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
            macos_sample_program, int(gettid()), si->si_code, faults,
            (unsigned long long)uc->uc_mcontext.pc, (unsigned long long)uc->uc_mcontext.regs[30]);
   }
+  if (sig == SIGSEGV &&
+      (si->si_code == SEGV_ACCERR || si->si_code == SEGV_MAPERR) &&
+      loader::fault_lazy_cache(reinterpret_cast<uint64_t>(si->si_addr), uc->uc_mcontext.pc))
+    return;
   if (sig == SIGSEGV && si->si_code == SEGV_MAPERR &&
       (native_stack_block(uc->uc_mcontext, reinterpret_cast<uintptr_t>(si->si_addr)) ||
        native_weak_release(uc->uc_mcontext, reinterpret_cast<uintptr_t>(si->si_addr)))) return;
@@ -1114,6 +1279,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
         }
       }
 #endif
+      if (offer_guest_exception(sig,si,uc)) return;
       if (loader::macos_profile()) {
         uint32_t word = 0;
         if (read_guest(pc, &word, sizeof word)) {
@@ -1189,9 +1355,11 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
         }
       }
       if (probe_hit(uc)) return;
+      if (offer_guest_exception(sig,si,uc)) return;
       crash_report(sig, si, uc, "breakpoint (brk)");
       break;
     default:
+      if (offer_guest_exception(sig,si,uc)) return;
       crash_report(sig, si, uc, "fault");
       break;
   }
@@ -1255,7 +1423,7 @@ void install_seccomp() {
   // Both reservations are inherited unchanged across guest fork/exec.
   // When no large reservation exists its interval is empty.
   const auto wide_lo = static_cast<uint32_t>(vm::wide_start >> 32);
-  const auto wide_hi = wide_lo ? wide_lo + static_cast<uint32_t>(vm::kWideSize >> 32) : 0u;
+  const auto wide_hi = wide_lo ? wide_lo + static_cast<uint32_t>(vm::wide_size >> 32) : 0u;
   struct sock_filter f[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),
       BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestLo >> 32), 0, 4),

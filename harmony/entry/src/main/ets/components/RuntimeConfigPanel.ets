@@ -38,7 +38,7 @@ export struct RuntimeConfigPanel {
   @StorageLink('macHostNetwork') private network: string = '检测中';
   @StorageLink('macHostBluetooth') private bluetooth: string = '检测中';
   @StorageLink('macHostPower') private power: string = '检测中';
-  @StorageLink('macShareWifiName') private shareWifiName: boolean = false;
+  @StorageLink('macShareWifiName') private shareWifiName: boolean = true;
   @StorageLink('macHostWifiNetId') private wifiNetId: number = 0;
   @StorageLink('macHostAudio') private audioOutput: string = '检测中';
 
@@ -217,15 +217,17 @@ export struct RuntimeConfigPanel {
         HostWifiInfo()
         Row({ space: 12 }) {
           Column({ space: 3 }) {
-            Text('向 macOS 共享当前 Wi-Fi 名称和信号')
+            Text('向 macOS 同步当前 Wi-Fi 名称和信号')
               .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.mac_text'))
-            Text('仅限当前连接，包含信号强度和频率。断开或切换网络后自动关闭。macOS 可能记住网络名称。')
+            Text('默认开启。将鸿蒙当前 Wi-Fi 状态、名称、信号强度和频段实时同步到 macOS 状态栏与系统设置。')
               .fontSize(11.5).fontColor($r('app.color.mac_muted')).lineHeight(17)
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.shareWifiName })
-            .enabled(this.shareWifiName || this.wifiNetId > 0)
             .selectedColor($r('app.color.mac_accent_fill'))
-            .onChange((enabled: boolean) => { MacHostDevices.setWifiSharing(enabled); })
+            .onChange((enabled: boolean) => {
+              MacPreferences.saveWifiSharing(this.context(), enabled);
+              MacHostDevices.setWifiSharing(enabled);
+            })
         }.width('100%').padding({ top: 4, bottom: 4 })
         this.deviceRow('蓝牙', () => this.bluetooth)
         this.deviceRow('首选媒体输出', () => this.audioOutput)

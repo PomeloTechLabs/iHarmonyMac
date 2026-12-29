@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "system_jobs.h"
+#include "mac_launch_jobs.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -21,7 +22,8 @@
 
 #include "log.h"
 #include "mac_audio.h"
-#include "mac_launch_demand.h"
+#include "mac_launch_events.h"
+#include "mac_dns_jobs.h"
 #include "mac_trust.h"
 #include "path.h"
 #include "proc.h"
@@ -31,6 +33,8 @@
 #endif
 
 namespace idroid::system_jobs {
+static LaunchProfile profile;
+const LaunchProfile& launch_profile() { return profile; }
 
 #if defined(__OHOS__)
 namespace {
@@ -66,7 +70,6 @@ constexpr Job originals[] = {
 // All backing descriptors are protected by the same close, dup and stat
 // hooks. Prepare the additional group before PID 1, never after a fork.
 std::array<Job, std::size(originals) + 1 + std::size(launch_demand::providers)> jobs{};
-bool demand_active = false;
 bool have_jobs = false;
 Job roots{mac_trust::pem_path, mac_trust::pem_sha};
 struct stat original_pem{};
@@ -111,7 +114,6 @@ void publish(Job& job, const char* scratch, const void* data, size_t size) {
     job.fd = fd;
     job.device = info.st_dev;
     job.inode = info.st_ino;
-    have_jobs = true;
     ILOG(kLoad, "macOS verified read-only job %s", job.path);
     return;
   }
@@ -179,26 +181,202 @@ void load(Job& job, const char* scratch) {
 }
 
 #if !defined(MINE_TRIAL_XPC)
+#if defined(MINE_UPDATE_LOOKUP_TRIAL)
+bool trial_claimed{};
+#endif
+// Keep the projected plists outside the guest root. Inheriting a descriptor
+// for every on-demand provider across every fork would change the guest's
+// descriptor space. Only the existing private launchd cache needs a held fd.
+struct EventFiles {
+  struct File {
+    std::string name;
+    struct stat identity{};
+  };
+  static constexpr size_t base = std::size(launch_events::entries);
+#if defined(MINE_UPDATE_LOOKUP_TRIAL)
+  static constexpr size_t capacity = base + 1;
+#else
+  static constexpr size_t capacity = base;
+#endif
+  std::string dns_host[2];
+  bool dns_ready = false;
+  std::array<File, capacity + 2> files;
+  size_t active{};
+
+  static bool digest(std::string& data, std::string_view hash) {
+    return verify(reinterpret_cast<uint8_t*>(data.data()), data.size(), hash);
+  }
+
+  static bool matches(const File& file, const struct stat& st) {
+    return st.st_nlink == 1 && !(st.st_mode & 0222) && mac_trust::unchanged(file.identity, st);
+  }
+
+  bool stage(const char* scratch, const launch_events::Entry& job, File& file) {
+    char host[path::kMax];
+    std::string data;
+    struct stat st{};
+    if (path::resolve(job.path, false, host) ||
+        std::string_view(host) != std::string(path::root(), path::root_len()) + job.path ||
+        !read_regular(host, 64 * 1024, data, st) || !launch_events::project(job, data, digest))
+      return false;
+    return store(scratch, data, job.projected, file);
+  }
+
+  bool store(const char* scratch, const std::string& data, const char* fingerprint, File& file) {
+    struct stat st{};
+    file.name = std::string(scratch) + "/.launch-" + fingerprint;
+    // The session directory is private and protected by the launcher's
+    // boot lock. Never overwrite an existing file, even after a crash.
+    if (lstat(file.name.c_str(), &st) == 0) {
+      if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || (st.st_mode & 0222) ||
+          st.st_uid != geteuid()) return false;
+    } else {
+      if (errno != ENOENT) return false;
+      std::string temp = file.name + ".XXXXXX";
+      const int fd = mkostemp(temp.data(), O_CLOEXEC);
+      if (fd < 0) return false;
+      const bool written = write_all(fd, data.data(), data.size()) && !fchmod(fd, 0400);
+      const bool closed = close(fd) == 0;
+      const bool linked = written && closed && link(temp.c_str(), file.name.c_str()) == 0;
+      if (unlink(temp.c_str()) || !linked) return false;
+    }
+    std::string saved;
+    return read_regular(file.name.c_str(), 64 * 1024, saved, file.identity) &&
+           file.identity.st_uid == geteuid() && matches(file, file.identity) && saved == data;
+  }
+
+  bool stage_dns(const char* scratch, std::string& cache) {
+    if (!getenv("MINE_DESKTOP_NET") || getenv("MINE_NATIVE_DNSSD")) return false;
+    char host[path::kMax];
+    struct stat st{};
+    std::string helper, manifests[2];
+    if (path::resolve("/Library/MineTLV/mine-desktop-network", false, host) ||
+        !read_regular(host, 512 * 1024, helper, st) ||
+        helper.find("mine.desktop.dnssd") == std::string::npos ||
+        helper.find("com.apple.dnssd.service") == std::string::npos) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+      if (path::resolve(dns_jobs::paths[i], false, host) ||
+          !read_regular(host, 64 * 1024, manifests[i], st)) return false;
+      dns_host[i] = host;
+    }
+    return dns_jobs::prepare(cache, manifests, digest, [&](unsigned i, const auto& data, const char* hash) {
+      return store(scratch, data, hash, files[capacity + i]);
+    });
+  }
+
+  size_t prepare(const char* scratch, std::string& cache) {
+    char dir[path::kMax];
+    const std::string_view root(path::root(), path::root_len());
+    if (!realpath(scratch, dir) || root.empty() || root == "/") return 0;
+    if (std::string_view(dir).starts_with(root) &&
+        (!dir[root.size()] || dir[root.size()] == '/')) return 0;
+    if (!launch_events::prepare(cache, [&](const auto& job) {
+      if (stage(dir, job, files[&job - launch_events::entries])) return true;
+      ILOG(kLoad, "macOS launchd event fallback index=%u", unsigned(&job - launch_events::entries));
+      return false;
+    }, digest)) return 0;
+#if defined(MINE_UPDATE_LOOKUP_TRIAL)
+    if (trial_claimed && launch_events::prepare_update(cache, [&](const auto& job) {
+          return stage(dir, job, files[base]);
+        }, digest)) return base + 1;
+#endif
+    dns_ready = stage_dns(dir, cache);
+    ILOG(kLoad, "macOS desktop DNS service projected=%d", int(dns_ready));
+    return base;
+  }
+
+  const File* lookup(std::string_view host) const {
+    if (!active) return nullptr;
+    if (dns_ready) {
+      for (unsigned i = 0; i < 2; ++i)
+        if (host == dns_host[i]) return &files[capacity + i];
+    }
+    const std::string_view root(path::root(), path::root_len());
+    if (!host.starts_with(root)) return nullptr;
+#if defined(MINE_UPDATE_LOOKUP_TRIAL)
+    if (active > base && host.substr(root.size()) == launch_events::update.path) return &files[base];
+#endif
+    const auto* entry = launch_events::find(host.substr(root.size()));
+    return entry ? &files[entry - launch_events::entries] : nullptr;
+  }
+
+  int open_snapshot(const File& file, int flags) const {
+    if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC))) {
+      errno = EROFS;
+      return -1;
+    }
+    const int fd = open(file.name.c_str(), flags | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && matches(file, st) &&
+        ((flags & (O_PATH | O_NONBLOCK)) || fcntl(fd, F_SETFL, flags) == 0)) {
+#if defined(MINE_DESKTOP_PROBE)
+      if (proc::self_pid() == 1 && !(flags & O_PATH) && &file < files.data() + capacity) {
+        static std::atomic<bool> seen[capacity]{};
+        static std::atomic<unsigned> opened{};
+        if (!seen[&file - files.data()].exchange(true, std::memory_order_relaxed)) {
+          const unsigned n = opened.fetch_add(1, std::memory_order_relaxed) + 1;
+          if ((n & (n - 1)) == 0 || n == active)
+            ILOG(kLoad, "macOS launchd event manifests opened=%u", n);
+        }
+      }
+#endif
+      return fd;
+    }
+    close(fd);
+    errno = EIO;
+    return -1;
+  }
+
+  const char* guest(const struct stat& st) const {
+    if (!active || st.st_nlink != 1 || !S_ISREG(st.st_mode) || (st.st_mode & 0222)) return nullptr;
+#if defined(MINE_UPDATE_LOOKUP_TRIAL)
+    if (active > base && matches(files[base], st)) return launch_events::update.path;
+#endif
+    if (dns_ready) {
+      for (unsigned i = 0; i < 2; ++i)
+        if (matches(files[capacity + i], st)) return dns_jobs::paths[i];
+    }
+    for (size_t i = 0; i < base; ++i)
+      if (matches(files[i], st)) return launch_events::entries[i].path;
+    return nullptr;
+  }
+};
+EventFiles event_files{};
+
 bool load_demand(const char* scratch) {
-  if (!getenv("MINE_TEST_VIRTUAL_DISPLAY") || !getenv("MINE_TEST_LOCAL_SERVICES")) return false;
-  size_t next = std::size(originals);
+  // Commit the entire group or no view at all. In particular a bad cache
+  // must not leave individually valid XML descriptors in the open/stat map.
+  std::array<Job, std::size(launch_demand::providers) + 1> pending{};
+  static_assert(std::size(pending) <= 32);  // first-open bitmask
+  size_t next = 0;
+  size_t extended = 0;
   auto stage = [&](const launch_demand::Manifest& item) {
     char host[path::kMax];
     struct stat st{};
     std::string bytes;
     if (path::resolve(item.path, false, host) ||
         !read_regular(host, item.pairs ? 16384 : 3 * 1024 * 1024, bytes, st) ||
-        !launch_demand::project(item, bytes, [](std::string& data, std::string_view hash) {
-          return verify(reinterpret_cast<uint8_t*>(data.data()), data.size(), hash);
-        })) return false;
-    auto& job = jobs[next++];
+        !launch_demand::project(item, bytes, EventFiles::digest)) return false;
+    if (!item.pairs) extended = event_files.prepare(scratch, bytes);
+    auto& job = pending[next++];
     job = Job{item.path, item.original};
     publish(job, scratch, bytes.data(), bytes.size());
     return job.fd >= 0;
   };
-  for (const auto& item : launch_demand::providers)
-    if (!stage(item)) return false;
-  return stage(launch_demand::cache);
+  auto complete = [&] {
+    for (const auto& item : launch_demand::providers)
+      if (!stage(item)) return false;
+    return stage(launch_demand::cache);
+  };
+  if (complete()) {
+    std::copy(pending.begin(), pending.end(), jobs.begin() + std::size(originals));
+    event_files.active = extended;
+    ILOG(kLoad, "macOS launchd event projections=%u", unsigned(extended));
+    return true;
+  }
+  for (const auto& job : pending) if (job.fd >= 0) close(job.fd);
+  return false;
 }
 #endif
 
@@ -443,32 +621,59 @@ bool previous_helper(const char* name, char* data, size_t size) {
 }
 #endif
 
+#if defined(MINE_UPDATE_LOOKUP_TRIAL) && defined(__OHOS__)
+// Called under boot.lock for the imported local desktop only. Consume the
+// trial before PID 1 even if preparation fails or the host is later killed.
+// This marker is outside the guest and outside the transient session cache.
+void claim_update_trial(const char* app_dir) {
+  trial_claimed = false;
+  const int dir = open(app_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir < 0) return;
+  const int fd = openat(dir, ".hsm-r17-update-lookup-used",
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd >= 0) {
+    const bool saved = fsync(fd) == 0;
+    trial_claimed = close(fd) == 0 && saved && fsync(dir) == 0;
+  }
+  close(dir);
+}
+#endif
+
 void initialize(const char* scratch) {
 #if defined(__OHOS__)
-  if (!scratch) return;
-  index_settings();
-  for (size_t i = 0; i < std::size(originals); ++i) {
-    jobs[i] = originals[i];
-    load(jobs[i], scratch);
-  }
-#if !defined(MINE_TRIAL_XPC)
-  demand_active = load_demand(scratch);
-  if (!demand_active) {
-    for (size_t i = std::size(originals); i < jobs.size(); ++i) {
-      if (jobs[i].fd >= 0) close(jobs[i].fd);
-      jobs[i] = Job{};
+  if (scratch) {
+    index_settings();
+    for (size_t i = 0; i < std::size(originals); ++i) {
+      jobs[i] = originals[i];
+      load(jobs[i], scratch);
     }
   }
+  profile = LaunchProfile::prepare([](const char* name) { return getenv(name) != nullptr; }, [&] {
+#if !defined(MINE_TRIAL_XPC)
+    return scratch && load_demand(scratch);
+#else
+    return false;
+#endif
+  });
+#if defined(MINE_UPDATE_LOOKUP_TRIAL)
+  profile.update_lookup = profile.demand && event_files.active > EventFiles::base;
+  ILOG(kLoad, "macOS update lookup trial claimed=%d active=%d", int(trial_claimed),
+       int(profile.update_lookup));
+#endif
+  if (!scratch) return;
+#if !defined(MINE_TRIAL_XPC)
   ILOG(kLoad, "macOS Settings on-demand providers=%u",
-       demand_active ? unsigned(std::size(launch_demand::providers)) : 0u);
+       profile.demand ? unsigned(std::size(launch_demand::providers)) : 0u);
 #endif
   load_roots(scratch);
+  have_jobs = roots.fd >= 0 || std::any_of(jobs.begin(), jobs.end(), [](const Job& j) { return j.fd >= 0; });
 #endif
 }
 
-bool demand_ready() {
-#if defined(__OHOS__)
-  return demand_active;
+bool demand_ready() { return profile.demand; }
+bool dns_active() {
+#if defined(__OHOS__) && !defined(MINE_TRIAL_XPC)
+  return profile.demand && event_files.active && event_files.dns_ready;
 #else
   return false;
 #endif
@@ -479,6 +684,9 @@ int open_file(const char* host_path, int flags, int mode) {
   if (!have_jobs) return open(host_path, flags, mode);
   const std::string_view root(path::root(), path::root_len());
   const std::string_view host(host_path);
+#if !defined(MINE_TRIAL_XPC)
+  if (const auto* file = event_files.lookup(host)) return event_files.open_snapshot(*file, flags);
+#endif
   if (host.starts_with(root)) {
     if (roots.fd >= 0 && host == pem_host && (flags & O_ACCMODE) == O_RDONLY &&
         !(flags & (O_CREAT | O_TRUNC | O_PATH | O_DIRECTORY))) {
@@ -503,7 +711,7 @@ int open_file(const char* host_path, int flags, int mode) {
       if (job->xpc_cache) ILOG(kLoad,"macOS XPC service cache opened");
 #endif
       int fd = reopen(*job, flags);
-      if (fd >= 0 && demand_active && job >= jobs.data() + std::size(originals) &&
+      if (fd >= 0 && profile.demand && job >= jobs.data() + std::size(originals) &&
           proc::self_pid() == 1) {
         // Only record the first successful launchd open of each fixed file.
         static std::atomic<unsigned> seen{};
@@ -522,8 +730,17 @@ int open_file(const char* host_path, int flags, int mode) {
 // transfer its protection to the original inode or any other hard link.
 bool snapshot_stat(const char* host_path, struct stat& info) {
 #if defined(__OHOS__)
-  if (have_jobs && host_path)
+  if (have_jobs && host_path) {
+#if !defined(MINE_TRIAL_XPC)
+    if (const auto* file = event_files.lookup(host_path)) {
+      struct stat current{};
+      if (lstat(file->name.c_str(), &current) || !EventFiles::matches(*file, current)) return false;
+      info = current;
+      return true;
+    }
+#endif
     if (const auto* job = lookup(host_path)) return snapshot_identity(*job, info);
+  }
 #endif
   return false;
 }
@@ -541,7 +758,11 @@ const char* guest_path(int fd) {
 #if defined(__OHOS__)
   if (!have_jobs || fd < 0) return nullptr;
   struct stat info{};
-  if (fstat(fd, &info) != 0 || info.st_nlink != 0) return nullptr;
+  if (fstat(fd, &info) != 0) return nullptr;
+#if !defined(MINE_TRIAL_XPC)
+  if (info.st_nlink == 1) return event_files.guest(info);
+#endif
+  if (info.st_nlink != 0) return nullptr;
   if (roots.fd >= 0 && roots.device == info.st_dev && roots.inode == info.st_ino) return roots.path;
   for (const auto& job : jobs) {
     if (job.fd >= 0 && job.device == info.st_dev && job.inode == info.st_ino) return job.path;

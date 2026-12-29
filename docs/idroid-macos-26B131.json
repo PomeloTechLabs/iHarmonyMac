@@ -1,0 +1,793 @@
+{
+  "versions": {
+    "iDroid": "e3aeb396eed1347de1facd94cec3c09043c2ce0e",
+    "HSM": "e01ddc938ded157d92bde04ad1cc4f03e095a64f",
+    "base": "98546467f4c474fe4cc768b3f38ab87dc47cf8ad",
+    "macOS": "26B131"
+  },
+  "explicitCases": {
+    "B": {
+      "base": 291,
+      "iDroid": 355,
+      "HSM": 303,
+      "common": 301,
+      "only_iDroid": {
+        "__disable_threadsignal": 331,
+        "__pthread_canceled": 333,
+        "__pthread_chdir": 348,
+        "__pthread_fchdir": 349,
+        "__pthread_markcancel": 332,
+        "__sigwait_nocancel": 422,
+        "aio_cancel": 316,
+        "aio_error": 317,
+        "aio_fsync": 313,
+        "aio_read": 318,
+        "aio_return": 314,
+        "aio_suspend": 315,
+        "aio_suspend_nocancel": 421,
+        "aio_write": 319,
+        "audit": 350,
+        "dup3": 149,
+        "fchmod_extended": 283,
+        "fs_snapshot": 518,
+        "fstat": 189,
+        "fstat_extended": 281,
+        "funmount": 164,
+        "getauid": 353,
+        "getitimer": 86,
+        "lio_listio": 320,
+        "mach_eventlink_signal": 496,
+        "mach_eventlink_signal_wait_until": 498,
+        "mach_eventlink_wait_until": 497,
+        "memorystatus_available_memory": 534,
+        "mkdir_extended": 292,
+        "mkfifo_extended": 291,
+        "mkfifoat": 553,
+        "open_extended": 277,
+        "pipe2": 148,
+        "preadv": 540,
+        "preadv_nocancel": 542,
+        "pwritev": 541,
+        "pwritev_nocancel": 543,
+        "reboot": 55,
+        "record_system_event": 552,
+        "recvmsg_x": 480,
+        "semctl": 254,
+        "semget": 255,
+        "semop": 256,
+        "sendfile": 337,
+        "sendmsg_x": 481,
+        "setauid": 354,
+        "setitimer": 83,
+        "shmat": 262,
+        "shmctl": 263,
+        "shmdt": 264,
+        "shmget": 265,
+        "umask_extended": 278,
+        "waitid": 173,
+        "waitid_nocancel": 416
+      },
+      "only_HSM": {
+        "coalition_policy_get": 557,
+        "fstatat": 469
+      }
+    },
+    "M": {
+      "base": 50,
+      "iDroid": 52,
+      "HSM": 52,
+      "common": 52,
+      "only_iDroid": {},
+      "only_HSM": {}
+    },
+    "MIG": {
+      "base": 53,
+      "iDroid": 97,
+      "HSM": 68,
+      "common": 66,
+      "only_iDroid": {
+        "host_processor_sets": 419,
+        "host_swap_exception_ports": 416,
+        "mach_eventlink_associate": 716202,
+        "mach_eventlink_create": 716200,
+        "mach_eventlink_destroy": 716201,
+        "mach_eventlink_disassociate": 716203,
+        "mach_make_memory_entry": 3816,
+        "mach_memory_entry_ownership_from_user": 4902,
+        "mach_port_destroy": 3205,
+        "mach_port_peek": 3209,
+        "mach_port_space_basic_info": 3235,
+        "mach_vm_read_overwrite": 4808,
+        "mach_vm_remap_new": 4821,
+        "processor_set_statistics": 4000,
+        "task_threads_from_user": 3402,
+        "thread_create_running_from_user": 3412,
+        "thread_depress_abort_from_user": 3609,
+        "thread_get_mach_voucher": 3625,
+        "thread_set_mach_voucher": 3626,
+        "thread_set_policy": 3624,
+        "thread_swap_exception_ports": 3615,
+        "thread_swap_mach_voucher": 3627,
+        "thread_terminate": 3600,
+        "thread_wire": 405,
+        "vm_copy": 3808,
+        "vm_inherit": 3804,
+        "vm_map": 3812,
+        "vm_map_64": 3826,
+        "vm_read_overwrite": 3809,
+        "vm_remap": 3814,
+        "vm_remap_new": 3832
+      },
+      "only_HSM": {
+        "mach_vm_purgable_control": 4818,
+        "vm_purgable_control": 3830
+      }
+    }
+  },
+  "launch": {
+    "records": 911,
+    "domain": {
+      "LaunchAgents": 487,
+      "LaunchDaemons": 424
+    },
+    "localVisible": 758,
+    "localNoProgram": [
+      "com.apple.cvmsCompAgent_arm64",
+      "com.apple.cvmsCompAgent_arm64_1",
+      "com.apple.menuextra.battery.helper",
+      "com.apple.BluetoothUIService",
+      "com.apple.postupgraded",
+      "org.cups.cups-lpd"
+    ],
+    "views": {
+      "HSM": {
+        "states": {
+          "passive": 379,
+          "pruned": 159,
+          "trigger": 373
+        },
+        "mach": 623
+      },
+      "cache": {
+        "states": {
+          "passive": 733,
+          "pruned": 137,
+          "trigger": 41
+        },
+        "mach": 643
+      },
+      "dir": {
+        "states": {
+          "passive": 729,
+          "pruned": 141,
+          "trigger": 41
+        },
+        "mach": 640
+      }
+    },
+    "stockSummaryDifferences": 0,
+    "cacheDelta": [
+      [
+        "com.apple.AMPDeviceDiscoveryAgent",
+        "passive",
+        "pruned"
+      ],
+      [
+        "com.apple.familycircled",
+        "passive",
+        "pruned"
+      ],
+      [
+        "com.apple.homed",
+        "passive",
+        "pruned"
+      ],
+      [
+        "com.apple.spotlightknowledged",
+        "passive",
+        "pruned"
+      ]
+    ],
+    "apps": 66,
+    "lookups": 1145,
+    "activeHere": {
+      "jobs": 198,
+      "domains": {
+        "LaunchAgents": 141,
+        "LaunchDaemons": 57
+      },
+      "disabledTrue": 2,
+      "triggers": {
+        "LaunchEvents": 171,
+        "RunAtLoad": 16,
+        "KeepAlive": 31,
+        "StartInterval": 2,
+        "StartCalendarInterval": 1
+      },
+      "declarations": 516,
+      "distinctNames": 514,
+      "matchingApps": 34,
+      "matches": 287,
+      "matchedNames": 126,
+      "matchedProviders": 83,
+      "providerLabels": [
+        "com.apple.AddressBook.SourceSync",
+        "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+        "com.apple.BTServer.le",
+        "com.apple.CallHistoryPluginHelper",
+        "com.apple.DeviceConfigurationAgent",
+        "com.apple.FeatureAccessAgent",
+        "com.apple.GenerativeFunctions.agentstored",
+        "com.apple.Maps.mapspushd",
+        "com.apple.Maps.mapssyncd",
+        "com.apple.ModelCatalogAgent",
+        "com.apple.Safari.PasswordBreachAgent",
+        "com.apple.Safari.SafeBrowsing.Service",
+        "com.apple.SafariBookmarksSyncAgent",
+        "com.apple.SafariNotificationAgent",
+        "com.apple.accountsd",
+        "com.apple.adid",
+        "com.apple.akd",
+        "com.apple.ap.adprivacyd",
+        "com.apple.appstoreagent",
+        "com.apple.appstored",
+        "com.apple.asktod",
+        "com.apple.assetsubscriptiond",
+        "com.apple.audioanalyticsd",
+        "com.apple.avatarsd",
+        "com.apple.betaenrollmentagent",
+        "com.apple.biometrickitd",
+        "com.apple.bookdatastored",
+        "com.apple.businessservicesd",
+        "com.apple.cache_delete",
+        "com.apple.calaccessd",
+        "com.apple.cdpd",
+        "com.apple.ciphermld",
+        "com.apple.cloudphotod",
+        "com.apple.companiond",
+        "com.apple.contactsd",
+        "com.apple.dataaccess.dataaccessd",
+        "com.apple.donotdisturbd",
+        "com.apple.dprivacyd",
+        "com.apple.email.maild",
+        "com.apple.exchange.exchangesyncd",
+        "com.apple.facetimemessagestored",
+        "com.apple.feedbackd",
+        "com.apple.financed",
+        "com.apple.followupd",
+        "com.apple.geoanalyticsd",
+        "com.apple.homeenergyd",
+        "com.apple.hybridsearchd",
+        "com.apple.iCloudNotificationAgent",
+        "com.apple.icloudmailagent",
+        "com.apple.jetpackassetd",
+        "com.apple.knowledgeconstructiond",
+        "com.apple.linkd",
+        "com.apple.lockdownmoded",
+        "com.apple.mediastream.mstreamd",
+        "com.apple.mobile.keybagd",
+        "com.apple.mobile.usermanagerd",
+        "com.apple.mobiletimerd",
+        "com.apple.navd",
+        "com.apple.nehelper",
+        "com.apple.networkserviceproxy",
+        "com.apple.newsd",
+        "com.apple.passd",
+        "com.apple.photoanalysisd",
+        "com.apple.photolibraryd",
+        "com.apple.privatecloudcomputed",
+        "com.apple.proactived",
+        "com.apple.recentsd",
+        "com.apple.secd",
+        "com.apple.security.syspolicy",
+        "com.apple.siriactionsd",
+        "com.apple.speech.speechdatainstallerd",
+        "com.apple.ssinvitationagent",
+        "com.apple.stickersd",
+        "com.apple.storagekitd",
+        "com.apple.swcd",
+        "com.apple.textunderstandingd",
+        "com.apple.tipsd",
+        "com.apple.toolkitd",
+        "com.apple.usernoted",
+        "com.apple.usernotificationsd",
+        "com.apple.watchlistd",
+        "com.apple.weatherd",
+        "com.apple.webprivacyd"
+      ],
+      "safari": [
+        "com.apple.AuthenticationServices.AutoFill",
+        "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+        "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent.CredentialExchange",
+        "com.apple.Safari.PasswordBreachHelper",
+        "com.apple.Safari.SafeBrowsing.Service",
+        "com.apple.SafariBookmarksSyncAgent",
+        "com.apple.SafariNotificationAgent",
+        "com.apple.SharedWebCredentials",
+        "com.apple.ak.privateemail.xpc",
+        "com.apple.ak.signinwithapple.xpc",
+        "com.apple.biometrickitd",
+        "com.apple.cdp.daemon",
+        "com.apple.dprivacyd",
+        "com.apple.email.maild",
+        "com.apple.financed.service.financestore",
+        "com.apple.ind.cloudfeatures",
+        "com.apple.networkserviceproxy",
+        "com.apple.passd.account",
+        "com.apple.passd.in-app-payment",
+        "com.apple.passd.library",
+        "com.apple.passd.payment",
+        "com.apple.passd.payment-continuity",
+        "com.apple.privatecloudcompute",
+        "com.apple.security.kcsharing",
+        "com.apple.security.octagon",
+        "com.apple.security.syspolicy",
+        "com.apple.siri.uaf.subscription.service",
+        "com.apple.siriactionsd.xpc",
+        "com.apple.webprivacyd"
+      ],
+      "settings": [
+        "com.apple.linkd.extension",
+        "com.apple.linkd.mediator",
+        "com.apple.linkd.registry",
+        "com.apple.linkd.transcript"
+      ]
+    },
+    "visibleThere": {
+      "jobs": 82,
+      "domains": {
+        "LaunchAgents": 37,
+        "LaunchDaemons": 45
+      },
+      "disabledTrue": 1,
+      "triggers": {},
+      "declarations": 251,
+      "distinctNames": 251,
+      "matchingApps": 22,
+      "matches": 69,
+      "matchedNames": 32,
+      "matchedProviders": 18,
+      "providerLabels": [
+        "com.apple.BTServer.le.agent",
+        "com.apple.CallHistorySyncHelper",
+        "com.apple.cmfsyncagent",
+        "com.apple.contacts.donation-agent",
+        "com.apple.corespeechd",
+        "com.apple.deviceconfigurationd",
+        "com.apple.duetexpertd",
+        "com.apple.generativeexperiencesd",
+        "com.apple.icloud.searchpartyd",
+        "com.apple.liveactivitiesd",
+        "com.apple.mediaremoted",
+        "com.apple.modelcatalogd",
+        "com.apple.modelmanagerd",
+        "com.apple.nfcd",
+        "com.apple.parsec-fbf",
+        "com.apple.replicatord",
+        "com.apple.softwareupdated",
+        "com.apple.triald"
+      ],
+      "safari": [
+        "com.apple.generativeexperiences.availabilityService",
+        "com.apple.generativeexperiences.summarization",
+        "com.apple.softwareupdated",
+        "com.apple.softwareupdated.OSUpdate",
+        "com.apple.trial.status"
+      ],
+      "settings": []
+    },
+    "visibleHere": {
+      "jobs": 67,
+      "domains": {
+        "LaunchAgents": 42,
+        "LaunchDaemons": 25
+      },
+      "disabledTrue": 0,
+      "triggers": {
+        "LaunchEvents": 37,
+        "RunAtLoad": 8,
+        "KeepAlive": 9,
+        "StartInterval": 2
+      },
+      "declarations": 283,
+      "distinctNames": 280,
+      "matchingApps": 32,
+      "matches": 157,
+      "matchedNames": 77,
+      "matchedProviders": 34,
+      "providerLabels": [
+        "com.apple.AirPlayXPCHelper",
+        "com.apple.AppSSOAgent",
+        "com.apple.ScreenTimeAgent",
+        "com.apple.ScreenTimeSettingsAgent",
+        "com.apple.StatusKitAgent",
+        "com.apple.SubmitDiagInfo",
+        "com.apple.UsageTrackingAgent",
+        "com.apple.amsaccountsd",
+        "com.apple.amsengagementd",
+        "com.apple.ap.promotedcontentd",
+        "com.apple.appleaccountd",
+        "com.apple.askpermissiond",
+        "com.apple.bluetoothd",
+        "com.apple.callintelligenced",
+        "com.apple.campo",
+        "com.apple.commerce",
+        "com.apple.coreservices.useractivityd",
+        "com.apple.corespotlightd",
+        "com.apple.dmd",
+        "com.apple.fairplayd",
+        "com.apple.fairplaydeviceidentityd",
+        "com.apple.icloud.findmydeviced.findmydevice-user-agent",
+        "com.apple.icloud.searchpartyuseragent",
+        "com.apple.identityservicesd",
+        "com.apple.imagent",
+        "com.apple.managedcorespotlightd",
+        "com.apple.mediaanalysisd",
+        "com.apple.metadata.mds",
+        "com.apple.mobileassetd",
+        "com.apple.remindd",
+        "com.apple.spindump",
+        "com.apple.synapse.contentlinkingd",
+        "com.apple.syncdefaultsd",
+        "com.apple.transparencyd"
+      ],
+      "safari": [
+        "com.apple.AppSSO.service-xpc",
+        "com.apple.ScreenTimeSettingsAgent.private",
+        "com.apple.UsageTrackingAgent",
+        "com.apple.UsageTrackingAgent.private",
+        "com.apple.aa.identity.xpc",
+        "com.apple.campo",
+        "com.apple.commerce",
+        "com.apple.coreservices.lsbestappsuggestionmanager.xpc",
+        "com.apple.dmd.policy",
+        "com.apple.imagent.desktop.auth",
+        "com.apple.libquitd",
+        "com.apple.mobileasset.autoasset",
+        "com.apple.mobileassetd.v2",
+        "com.apple.spotlight.SearchAgent",
+        "com.apple.synapse.link-context-service"
+      ],
+      "settings": []
+    }
+  },
+  "macho": {
+    "paths": 963,
+    "withSymbols": 948,
+    "arm64eExec": 948,
+    "selectedCacheImages": 49,
+    "references": {
+      "fileport_makefd": {
+        "binaries": [
+          "mds",
+          "mds_stores",
+          "doubleagentd",
+          "configd",
+          "dirhelper",
+          "oahd",
+          "oahd-root-helper",
+          "sandboxd",
+          "notifyd"
+        ],
+        "systemFrameworks": [
+          "WebKit",
+          "libxpc.dylib"
+        ]
+      },
+      "fileport_makeport": {
+        "binaries": [
+          "mds",
+          "mds_stores",
+          "oahd",
+          "oahd-root-helper",
+          "syslogd"
+        ],
+        "systemFrameworks": [
+          "SystemConfiguration",
+          "WebKit",
+          "libsystem_notify.dylib",
+          "libxpc.dylib"
+        ]
+      },
+      "xpc_connection_send_message_with_reply_sync": {
+        "binaries": [
+          "TV",
+          "IOUIAgent",
+          "SubmitDiagInfo",
+          "ThermalTrap",
+          "backupd-helper",
+          "audioaccessoryd",
+          "osanalyticshelper",
+          "pbs",
+          "rcd",
+          "mds",
+          "ctkahp",
+          "GSSCred",
+          "managedappdistributionagent",
+          "managedappdistributiond",
+          "CVMServer",
+          "SecurityAgent",
+          "authorizationhost",
+          "AMPDevicesAgent",
+          "AMPArtworkAgent",
+          "AMPLibraryAgent",
+          "appstoreagent",
+          "appstored",
+          "amsaccountsd",
+          "akd",
+          "bosUpdateProxy",
+          "commerce",
+          "accessoryd",
+          "fairplayd",
+          "lskdd",
+          "corespeechd",
+          "DesktopServicesHelper",
+          "DesktopServicesScriptingHelper",
+          "fudHelperAgent",
+          "softwareupdated",
+          "tccd",
+          "InternetSharing",
+          "cameraispd",
+          "diagnosticd",
+          "diskarbitrationd",
+          "gputoolsserviced",
+          "logd",
+          "opendirectoryd",
+          "sysdiagnosed",
+          "usermanagerd",
+          "watchdogd",
+          "bluetoothd",
+          "mDNSResponder",
+          "securityd",
+          "spindump"
+        ],
+        "systemFrameworks": [
+          "AppKit",
+          "CFNetwork",
+          "CoreFoundation",
+          "LaunchServices",
+          "Foundation",
+          "IOKit",
+          "Network",
+          "Security",
+          "SystemConfiguration",
+          "CoreServicesInternal",
+          "IDS",
+          "RunningBoardServices"
+        ]
+      },
+      "necp_client_action": {
+        "binaries": [
+          "mDNSResponder"
+        ],
+        "systemFrameworks": [
+          "Network"
+        ]
+      },
+      "necp_open": {
+        "binaries": [
+          "mDNSResponder"
+        ],
+        "systemFrameworks": [
+          "Network"
+        ]
+      },
+      "mach_eventlink_create": {
+        "binaries": [],
+        "systemFrameworks": [
+          "libdispatch.dylib"
+        ]
+      },
+      "mach_eventlink_signal_wait_until": {
+        "binaries": [],
+        "systemFrameworks": [
+          "libdispatch.dylib"
+        ]
+      },
+      "task_threads": {
+        "binaries": [
+          "mdbulkimport",
+          "mdsync",
+          "mdworker",
+          "mdworker_shared"
+        ],
+        "systemFrameworks": [
+          "AppKit",
+          "WebCore"
+        ]
+      },
+      "voucher_mach_msg_set": {
+        "binaries": [
+          "TV",
+          "CoreLocationAgent",
+          "Dock",
+          "ManagedClientAgent",
+          "NetAuthAgent",
+          "NetAuthSysAgent",
+          "AppleVNCServer",
+          "ScreensharingAgent",
+          "screensharingd",
+          "UnmountAssistantAgent",
+          "UASysAgent",
+          "loginwindow",
+          "powerd",
+          "DateAndTime Extension",
+          "fseventsd",
+          "coreimportd",
+          "mdbulkimport",
+          "mds",
+          "mds_stores",
+          "mdsync",
+          "mdworker",
+          "mdworker_shared",
+          "QuickLookUIHelper",
+          "Assistive Control",
+          "AMPDevicesAgent",
+          "AMPArtworkAgent",
+          "AMPLibraryAgent",
+          "amsaccountsd",
+          "apsd",
+          "akd",
+          "commerce",
+          "fairplayd",
+          "parentalcontrolsd",
+          "digest-service",
+          "kcm",
+          "kdc",
+          "trustevaluationagent",
+          "uninstalld",
+          "DFRHUD",
+          "useractivityd",
+          "nfsd",
+          "socketfilterfw",
+          "TouchBarServer",
+          "bootpd",
+          "ioupsd",
+          "kuncd",
+          "opendirectoryd",
+          "oahd-root-helper",
+          "watchdogd",
+          "aslmanager",
+          "gssd",
+          "securityd"
+        ],
+        "systemFrameworks": [
+          "CoreWLAN",
+          "Foundation",
+          "IOKit",
+          "QuartzCore",
+          "Security",
+          "SystemConfiguration",
+          "libsystem_notify.dylib",
+          "libsystem_trace.dylib",
+          "libxpc.dylib"
+        ]
+      },
+      "voucher_create_with_mach_msg": {
+        "binaries": [],
+        "systemFrameworks": [
+          "libxpc.dylib"
+        ]
+      },
+      "recvmsg_x": {
+        "binaries": [],
+        "systemFrameworks": [
+          "IDSFoundation"
+        ]
+      },
+      "kevent_id": {
+        "binaries": [],
+        "systemFrameworks": [
+          "libdispatch.dylib"
+        ]
+      },
+      "kevent_qos": {
+        "binaries": [],
+        "systemFrameworks": [
+          "libdispatch.dylib"
+        ]
+      },
+      "__pthread_fchdir": {
+        "binaries": [
+          "smbd"
+        ],
+        "systemFrameworks": [
+          "libsystem_pthread.dylib"
+        ]
+      },
+      "__pthread_canceled": {
+        "binaries": [],
+        "systemFrameworks": [
+          "libsystem_pthread.dylib"
+        ]
+      },
+      "pthread_fchdir_np": {
+        "binaries": [
+          "coreimportd",
+          "corespotlightd",
+          "mdbulkimport",
+          "mdflagwriter",
+          "mds",
+          "mds_stores",
+          "mdsync",
+          "mdworker",
+          "mdworker_shared",
+          "mdwrite",
+          "revisiond"
+        ],
+        "systemFrameworks": [
+          "libsystem_c.dylib"
+        ]
+      },
+      "waitid": {
+        "binaries": [],
+        "systemFrameworks": []
+      },
+      "preadv": {
+        "binaries": [
+          "diskimagesiod"
+        ],
+        "systemFrameworks": []
+      },
+      "aio_error": {
+        "binaries": [
+          "diskimagesiod"
+        ],
+        "systemFrameworks": []
+      },
+      "shmget": {
+        "binaries": [
+          "slapd"
+        ],
+        "systemFrameworks": []
+      },
+      "setitimer": {
+        "binaries": [
+          "asr"
+        ],
+        "systemFrameworks": [
+          "libsystem_c.dylib"
+        ]
+      },
+      "IOSurfaceCreate": {
+        "binaries": [
+          "TouchBarServer"
+        ],
+        "systemFrameworks": [
+          "QuartzCore",
+          "WebCore"
+        ]
+      }
+    }
+  },
+  "historicalR11_SetStoreUpdateService": {
+    "r11desktop": {
+      "samples": 88,
+      "counts": {
+        "2": 88
+      },
+      "medianSumRssAnonMiB": 26.13
+    },
+    "r11final": {
+      "samples": 5,
+      "counts": {
+        "2": 5
+      },
+      "medianSumRssAnonMiB": 26.05
+    },
+    "r11probe": {
+      "samples": 6,
+      "counts": {
+        "3": 6
+      },
+      "medianSumRssAnonMiB": 39.1
+    },
+    "r11safari": {
+      "samples": 34,
+      "counts": {
+        "3": 34
+      },
+      "medianSumRssAnonMiB": 39.0
+    }
+  }
+}

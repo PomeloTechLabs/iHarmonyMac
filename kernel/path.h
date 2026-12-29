@@ -55,11 +55,14 @@ const char* logical_guest_path(const char* guest);
 // (--scratch), so that a program can run beside a system booted on the same root.
 void set_shm_parent(const char* host_dir);
 const char* shm_dir();
-// The guest's working directory (a resolved guest path).
-const char* cwd();
-// Changes the working directory; returns 0 or a Darwin errno.
-int chdir(const char* guest);
-int chdir_fd(int fd, const char* guest);
+// A pthread override affects only implicit relative lookups on its thread.
+// Changes return zero or a Darwin errno. An explicit dirfd always wins.
+int chdir(const char* guest, bool thread_only = false);
+int chdir_fd(int fd, const char* guest, bool thread_only = false);
+int directory_name(int fd, const char* guest, char* resolved);
+void clear_thread_cwd();
+pid_t fork_with_cwd(pid_t (*run)());
+void adopt_exec_cwd();
 // guest must be the physical name just read from the open directory fd.
 bool directory_mapping(int fd, const char* guest, char* mapped, uint64_t* inode = nullptr);
 
@@ -77,6 +80,7 @@ void names_changed(const char* source, const char* destination, bool directories
 inline constexpr char kLinkAttribute[] = "user.hsl.symlink-target.v1";
 int lstat(const char* host, struct stat* info);
 ssize_t readlink(const char* host, char* target, size_t size);
+ssize_t readlink_fd(int fd, char (&target)[kMax]);
 int symlink(const char* target, const char* host);
 bool virtual_link(const char* host);
 void link_stat(int fd, struct stat* info);

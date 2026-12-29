@@ -113,6 +113,7 @@ struct Kq {
   uint64_t wl_id;    // workloops: the dynamic kqueue id (libdispatch's wlh)
   bool servicing;    // a workloop thread owns it
   uint32_t servicer; // that thread's port
+  uint64_t servicer_key; // thread identity survives port name changes
   bool requested;    // a thread has been asked for and has not collected yet
   int32_t wl_qos;
   uint32_t owner;    // NOTE_WL_DISCOVER_OWNER: the thread holding the queue (no servicer
@@ -447,10 +448,44 @@ void set_sock_connecting(int fd, bool v) {
   else g_sock_connecting[fd >> 6] &= ~bit;
 }
 
+static void start_socket_locked(int fd, bool connecting);
+
+// A fork or a transferred descriptor can connect or listen in a different
+// process. Its kevent callback cannot update this process's fresh-stream
+// table. Only ask for pending TCP endpoints with the original inode. Do
+// not consume SO_ERROR or infer a PF_SYSTEM connect from its socketpair.
+static bool still_fresh(int fd) {  // caller has checked g_fresh_tcp.pending(fd)
+  const int saved=errno;
+  struct tcp_info info{};
+  socklen_t len=sizeof info;
+  bool listening=false, connecting=false;
+  if (!getsockopt(fd,IPPROTO_TCP,TCP_INFO,&info,&len) && len) {
+    listening=info.tcpi_state==TCP_LISTEN;
+    connecting=!listening && info.tcpi_state!=TCP_CLOSE;
+  } else {
+    int type=0;
+    len=sizeof type;
+    if (!getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&len) && type==SOCK_STREAM) {
+      int accept=0;
+      len=sizeof accept;
+      listening=!getsockopt(fd,SOL_SOCKET,SO_ACCEPTCONN,&accept,&len) && accept;
+      sockaddr_storage peer{};
+      len=sizeof peer;
+      connecting=!listening && !getpeername(fd,reinterpret_cast<sockaddr*>(&peer),&len);
+    }
+  }
+  if (listening || connecting) start_socket_locked(fd,connecting);
+  errno=saved;
+  return !listening && !connecting;
+}
+
 bool is_sock_connecting(int fd) {
   if (fd < 0) return false;
   if (fd < kSockBits && (g_sock_connecting[fd >> 6] & (1ull << (fd & 63)))) return true;
-  if (g_fresh_tcp.pending(fd)) return false;
+  if (g_fresh_tcp.pending(fd)) {
+    still_fresh(fd);
+    return (g_sock_connecting[fd >> 6] & (1ull << (fd & 63))) != 0;
+  }
   // An accepted, inherited or duplicated socket may lack a local connect.
   // Querying TCP_INFO also covers SYN_SENT without consuming SO_ERROR.
   struct tcp_info info{};
@@ -801,17 +836,25 @@ void kick_timers() {
   queue_wake(&g_timer_seq, false);
 }
 
-void epoll_arm(int i) {
+void arm_ready(int i) {
   Knote& k = g_knotes[i];
   if (k.in_epoll || !epoll_events(k)) return;
-  if ((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) &&
-      g_fresh_tcp.pending(static_cast<int>(k.kev.ident))) {
-    k.wait_for_tcp = true;
-    return;
-  }
   k.wait_for_tcp = false;
   k.in_epoll = true;
   update_epoll(static_cast<int>(k.kev.ident));
+}
+
+void epoll_arm(int i) {
+  Knote& k = g_knotes[i];
+  if (k.in_epoll || !epoll_events(k)) return;
+  const int fd=static_cast<int>(k.kev.ident);
+  if ((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) &&
+      g_fresh_tcp.pending(fd) && still_fresh(fd)) {
+    k.wait_for_tcp = true;
+    return;
+  }
+  // Discovering a connection can have armed this very filter via an alias.
+  arm_ready(i);
 }
 
 void timer_set(Knote& k) {
@@ -1039,6 +1082,7 @@ int apply(int kq, const Kev& c) {
     if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE)
       keep = EV_CLEAR | EV_ONESHOT | EV_DISPATCH;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & (EV_EOF | keep)) | (c.flags & ~keep));
+    if (k.wait_for_tcp && !(c.flags & (EV_ENABLE | EV_DISABLE))) epoll_arm(i);
     if (c.filter == EVFILT_PROC) k.kev.fflags = c.fflags;
     if (c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags) {
       socket_interest(k, c.fflags);
@@ -1188,15 +1232,18 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
           k.active = k.activations != seen;
           return false;
         }
-        if (r == 0 && on_stack) {
+        // A partial body is still a message. Preserve its storage and
+        // return the successful descriptors to the receiver for disposal.
+        const bool delivered = !r || r == (ipc::MACH_RCV_BODY_ERROR | ipc::MACH_MSG_VM_SPACE);
+        if (delivered && on_stack) {
           buf = event.address;
           *data_top = buf;
         }
         if (r) ILOG(kMissing, "machport knote %#x: receive %#llx (cap %u got %u, stack %d, ext %#llx/%#llx)", name,
                     (unsigned long long)r, cap, got, stack_data, (unsigned long long)out->ext[0], (unsigned long long)out->ext[1]);
         out->fflags = static_cast<uint32_t>(r);
-        out->ext[0] = r == 0 ? buf : 0;
-        out->ext[1] = r == 0 || r == ipc::MACH_RCV_TOO_LARGE ? got : 0;
+        out->ext[0] = delivered ? buf : 0;
+        out->ext[1] = delivered || r == ipc::MACH_RCV_TOO_LARGE ? got : 0;
         out->data = r == ipc::MACH_RCV_TOO_LARGE ? event.member : 0;  // MACH_RCV_LARGE_IDENTITY
       } else {
         // Readiness only: the name of the port with a message; fflags carries receive
@@ -1486,6 +1533,7 @@ int find_workloop(uint64_t id, bool create) {
     q.wl_id = id;
     q.servicing = false;
     q.servicer = 0;
+    q.servicer_key = 0;
     q.requested = false;
     q.wl_qos = 0;
     q.owner = 0;
@@ -1634,9 +1682,32 @@ int apply_workloop(int kq, const Kev& c) {
 
 }  // namespace
 
+static void release_workloop_locked(int kq) {
+  auto& q = g_kqs[kq];
+  q.servicing = false;
+  q.servicer = 0;
+  q.servicer_key = 0;
+  if (q.requested || q.owner || wl_lock_owner(kq)) return;
+  for (uint16_t cur = q.knote_head; cur; cur = g_knotes[cur - 1].kq_next) {
+    const auto& k = g_knotes[cur - 1];
+    if (!k.enabled || !k.active || k.dying) continue;
+    q.requested = true;
+    request_workloop(q.wl_id, q.wl_qos);
+    return;
+  }
+}
+
+void workloop_retire(uint64_t id, uint64_t thread_key) {
+  if (!thread_key) return;
+  KevHold h;
+  int kq = find_workloop(id, false);
+  if (kq < 0 || !g_kqs[kq].servicing || g_kqs[kq].servicer_key != thread_key) return;
+  release_workloop_locked(kq);
+}
+
 int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
                      uint64_t data_buf, uint64_t data_size, uint64_t* data_left, bool returning,
-                     uint32_t thread) {
+                     uint32_t thread, uint64_t thread_key) {
   KevHold h;
   int kq = find_workloop(id, true);
   if (kq < 0) return 0;
@@ -1669,7 +1740,7 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   for (int i = 0; i < nerr; ++i) evs[i] = errs[i];
   // A change can drop g_lock for IPC or a sync wait. Re-read the
   // current servicer here before claiming the queue.
-  if (q.servicing && q.servicer != thread) {
+  if (q.servicing && (q.servicer_key ? q.servicer_key != thread_key : q.servicer != thread)) {
     // Only the failed changes go back; the servicer picks up what the changes enabled.
     memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(nerr) * 72);
     memcpy(reinterpret_cast<void*>(list - 8), &id, 8);
@@ -1680,20 +1751,9 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   // second thread must not start serving the queue meanwhile.
   q.servicing = true;
   q.servicer = thread;
+  q.servicer_key = thread_key;
   int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true);
-  q.servicing = n > 0;
-  q.servicer = n > 0 ? thread : 0;
-  if (n == 0 && !q.requested && !q.owner && !wl_lock_owner(kq)) {
-    // Work that arrived while it was being served gets a new thread.
-    for (uint16_t cur = q.knote_head; cur; cur = g_knotes[cur - 1].kq_next) {
-      Knote& k = g_knotes[cur - 1];
-      if (k.enabled && k.active) {
-        q.requested = true;
-        request_workloop(q.wl_id, q.wl_qos);
-        break;
-      }
-    }
-  }
+  if (!n) release_workloop_locked(kq);
   memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
   memcpy(reinterpret_cast<void*>(list - 8), &id, 8);  // kqueue_id_t before the list
   *data_left = top - data_buf;
@@ -1712,25 +1772,23 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   return n;
 }
 
-namespace {
-}  // namespace
-
 void socket_opened(int fd) {
   KevHold h;
+  set_sock_connecting(fd,false);
   g_fresh_tcp.opened(fd);
 }
 
 // A TCP listen also makes a deferred read meaningful, without generating
 // a client connect notification. Keep registration and departure serialized.
-static void start_socket(int fd, bool connecting) {
-  KevHold h;
+namespace {
+static void start_socket_locked(int fd, bool connecting) {
   const auto activate_fd = [connecting](int target) {
     g_fresh_tcp.forget(target);
     if (connecting) set_sock_connecting(target, true);
     for (int i = 0; i < g_knote_end; ++i) {
       auto& k = g_knotes[i];
       if (!k.used || k.dying || k.kev.ident != uint64_t(target)) continue;
-      if (k.wait_for_tcp || (connecting && k.kev.filter == EVFILT_SOCK)) epoll_arm(i);
+      if (k.wait_for_tcp || (connecting && k.kev.filter == EVFILT_SOCK)) arm_ready(i);
     }
   };
   // One endpoint can be watched through a different descriptor than the
@@ -1743,13 +1801,81 @@ static void start_socket(int fd, bool connecting) {
   }
 }
 
-void socket_connecting(int fd) { start_socket(fd, true); }
-void socket_listening(int fd) { start_socket(fd, false); }
+} // namespace
+
+void socket_connecting(int fd) { KevHold h; start_socket_locked(fd, true); }
+void socket_listening(int fd) { KevHold h; start_socket_locked(fd, false); }
+
+// No extra fd is held across poll, fork or exec. File reads and guest
+// copies run outside g_lock. Recheck both ends before each nonblocking
+// send under the lock that serializes guest close and dup2.
+static TransferWatch* transfers;
+static std::atomic<uint32_t> transfer_seq;
+static unsigned transfer_waiters;
+
+TransferWatch::TransferWatch(int input, int output) : file(input), socket(output) {
+  Hold hold(g_lock);
+  next=transfers;
+  transfers=this;
+}
+TransferWatch::~TransferWatch() {
+  Hold hold(g_lock);
+  for (auto** link=&transfers; *link; link=&(*link)->next) {
+    if (*link==this) {
+      *link=next;
+      break;
+    }
+  }
+}
+void TransferWatch::forget_locked(int fd) {
+  for (auto* t=transfers;t;t=t->next)
+    if (fd==t->file || fd==t->socket) t->replaced=true;
+}
+bool TransferWatch::live() const {
+  Hold hold(g_lock);
+  return !replaced;
+}
+bool TransferWatch::pin_file() {
+  Hold hold(g_lock);
+  if (replaced || pinned) return false;
+  pinned=true;
+  return true;
+}
+void TransferWatch::unpin_file() {
+  Hold hold(g_lock);
+  pinned=false;
+  if (transfer_waiters) {
+    transfer_seq.fetch_add(1,std::memory_order_release);
+    futex_call(&transfer_seq,FUTEX_WAKE_PRIVATE,INT_MAX);
+  }
+}
+void TransferWatch::wait_file_locked(int fd) {
+  for (;;) {
+    auto* t=transfers;
+    while (t && (!t->pinned || t->file!=fd)) t=t->next;
+    if (!t) return;
+    // The record is on another thread's stack. Never dereference it
+    // after dropping g_lock, even if a wake was interrupted.
+    const auto seq=transfer_seq.load();
+    ++transfer_waiters;
+    temp_unlock();
+    futex_call(&transfer_seq,FUTEX_WAIT_PRIVATE,int(seq));
+    g_lock.lock();
+    --transfer_waiters;
+  }
+}
+ssize_t TransferWatch::send(const void* data, size_t bytes) const {
+  Hold hold(g_lock);
+  if (replaced) return -EBADF;
+  const auto sent=::send(socket,data,bytes,MSG_NOSIGNAL|MSG_DONTWAIT);
+  return sent<0 ? -errno : sent;
+}
 
 // The host descriptor change, knote removal and alias publication are
 // serialized. Only the final queue drain may release the lock. By then
 // another thread can reuse the number without losing its new watches.
 static void forget_descriptor(int fd) {
+  TransferWatch::forget_locked(fd);
   set_sock_connecting(fd, false);
   g_fresh_tcp.forget(fd);
   for (int i = 0; i < g_knote_end; ++i) {
@@ -1825,6 +1951,7 @@ int close_fd(int fd) {
   int result, saved;
   {
     KevHold h;
+    TransferWatch::wait_file_locked(fd);
     const int q=kq_from_fd(fd);
     unwatch(fd);
     result=trap::net_close_fd(fd);
@@ -1839,9 +1966,10 @@ int close_fd(int fd) {
   return result;
 }
 
-static int duplicate_locked(int from, int arg, int command) {
+static int duplicate_locked(int from, int arg, int command, int flags) {
   const bool replace=command<0;
   if (replace && from==arg) return dup2(from,arg);
+  if (replace) TransferWatch::wait_file_locked(arg);
   const int source=kq_from_fd(from);
   const int target=replace ? kq_from_fd(arg) : -1;
   if (source>=0 && source!=target && !g_aliases.room(target)) {
@@ -1849,7 +1977,7 @@ static int duplicate_locked(int from, int arg, int command) {
     return -1;
   }
   const bool removed=replace && unwatch(arg);
-  const int fd=trap::net_duplicate_fd(from,arg,command);
+  const int fd=trap::net_duplicate_fd(from,arg,command,flags);
   if (fd<0) {
     const int saved=errno;
     if (removed) update_epoll(arg);
@@ -1866,19 +1994,23 @@ static int duplicate_locked(int from, int arg, int command) {
   return fd;
 }
 
-int duplicate_fd(int from, int arg, int command) {
+int duplicate_fd(int from, int arg, int command, int flags) {
   int fd, saved;
   {
     KevHold h;
-    fd=duplicate_locked(from,arg,command);
+    fd=duplicate_locked(from,arg,command,flags);
     saved=errno;
   }
   errno=saved;
   return fd;
 }
 
-void reset_after_fork() {
-  new (&g_lock) Lock();
+bool watch_failed_spawn() {
+  KevHold hold;
+  return start_proc_monitor();
+}
+
+static void reset_tables() {
   g_kev_wakes = nullptr;
   g_async_rate = {};
   g_busy_waiters = 0;
@@ -1907,6 +2039,7 @@ void reset_after_fork() {
     q.wl_id = 0;
     q.servicing = false;
     q.servicer = 0;
+    q.servicer_key = 0;
     q.requested = false;
     q.wl_qos = 0;
     q.owner = 0;
@@ -1923,6 +2056,22 @@ void reset_after_fork() {
   g_epoll = -1;
   g_timer_started = false;
   g_proc_started = false;
+}
+
+void reset_after_fork() {
+  new (&g_lock) Lock();
+  transfers=nullptr; // Never walk another thread's stack in a fork child.
+  transfer_waiters=0;
+  reset_tables();
+}
+
+void reset_after_exec() {
+  // Do not reinitialize a lock still used by the old image. Invalidate
+  // its writers before CLOEXEC slots are released and reused.
+  Hold hold(g_lock);
+  for (auto* t=transfers;t;t=t->next) t->replaced=true;
+  transfers=nullptr;
+  reset_tables();
 }
 
 trap::Sys kqueue_create() {

@@ -9,6 +9,11 @@
 
 namespace idroid::iokit {
 
+// Allocates shared ACM state in the shm arena (call once, after shm::init()).
+void init();
+// Loads or creates the persistent installation AKS master key outside the guest rootfs.
+void init_aks(const char* root, const char* scratch = nullptr);
+
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.
 bool serve(mig::Kobj kind, const mig::Request& rq, mig::ReplySpec& out);

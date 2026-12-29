@@ -106,8 +106,8 @@ static void wifi_status() {
   req.length = 23;
   memset(data, 0xff, sizeof data);
   assert(!run() && size == 23);
-  const uint8_t empty[23]{};
-  assert(!memcmp(data, empty, sizeof empty) && reinterpret_cast<uint8_t*>(data)[23] == 0xff);
+  const uint8_t caps[23]{0x4c, 0x46, 0x1a};
+  assert(!memcmp(data, caps, sizeof caps) && reinterpret_cast<uint8_t*>(data)[23] == 0xff);
   req.data = 0;
   assert(run() == EFAULT && !size);
   req.data = 0x1000;
@@ -128,8 +128,10 @@ static void wifi_status() {
   req.data = 0;
   assert(run() == EFAULT && !size);
   req.data = 0x1000;
-  req.type = 44;
+  req.type = hardware_version;
   req.length = 384;
+  assert(!run() && size == sizeof driver && !memcmp(data, driver, sizeof driver));
+  req.type = INT32_MAX;
   assert(run() == ENOTSUP && !size);
   req.type = power;
   req.length = 23;
@@ -171,14 +173,15 @@ static void wifi_status() {
   }
   req.type = state;
   req.length = 8;
+  req.data = 0x1000;
   flags = IFF_UP;
-  assert(run() == ENOTSUP);
+  assert(!run() && req.value == 0 && size == 8 && !data[1]);
   flags |= IFF_RUNNING;
   s.transport = 4;
   assert(run() == ENOTSUP);
   s.transport = 1;
   s.wifi_unit = 257;
-  assert(run() == ENOTSUP);
+  assert(!run() && req.value == 0 && size == 8 && !data[1]);
   strcpy(req.name, "wifi0");
   req.data = 0;
   assert(run() == EFAULT);
@@ -206,12 +209,13 @@ static void wifi_generations() {
   devices = &page;
   const Sample s{64, false, false, false, 1, 0, 1, 1, 1};
   const auto word = encode(s, now());
-  const WifiInfo a{4, "test", -61, 5180}, b{4, "next", -59, 2412};
+  const WifiInfo a{4, "test", -61, 5180, 1200, {}, 0, {}};
+  const WifiInfo b{4, "next", -59, 2412, 144, {2, 1, 2, 3, 4, 5}, 3, {}};
   page.publish(word, a);
   uint64_t generation;
   assert(read_wifi(1, &generation).rssi == -61 && generation == 1);
   assert(!read_wifi(2, &generation).rssi && !generation);
-  page.publish(word, {4, "testignored", -55, 2412});
+  page.publish(word, {4, "testignored", -55, 2412, 0, {}, 0, {}});
   assert(read_wifi(1, &generation).rssi == -55 && generation == 1);
   // Overlapping reads must never pair a new generation with an old name or
   // signal. The first and all subsequent odd generations carry "test".
@@ -232,9 +236,9 @@ static void wifi_generations() {
   }
   writer.join();
   assert(read_wifi(1, &generation).rssi == -61 && generation == 20001);
-  page.publish(word, {4, "****", -61, 5180});
+  page.publish(word, {4, "****", -61, 5180, 0, {}, 0, {}});
   assert(!read_wifi(1, &generation).length && generation == 20002);
-  page.publish(word, {9, "<private>", -60, 5180});
+  page.publish(word, {9, "<private>", -60, 5180, 0, {}, 0, {}});
   assert(!read_wifi(1, &generation).length && generation == 20002);
   page.publish(word, {});
   assert(!read_wifi(1, &generation).rssi && generation == 0);
@@ -263,21 +267,22 @@ static void wifi_details() {
   source = &page.sample;
   devices = &page;
   Sample s{64, false, false, false, 1, 0, 1, 1, 1};
-  WifiInfo info{4, "test", -61, 5180};
+  WifiInfo info{4, "test", -61, 5180, 1200, {2, 1, 2, 3, 4, 5}, 3, {}};
   auto publish = [&] { page.publish(encode(s, now()), info); };
   publish();
   unsigned flags = IFF_UP | IFF_RUNNING;
   Request req{"wlan0", ssid, -1, 32, 0x1000};
-  int32_t data[14]{};
+  int32_t data[571]{};  // 2280-byte CURRENT_NETWORK reply and a canary.
+  auto* bytes = reinterpret_cast<uint8_t*>(data);
   size_t size = 0;
   auto run = [&](const char* path = "/usr/libexec/airportd") {
     size = 0;
     memset(data, 0x7f, sizeof data);
     return query(req, s, [&](const char*, unsigned& f) { f = flags; return 0; },
                  [&](uint64_t addr, const void* src, size_t n) {
-      if (addr != 0x1000 || n > sizeof data) return false;
-      memcpy(data, src, n);
-      size = n;
+      if (addr != 0x1000 + size || n > sizeof data - size) return false;
+      memcpy(bytes + size, src, n);
+      size += n;
       return true;
     }, path);
   };
@@ -299,7 +304,13 @@ static void wifi_details() {
   assert(!run() && size == 32 && !memcmp(data, info.ssid, 32) && data[8] == 0x7f7f7f7f);
   req.type = current_network;
   req.length = 2280;
-  assert(run() == ENOTSUP && !size && req.length == 2280);
+  assert(!run() && size == 2280 && req.length == 2280 && data[0] == 1 &&
+         !memcmp(bytes + 0x1c, info.bssid, 6) && bytes[0x60] == 32 &&
+         !memcmp(bytes + 0x61, info.ssid, 32) && !bytes[2279] && bytes[2280] == 0x7f);
+  req.type = rate;
+  assert(!run() && req.value == 1200 && !size);
+  req.type = bssid;
+  assert(!run() && size == 6 && !memcmp(bytes, info.bssid, 6));
   req.type = ssid;
   req.length = 32;
   for (const char* hidden : {"", "****", "<unknown SSID>", "unknown SSID", "<private>", "0x"}) {
@@ -309,12 +320,15 @@ static void wifi_details() {
     assert(run() == ENOTSUP && !size);
   }
   info.length = 0;
+  memset(info.bssid, 0, sizeof info.bssid);
   publish();
   req.type = current_network;
   req.length = 2280;
-  assert(run() == ENOTSUP && !size && req.length == 2280);
-  req.type = 9; // BSSID is never supplied.
-  assert(run() == ENOTSUP && !size);
+  assert(!run() && size == 2280 && !bytes[0x60] && (bytes[0x1c] & 3) == 2);
+  uint8_t fallback[6];
+  memcpy(fallback, bytes + 0x1c, sizeof fallback);
+  req.type = bssid;
+  assert(!run() && size == 6 && !memcmp(bytes, fallback, sizeof fallback));
   req.type = rssi;
   req.length = 51;
   assert(run() == EINVAL && !size);
@@ -328,10 +342,10 @@ static void wifi_details() {
   req.data = 0;
   assert(run() == EFAULT && !size);
   req.data = 0x1000;
-  const int32_t link[8] = {0, -61};
-  assert(!run() && size == sizeof link && !memcmp(data, link, sizeof link) &&
+  const LinkChangedData link{0, -61, 34, -95, 0, 0, 0, 0, 0};
+  assert(!run() && size == sizeof link && !memcmp(data, &link, sizeof link) &&
          data[8] == 0x7f7f7f7f);
-  info = {4, "test", 0, 5180};
+  info = {4, "test", 0, 5180, 0, {}, 0, {}};
   publish();
   assert(run() == ENOTSUP && !size);
   info.rssi = -61;
@@ -343,7 +357,7 @@ static void wifi_details() {
   assert(!run() && size == 16 && data[0] == 1 && data[1] == 1 &&
          data[2] == 36 && data[3] == 0x10 && data[4] == 0x7f7f7f7f);
   req.length = 52;
-  for (auto type : {ssid, rssi, channel, link_changed_data}) {
+  for (auto type : {ssid, rssi, channel, link_changed_data, bssid, current_network}) {
     req.type = type;
     assert(run(nullptr) == ENOTSUP && !size);
     assert(run("/usr/libexec/configd") == ENOTSUP && !size);
@@ -351,7 +365,7 @@ static void wifi_details() {
     info = {};
     publish();
     assert(run() == ENOTSUP && !size);
-    info = {4, "test", -61, 5180};
+    info = {4, "test", -61, 5180, 0, {}, 0, {}};
     s.wifi_unit = 2;
     publish();
     s.wifi_unit = 1;

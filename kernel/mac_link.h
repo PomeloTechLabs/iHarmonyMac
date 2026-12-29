@@ -2,6 +2,7 @@
 // Map a socket's selected source to the same link exported by NET_RT_IFLIST.
 #pragma once
 #include "mac_wifi.h"
+#include "darwin.h"
 #include <atomic>
 #include <errno.h>
 #include <fcntl.h>
@@ -49,11 +50,22 @@ struct InterfaceRequest {
 static_assert(sizeof(InterfaceRequest) == 32 && IFNAMSIZ == 16);
 enum : uint32_t {
   kFlags = 0xc0206911, kAddress = 0xc0206921, kBroadcast = 0xc0206923, kNetmask = 0xc0206925,
-  kMtu = 0xc0206933, kLinkQuality = 0xc020698a, kType = 0xc020699f, kFunctionalType = 0xc02069ad
+  kMtu = 0xc0206933, kDevMtu = 0xc0206944, kCap = 0xc020695b, kLinkQuality = 0xc020698a,
+  kEFlags = 0xc020698e, kType = 0xc020699f, kExpensive = 0xc02069a0,
+  kFunctionalType = 0xc02069ad, kGenId = 0xc02069d9,
+  kProtoAttach = 0xc0206950, kAutoAddr = 0xc0206926, kArpIpll = 0xc0206928,
+  kInfoIn6 = 0xc030694c, kProtoAttachIn6 = 0xc080696e, kLlStartIn6 = 0xc0806982,
+  kAFlagIn6 = 0xc1206949,
 };
 inline bool interface_query(uint32_t op) {
   return op == kFlags || op == kAddress || op == kBroadcast || op == kNetmask ||
-         op == kMtu || op == kLinkQuality || op == kType || op == kFunctionalType;
+         op == kMtu || op == kDevMtu || op == kCap || op == kLinkQuality ||
+         op == kEFlags || op == kType || op == kExpensive || op == kFunctionalType ||
+         op == kGenId;
+}
+inline bool interface_in6_query(uint32_t op) {
+  return op == kInfoIn6 || op == kAFlagIn6 || op == kProtoAttach || op == kAutoAddr ||
+         op == kArpIpll || op == kProtoAttachIn6 || op == kLlStartIn6;
 }
 
 // XNU net/if_private.h, ifr_type. SystemConfiguration's update_ift_family
@@ -111,13 +123,14 @@ inline int read_media(int fd, MediaRequest& req, const mac_hardware::Sample& sam
 
 // Linux ifreq can be larger than the Darwin argument. Never pass the guest
 // buffer or the guest's request code to the host ioctl.
-inline int read_interface(int fd, uint32_t op, InterfaceRequest& req) {
+inline int read_interface(int fd, uint32_t op, InterfaceRequest& req,
+                          const mac_hardware::Sample& sample = {}) {
   if (!interface_query(op)) return ENOTTY;
   if (!req.name[0] || !memchr(req.name, 0, sizeof req.name)) return EINVAL;
   struct ifreq native{};
   const char* name = !strcmp(req.name, "lo0") ? "lo" : req.name;
   memcpy(native.ifr_name, name, strlen(name) + 1);
-  if (::ioctl(fd, op == kMtu ? SIOCGIFMTU : SIOCGIFFLAGS, &native) < 0) return errno;
+  if (::ioctl(fd, (op == kMtu || op == kDevMtu) ? SIOCGIFMTU : SIOCGIFFLAGS, &native) < 0) return errno;
   if (op == kType) return describe_type(req, static_cast<unsigned short>(native.ifr_flags));
   if (op == kAddress || op == kNetmask || op == kBroadcast) {
     if (op == kBroadcast && !(native.ifr_flags & IFF_BROADCAST)) return EADDRNOTAVAIL;
@@ -136,11 +149,36 @@ inline int read_interface(int fd, uint32_t op, InterfaceRequest& req) {
   if (op == kFlags) {
     const uint16_t flags = darwin_flags(native.ifr_flags);
     memcpy(req.data, &flags, sizeof flags);
+  } else if (op == kDevMtu) {
+    const int32_t devmtu[3] = {native.ifr_mtu, 68, native.ifr_mtu};
+    memcpy(req.data, devmtu, sizeof devmtu);
+  } else if (op == kCap || op == kEFlags) {
+    const uint64_t zero = 0;
+    memcpy(req.data, &zero, sizeof zero);
+  } else if (op == kGenId) {
+    const uint64_t gen = 1;
+    memcpy(req.data, &gen, sizeof gen);
+  } else if (op == kExpensive) {
+    const bool lo = (native.ifr_flags & IFF_LOOPBACK) != 0;
+    const uint32_t exp = (!lo && sample.transport == 3) ? 1u : 0u;
+    memcpy(req.data, &exp, sizeof exp);
   } else {
     int32_t value;
     if (op == kMtu) value = native.ifr_mtu;
     else if (op == kFunctionalType) value = functional_type(name, native.ifr_flags);
-    else value = -1; // IFNET_LQM_THRESH_UNKNOWN. No radio metric from SIOCGIFFLAGS.
+    else {
+      // SIOCGIFLINKQUALITYMETRIC: 100 (GOOD) when active, -2 (OFF) when down, -1 (UNKNOWN) otherwise.
+      const unsigned f = static_cast<unsigned short>(native.ifr_flags);
+      const auto ft = functional_type(name, f);
+      if (f & IFF_LOOPBACK) value = 100;
+      else if (ft == 3) {
+        if (mac_wifi::associated(sample, mac_wifi::unit(name), f)) value = 100;
+        else if (!mac_wifi::running(f) || sample.wifi == 0) value = -2;
+        else value = -1;
+      } else {
+        value = mac_wifi::running(f) ? 100 : -2;
+      }
+    }
     memcpy(req.data, &value, sizeof value);
   }
   return 0;
@@ -290,6 +328,9 @@ static_assert(sizeof(PathState)==2060);
 struct PathInfo {
   uint32_t generation;
   bool internet;
+  // 1 is the attached interface without a matching desktop lease. A
+  // verified lease can have its own generation even without a DNS agent.
+  uint32_t interface_generation = 1;
 };
 // Shared by the desktop processes under the socket registry lock. Never
 // inherit DNS from a stale heartbeat, a new address or a different interface.
@@ -297,23 +338,27 @@ struct Resolver {
   PathState state;
   uint64_t stamp;
   uint32_t generation, bytes;
-  void update(const PathState& next, uint32_t size, uint64_t now) {
+  static constexpr uint64_t lifetime = 15000000000ull;
+  bool fresh(uint64_t now) const { return stamp && now >= stamp && now - stamp < lifetime; }
+  bool update(const PathState& next, uint32_t size, uint64_t now) {
     if (!next.index || !next.source || size>sizeof state.data) {
+      const bool changed = stamp != 0;
       state={};
       stamp=bytes=0;
-      return;
+      return changed;
     }
-    if (!stamp || size!=bytes || memcmp(&state,&next,12+size)) {
-      if (!++generation) ++generation;
+    const bool changed = !fresh(now) || size!=bytes || memcmp(&state,&next,12+size);
+    if (changed) {
+      if (++generation < 2) generation = 2;
       state=next;
       bytes=size;
     }
     stamp=now;
+    return changed;
   }
   PathInfo for_route(uint32_t index, uint32_t source, uint64_t now) const {
-    if (!stamp || now<stamp || now-stamp>=15000000000ull ||
-        index!=state.index || source!=state.source) return {};
-    return {bytes ? generation : 0,state.internet==1};
+    if (!fresh(now) || index!=state.index || source!=state.source) return {};
+    return {bytes ? generation : 0, state.internet==1, generation};
   }
   int copy_agent(const void* id, void* dst, size_t capacity, PathInfo path) const {
     if (!path.generation || generation!=path.generation || !bytes ||
@@ -338,7 +383,7 @@ inline size_t path_result(void* destination, size_t available, const Link& link,
   const uint32_t flags=index ? 0x24u | (desktop && info.internet ? 0x100000u : 0u) : 0u;
   const Scalar fields[] = {{7, 4, flags}, {2, 4, 1}, {5, 4, index},
                            {10, 4, link.mtu ? link.mtu : 1500u}};
-  const Interface route{8, 8, 1, index};
+  const Interface route{8, 8, info.interface_generation, index};
   const bool include = desktop && index;
   const bool dns = include && info.generation;
   const size_t length = sizeof fields + (include ? sizeof route : 0) + (dns ? 5+sizeof(AgentRef) : 0);
@@ -357,6 +402,43 @@ inline size_t path_result(void* destination, size_t available, const Link& link,
   return length;
 }
 
+// A path for a local socket does not depend on the physical uplink.
+// Darwin NECP_CLIENT_PARAMETER values are packed TLVs. Validate the entire
+// record before acting on a hint, including records moved by CLAIM.
+struct Destination {
+  bool local{}, listener{};
+  static Destination parse(const uint8_t* p, size_t remaining) {
+    Destination result;
+    while (remaining) {
+      if (remaining < 5) return {};
+      uint32_t n;
+      memcpy(&n, p + 1, sizeof n);
+      if (n > remaining - 5) return {};
+      const auto* value = p + 5;
+      if (*p == 9 && n >= 4 && !memcmp(value, "lo0", 4)) {
+        result.local = true;  // bound interface, including the terminator
+      } else if (*p == 250 && n >= 4) {
+        uint32_t flags;
+        memcpy(&flags, value, sizeof flags);
+        result.listener = flags & 8;
+      } else if ((*p == 12 || *p == 13) && n >= 17) {
+        // Prefix length, followed by sockaddr_in or sockaddr_in6.
+        const auto* addr = value + 1;
+        if (addr[0] == 16 && addr[1] == 2) result.local |= addr[4] == 127;
+        if (n >= 29 && addr[0] == 28 && addr[1] == 30) {
+          static constexpr uint8_t v6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+          static constexpr uint8_t mapped[13] = {0,0,0,0,0,0,0,0,0,0,255,255,127};
+          result.local |= !memcmp(addr + 8, v6, sizeof v6) ||
+                          !memcmp(addr + 8, mapped, sizeof mapped);
+        }
+      }
+      remaining -= 5 + n;
+      p += 5 + n;
+    }
+    return result;
+  }
+};
+
 // A desktop NECP descriptor owns a set of path clients and their flow IDs.
 // Model XNU's COPY_RESULT / COPY_UPDATED_RESULT / COPY_UPDATED_RESULT_FINAL
 // (iDroid kernel/bsd_net.cpp). Keep the original route and resolver sources:
@@ -367,24 +449,32 @@ struct PathClients {
     bool operator==(const Id& other) const { return !memcmp(bytes, other.bytes, sizeof bytes); }
     bool empty() const { return *this == Id{}; }
   };
-  struct Client { Id id; bool read; uint16_t size; };
+  struct Client { Id id; bool read, offered; uint16_t size; };
+  static_assert(sizeof(Client) == 20);
   struct Flow { Id id, owner; };
   static constexpr size_t max_clients = 512, max_flows = 1024, max_params = 2048;
-  size_t count = 0, flows = 0, unread = 0;
+  size_t count = 0, flows = 0, unread = 0, offered = 0;
   Link link{};
   uint32_t source = 0;
   PathInfo path{};
   bool observing = false;
+  bool recheck = false;
+  uint32_t resolver_epoch = 0;
   // The mapping starts zeroed. Only dirty slots used by actual clients, and
   // keep parameter storage separate so a small request touches a single page.
   Client clients[max_clients];
   Flow flow[max_flows];
   uint8_t parameters[max_clients][max_params];
 
+  bool matches(const Link& next, uint32_t ip, PathInfo resolver) const {
+    return source == ip && link.index == next.index && link.mtu == next.mtu &&
+           link.type == next.type && path.generation == resolver.generation &&
+           path.internet == resolver.internet &&
+           path.interface_generation == resolver.interface_generation;
+  }
+
   void refresh(const Link& next, uint32_t ip, PathInfo resolver) {
-    if (source == ip && link.index == next.index && link.mtu == next.mtu &&
-        link.type == next.type && path.generation == resolver.generation &&
-        path.internet == resolver.internet) return;
+    if (matches(next, ip, resolver)) return;
     link = next;
     source = ip;
     path = resolver;
@@ -417,6 +507,7 @@ struct PathClients {
     Client* c = find(id);
     if (!c || !(c->id == id)) return false;
     consume(*c);
+    if (c->offered) --offered;
     for (size_t i = 0; i < flows;) {
       if (flow[i].owner == id) flow[i] = flow[--flows];
       else ++i;
@@ -425,7 +516,7 @@ struct PathClients {
       *c = clients[count];
       memcpy(parameters[c - clients], parameters[count], c->size);
     }
-    if (!count) observing = false;
+    if (!count) observing = recheck = false;
     return true;
   }
 
@@ -446,10 +537,19 @@ struct PathClients {
       n += 5 + size;
     };
     auto scalar = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
-    scalar(7, link.index ? 0x24u | (path.internet ? 0x100000u : 0u) : 0u);
+    const auto to = Destination::parse(parameters[&c - clients], c.size);
+    const uint32_t external = link.index ? 0x24u | (path.internet ? 0x100000u : 0u)
+                                         : to.listener ? 0x20u : 0u;
+    scalar(7, to.local ? 0x23u : external);
     put(1, &c.id, sizeof c.id);
     scalar(2, 1);  // POLICY_RESULT: pass
-    if (link.index) {
+    if (to.local) {
+      // COPY_INTERFACE exposes lo0 at index 1, generation 1. Never
+      // inherit an uplink's DNS agent, MTU or global Internet bit.
+      const uint32_t iface[] = {1, 1};
+      scalar(5, 1);
+      put(8, iface, sizeof iface);
+    } else if (link.index) {
       scalar(5, link.index);
       scalar(10, link.mtu ? link.mtu : 1500u);
       if (path.generation) {
@@ -457,7 +557,7 @@ struct PathClients {
         agent.generation = path.generation;
         put(6, &agent, sizeof agent);
       }
-      const uint32_t iface[] = {1, link.index};  // COPY_INTERFACE generation and index
+      const uint32_t iface[] = {path.interface_generation, link.index};
       put(8, iface, sizeof iface);
     }
     return n;
@@ -482,7 +582,7 @@ struct PathClients {
         key.bytes[9] &= ~1;
         if (size && !copy(parameters[count], buf, size)) return EFAULT;
         if (!copy(id, &key, sizeof key)) return EFAULT;
-        clients[count++] = {key, false, static_cast<uint16_t>(size)};
+        clients[count++] = {key, false, false, static_cast<uint16_t>(size)};
         ++unread;
         return 0;
       }
@@ -497,9 +597,11 @@ struct PathClients {
       }
       case 4: case 16: case 26: {
         if (!buf || !size) return EINVAL;
-        if (count && (op != 4 || key.empty())) observing = true;
         auto* c = next(key);
         if (!c) return ENOENT;
+        // Reading by client or flow ID can be the last operation before
+        // a caller sleeps on this descriptor, just like a wildcard copy.
+        observing = true;
         if (op != 4 && c->read) return 0;
         uint8_t out[result_capacity];
         const size_t n = result(*c, out);
@@ -535,7 +637,7 @@ struct PathClients {
   // update monitors need a later recheck. No polling thread per process.
   itimerspec wakeup() const {
     itimerspec timer{};
-    if (unread) timer.it_value.tv_nsec = 1;
+    if (unread || (observing && count && recheck)) timer.it_value.tv_nsec = 1;
     else if (observing && count) timer.it_value.tv_sec = path.generation ? 15 : 5;
     return timer;
   }
@@ -562,6 +664,7 @@ inline bool write_interface(uint8_t* out, size_t size, const void* prefix, size_
 // dereference the object. Only the last alias in this process releases a view.
 struct PathMonitors {
   static constexpr unsigned limit = 1024;
+  void (*on_last_view)(PathClients&) = nullptr;
   bool close_on_fork[limit]{};
   std::atomic<PathClients*> files[limit]{};
   PathClients* get(int fd) const {
@@ -570,7 +673,10 @@ struct PathMonitors {
   void install(int fd, PathClients* next, bool original = false) {
     if (static_cast<unsigned>(fd) >= limit) return;
     close_on_fork[fd] = original;
-    if (auto* last = replace(fd, next)) munmap(last, sizeof *last);
+    if (auto* last = replace(fd, next)) {
+      if (on_last_view) on_last_view(*last);
+      munmap(last, sizeof *last);
+    }
   }
 
   // Called only for a tracked slot. A host or spawn close may have already
@@ -591,10 +697,20 @@ struct PathMonitors {
     return rc;
   }
 
-  int duplicate(int fd, int arg, int command) {
-    const int to = command < 0 ? dup2(fd, arg) : fcntl(fd, command, arg);
+  int duplicate(int fd, int arg, int command, int flags = 0) {
+    // Never leave an alias outside the registry. For dup2, reject it
+    // before replacing the caller's target descriptor.
+    const bool tracked = get(fd);
+    if (tracked && arg >= int(limit)) { errno = EMFILE; return -1; }
+    const int to = command >= 0 ? fcntl(fd, command, arg) :
+        flags & darwin::O_CLOEXEC_ ? dup3(fd, arg, O_CLOEXEC) : dup2(fd, arg);
+    if (tracked && to >= int(limit)) {
+      close(to);
+      errno = EMFILE;
+      return -1;
+    }
     if (to >= 0 && to != fd && (get(fd) || get(to)))
-      install(to, live(fd) ? get(fd) : nullptr);  // dup clears CLOFORK
+      install(to, live(fd) ? get(fd) : nullptr, flags & darwin::O_CLOFORK_);
     return to;
   }
 

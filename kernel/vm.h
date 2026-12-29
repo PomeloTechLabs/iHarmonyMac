@@ -15,8 +15,9 @@ inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZ
 // window is reserved before fork, but belongs to a guest only after that
 // process makes a large allocation. The gap is always host address space.
 inline constexpr uint64_t kGuestHi = 0x1800000000ull;  // 96 GiB
-inline constexpr uint64_t kWideSize = 128ull << 30;
+inline constexpr uint64_t kMaxWideSize = 256ull << 30;
 inline uint64_t wide_start = 0;  // immutable after macOS initialization
+inline uint64_t wide_size = 0;   // 256/192/128 GiB when reserved, 0 otherwise
 inline std::atomic<bool> wide_active{false};
 inline uint64_t wide_base() {
   return wide_active.load(std::memory_order_acquire) ? wide_start : 0;
@@ -45,12 +46,12 @@ bool try_pointer_heap(uint64_t& start,uint64_t& end);
 inline bool in_guest(uint64_t a) {
   if (a >= kGuestLo && a < kGuestHi) return true;
   const uint64_t base = wide_base();
-  return (base && a >= base && a - base < kWideSize) || (a >= g_heap_start && a < g_heap_end);
+  return (base && a >= base && a - base < wide_size) || (a >= g_heap_start && a < g_heap_end);
 }
 inline bool range_in_guest(uint64_t a, uint64_t len) {
   if (a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a) return true;
   const uint64_t base = wide_base();
-  return (base && a >= base && a <= base + kWideSize && len <= base + kWideSize - a) ||
+  return (base && a >= base && a <= base + wide_size && len <= base + wide_size - a) ||
          (g_heap_start != 0 && a >= g_heap_start && a <= g_heap_end && len <= g_heap_end - a);
 }
 
@@ -67,6 +68,9 @@ void reset_keeping(const Range* kept, int nkept);
 // Registers the immutable read-only shared cache ranges so any subsequent write/unmap
 // overlapping them forces a full remap on the next exec.
 void set_ro_cache_ranges(const Range* ranges, int nranges);
+bool reclaimable_range(uint64_t addr, uint64_t len);
+// Only tracked private data, with an unchanged mapping generation.
+int reclaim_private(uint64_t addr,uint64_t len,uint64_t ticket,bool unmap);
 void note_ro_cache_write(uint64_t addr, uint64_t len);
 bool ro_cache_dirty();
 void clear_ro_cache_dirty();
@@ -76,6 +80,9 @@ void mark(uint64_t addr, uint64_t len, bool used, int prot = -1);
 // Before installing a potentially executable replacement outside protect().
 void note_may_execute(uint64_t addr, uint64_t len);
 bool is_free(uint64_t addr, uint64_t len);
+bool claim_if_free(uint64_t addr, uint64_t len);
+// Installed while the current process has SysV attachments to retire.
+inline std::atomic<void(*)(uint64_t,uint64_t)> sysv_change{};
 
 // Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
 // used and returns it; 0 if none. align is a power of two >= kPage.

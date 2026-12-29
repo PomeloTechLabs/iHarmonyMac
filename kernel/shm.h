@@ -68,6 +68,6 @@ void wake_all(std::atomic<uint32_t>* word);
 void futex_wake_one(std::atomic<uint32_t>* word);
 void futex_wake_all(std::atomic<uint32_t>* word);
 // Waits while *word == expect; timeout_ns < 0: forever. Returns false on timeout.
-bool wait(std::atomic<uint32_t>* word, uint32_t expect, int64_t timeout_ns);
+bool wait(std::atomic<uint32_t>* word, uint32_t expect, int64_t timeout_ns, bool* interrupted = nullptr);
 
 }  // namespace idroid::shm

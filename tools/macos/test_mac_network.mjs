@@ -7,8 +7,11 @@ const source = readFileSync(new URL('../../harmony/entry/src/main/ets/runtime/Ma
 const methods = source.slice(source.indexOf('  private static nextNetworkCheck:'), source.indexOf('  static initAppStorage(')) +
   source.slice(source.indexOf('  static ensurePolling('), source.indexOf('  static pollNow('))
 const create = new Function('connection', 'AppStorage', 'fileIo', 'Date', 'setTimeout', 'clearTimeout',
-  'setInterval', 'clearInterval', 'MacJournal', 'hilog',
-  'const MacHostDevices = { clearLinkDetails() {} }; return ' + stripTypeScriptTypes('class MacRuntimeManager { static filesDir = "/app"; static pollTimer = -1; ' +
+  'setInterval', 'clearInterval', 'MacJournal', 'hilog', 'clearCalls', 'refreshCalls',
+  'const MacHostDevices = { clearLinkDetails(keep = false) { clearCalls.push(!!keep); }, refresh(force = false) { refreshCalls.push(!!force); } }; ' +
+  'const wifiManager = { off() {} }; return ' +
+  stripTypeScriptTypes('class MacRuntimeManager { static filesDir = "/app"; static pollTimer = -1; ' +
+    'static wifiStateHandler = undefined; static wifiConnHandler = undefined; ' +
     'static pollNow() { return MacRuntimeManager.refreshNetwork(); }\n' + methods + '}'))
 
 const W = 1, E = 3, B = 2, V = 4, C = 0, OK = 16, PORTAL = 17, CHECKING = 31
@@ -38,13 +41,14 @@ const connection = {
   async getConnectionProperties() { return props }
 }
 let staged
+const clearCalls = [], refreshCalls = []
 const manager = create(connection, { get: key => storage.get(key), setOrCreate: (key, value) => storage.set(key, value) },
   { OpenMode: {}, openSync: path => ({ fd: path }), closeSync() {},
     writeSync(path, data) { staged = data; return data.length },
     renameSync(from, to) { assert.equal(from, to + '.new'); writes.push(JSON.parse(staged)) }
   }, { now: () => now }, (fn, ms) => { timers.set(++serial, { fn, at: now + ms }); return serial },
   id => timers.delete(id), fn => { poll = fn; return ++serial }, () => { poll = undefined },
-  { event() {} }, { info() {}, warn() {} })
+  { event() {} }, { info() {}, warn() {} }, clearCalls, refreshCalls)
 const flush = () => new Promise(resolve => setImmediate(resolve))
 async function advance(ms) {
   now += ms
@@ -64,7 +68,7 @@ function check(bearer, unit, label) {
 manager.ensurePolling()
 manager.ensurePolling()
 check(0, 0)
-assert.equal(storage.get('macShareWifiName'), false)
+assert.equal(storage.get('macShareWifiName'), true)
 await flush()
 check(1, 1, 'Wi-Fi · 已联网')
 assert.equal(reads, 1)
@@ -132,80 +136,89 @@ props = properties('wlan2')
 caps = [OK]
 events.netCapabilitiesChange()
 await advance(100)
-// No identity is persisted. A benign event only suspends authorization
-// until the same default network and station are confirmed again.
+// No identity is persisted. Any handover event suspends macHostWifiNetId and
+// clears link details immediately (keepLink=false on lost/handover, true on benign),
+// while preserving the user's sync preference so reconnects auto-resync.
 const grant = () => storage.set('macShareWifiName', true)
 const shared = () => storage.get('macShareWifiName')
 grant()
+clearCalls.length = 0
 events.netAvailable({ netId })
 events.netCapabilitiesChange({ netHandle: { netId }, netCap: { bearerTypes: [W] } })
 events.netConnectionPropertiesChange({ netHandle: { netId }, connectionProperties: props })
 assert.equal(storage.get('macHostWifiNetId'), 0)
+assert.deepEqual(clearCalls, [true, true, true])
 await advance(100)
 check(1, 3)
 assert.equal(shared(), true)
 assert(!Object.hasOwn(writes.at(-1), 'netId'))
 // Do not miss a brief switch that resolves within the observer debounce.
+clearCalls.length = 0
 events.netCapabilitiesChange({ netHandle: { netId }, netCap: { bearerTypes: [W, V] } })
-assert.equal(shared(), false)
+assert.equal(storage.get('macHostWifiNetId'), 0)
+assert.deepEqual(clearCalls, [false])
+assert.equal(shared(), true)
 await advance(100)
 check(1, 3)
-grant()
+clearCalls.length = 0
 events.netConnectionPropertiesChange({ netHandle: { netId }, connectionProperties: properties('wlan8') })
-assert.equal(shared(), false)
+assert.equal(storage.get('macHostWifiNetId'), 0)
+assert.deepEqual(clearCalls, [false])
 await advance(100)
 check(1, 3)
-grant()
 // The same interface can be reused by a completely different network.
+clearCalls.length = 0
 netId++
 events.netAvailable({ netId })
-assert.equal(shared(), false)
+assert.equal(storage.get('macHostWifiNetId'), 0)
+assert.deepEqual(clearCalls, [false])
 await advance(100)
 check(1, 3)
-grant()
 props = properties('wifi2')
+clearCalls.length = 0
 events.netConnectionPropertiesChange()
 await advance(100)
 check(1, 259)
-assert.equal(shared(), false)
-grant()
+assert.ok(clearCalls.includes(false))
+clearCalls.length = 0
 events.netLost()
 events.netAvailable({ netId })
 await advance(100)
 check(1, 259)
-assert.equal(shared(), false)
+assert.ok(clearCalls.includes(false))
 for (const next of [[W, V], [W, E], [E], []]) {
-  grant()
+  clearCalls.length = 0
   types = next
   events.netCapabilitiesChange()
   await advance(100)
   assert.equal(storage.get('macHostWifiNetId'), 0)
-  assert.equal(shared(), false)
+  assert.ok(clearCalls.includes(false))
   types = [W]
   events.netCapabilitiesChange()
   await advance(100)
   check(1, 259)
 }
-grant()
+clearCalls.length = 0
 props = undefined
 events.netConnectionPropertiesChange()
 await advance(100)
 check(1, 0)
-assert.equal(shared(), false)
+assert.ok(clearCalls.includes(false))
 props = properties('wlan0')
 events.netConnectionPropertiesChange()
 await advance(100)
-grant()
+clearCalls.length = 0
 netId++
 await advance(4000)
 poll()
 await flush()
 check(1, 1)
-assert.equal(shared(), false)
-grant()
+assert.ok(clearCalls.includes(false))
+clearCalls.length = 0
 netId = 0
 events.netUnavailable()
-assert.equal(shared(), false)
+assert.equal(storage.get('macHostWifiNetId'), 0)
+assert.deepEqual(clearCalls, [false])
 await advance(100)
 check(0, 0, '未连接')
 assert.deepEqual(writes.at(-1), {})
@@ -235,7 +248,7 @@ await flush()
 check(1, 260)
 
 // Without events, a changed default between reads triggers a fresh query.
-grant()
+clearCalls.length = 0
 await advance(4000)
 const racing = Promise.withResolvers()
 props = racing.promise
@@ -246,13 +259,104 @@ types = [B]
 props = properties('bnep0')
 racing.resolve(properties('wlan7'))
 await flush()
-assert.equal(shared(), false)
+assert.equal(storage.get('macHostWifiNetId'), 0)
+assert.ok(clearCalls.includes(false))
 await advance(100)
 check(5, 0, '蓝牙网络 · 已联网')
 assert.equal(writes.at(-1).name, 'bnep0')
+// A short NetworkKit error on an unchanged network must not replace the
+// desktop's route and DNS with an empty file between two positive samples.
+const readProps = connection.getConnectionProperties
+const refresh = async () => { await advance(4000); poll(); await flush() }
+let attempts = 0
+let prior = writes.length
+connection.getConnectionProperties = async () => {
+  if (++attempts === 1) throw Error('temporarily unavailable')
+  return props
+}
+await refresh()
+console.log('Transient property failure, reads', attempts, 'empty snapshots', writes.slice(prior).filter(s => !s.name).length)
+assert.equal(attempts, 2)
+assert.equal(writes.length, prior)
+check(5, 0, '蓝牙网络 · 已联网')
+
+// A retry takes a new default and validation sample. Never combine an old
+// validation with another network's properties.
+attempts = 0
+connection.getConnectionProperties = async () => {
+  if (++attempts === 1) {
+    netId++
+    types = [W]
+    caps = [PORTAL, OK]
+    props = properties('wlan4')
+    throw Error('network changed')
+  }
+  return props
+}
+await refresh()
+check(1, 5, 'Wi-Fi · 需登录')
+assert.equal(writes.length, prior + 1)
+assert.equal(writes.at(-1).validated, false)
+assert.equal(writes.at(-1).name, 'wlan4')
+
+attempts = 0
+connection.getConnectionProperties = async () => { ++attempts; throw Error('provider down') }
+clearCalls.length = 0
+await refresh()
+assert.equal(attempts, 2)
+assert.deepEqual(writes.at(-1), {})
+assert.equal(storage.get('macHostWifiNetId'), 0)
+assert.ok(clearCalls.includes(false))
+assert.equal(timers.size, 0)
+connection.getConnectionProperties = readProps
+caps = [OK]
+await refresh()
+check(1, 5)
+
+// One deadline covers both reads. A late completion after expiry must
+// never bring a disconnected route back.
+attempts = 0
+const hung = Promise.withResolvers()
+connection.getConnectionProperties = async () => {
+  if (++attempts === 1) throw Error('retry')
+  return hung.promise
+}
+clearCalls.length = 0
+await refresh()
+assert.equal(attempts, 2)
+assert.equal(timers.size, 1)
+await advance(3500)
+assert.equal(storage.get('macHostWifiNetId'), 0)
+assert.ok(clearCalls.includes(false))
+assert.deepEqual(writes.at(-1), {})
+check(0, 0, '状态未知')
+hung.resolve(props)
+await flush()
+assert.deepEqual(writes.at(-1), {})
+connection.getConnectionProperties = readProps
+await refresh()
+
+// Resume cannot wait for the next periodic sample or publish an old
+// response that was in flight while the app was backgrounded.
+const sleeping = Promise.withResolvers()
+props = sleeping.promise
+await refresh()
+netId = 0
+manager.refreshAfterResume()
+await flush()
+check(0, 0, '未连接')
+assert.deepEqual(writes.at(-1), {})
+sleeping.resolve(properties('wlan4'))
+await flush()
+assert.deepEqual(writes.at(-1), {})
+assert.equal(timers.size, 0)
+console.log('Bounded network retry, fresh validation, deadline and foreground refresh passed')
+
 assert(!writes.some(item => item.name === 'wlan7'))
+clearCalls.length = 0
 manager.stopPolling()
 assert.equal(timers.size, 0)
-assert.equal(shared(), false)
+assert.deepEqual(clearCalls, [false])
 assert.equal(storage.get('macHostWifiNetId'), 0)
+assert.equal(shared(), true)
 console.log('Default network handover, stale replies, Wi-Fi units and portal checks passed')

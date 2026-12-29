@@ -46,7 +46,16 @@ struct Endpoint {
 static Endpoint slots[16];
 static shm::Lock table;
 static std::atomic<bool> enabled;
-static int controlling = -1;
+static std::atomic<int> controlling{-1};
+
+static trap::Sys create_session() {
+  // TIOCSCTTY takes the PTY table before the process lock too. Keep
+  // open endpoints usable while detaching only this process's /dev/tty.
+  shm::Hold hold(table);
+  auto result = proc::set_group(0, 0, true);
+  if (!result.err) controlling = -1;
+  return result;
+}
 
 static bool matches(const Endpoint& e, const struct stat& st) {
   return e.state && S_ISSOCK(st.st_mode) && (st.st_ino == e.slave || st.st_ino == e.master);
@@ -116,8 +125,9 @@ static ssize_t read_input(Settings& s, int fd, const iovec* vectors, int count) 
   }
 }
 static Settings* input_for(int fd) {
-  if (controlling < 0) return nullptr;
-  auto& e = slots[controlling];
+  const int index = controlling.load();
+  if (index < 0) return nullptr;
+  auto& e = slots[index];
   struct stat st;
   return e.state && !fstat(fd, &st) && S_ISSOCK(st.st_mode) && st.st_ino == e.slave
       ? e.state : nullptr;
@@ -140,8 +150,9 @@ static void close_private(Endpoint& e) {
   e.pending = -1;
 }
 static void after_fork() {
-  if (!enabled) return;
+  // A sibling can be in setsid even before the first terminal opens.
   table.s_ = 0;
+  if (!enabled) return;
   for (auto& e : slots) if (e.state && e.owner != getpid()) close_private(e);
 }
 static void release(Endpoint& e) { // caller holds table

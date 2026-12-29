@@ -12,6 +12,23 @@ struct Proc {
   mine::orphans::State orphan{};
 };
 
+void failed_spawn(bool guest_reaped) {
+  using namespace mine::orphans;
+  const auto pid = fork();
+  assert(pid >= 0);
+  if (!pid) _exit(127);
+  siginfo_t info{};
+  assert(!waitid(P_PID, pid, &info, WEXITED | WNOWAIT) && info.si_pid == pid);
+  Proc p{51,50,pid,true,true};
+  assert(!monitor(p, 50) && !collect(p,50,51,pid,0));
+  p.orphan.failed_spawn=true;
+  assert(monitor(p,50) && !monitor(p,1));
+  assert(!collect(p,1,51,pid,0) && !collect(p,50,52,pid,0) && !collect(p,50,51,pid+1,0));
+  if (guest_reaped) assert(waitpid(pid,nullptr,0)==pid);
+  assert(collect(p,50,51,pid,0)==!guest_reaped);
+  assert(!collect(p,50,51,pid,0));
+}
+
 // An intermediate process spawns a worker and exits without waiting.
 // Hold the worker alive until its new parent has checked its identity.
 void exercise(bool guest_waits) {
@@ -70,4 +87,6 @@ int main() {
   assert(!mine::orphans::enable());
   exercise(true);
   exercise(false);
+  failed_spawn(true);
+  failed_spawn(false);
 }

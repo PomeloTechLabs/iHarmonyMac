@@ -201,6 +201,14 @@ inline int unmap(void* p,size_t bytes) {
 
 // Never defer a discard. A second thread cannot replace any covered page
 // between this lookup and the host hint. Under contention just skip it.
+inline bool snapshot(uint64_t& ticket) {
+  if (!enabled || busy.test_and_set(std::memory_order_acquire)) return false;
+  const bool ready=!writers;
+  ticket=serial;
+  busy.clear(std::memory_order_release);
+  return ready;
+}
+
 template<class Drop>
 inline bool discard(uint64_t lo,size_t bytes,Drop drop) {
   if (!enabled || !bytes || lo+bytes<lo || busy.test_and_set(std::memory_order_acquire)) return false;

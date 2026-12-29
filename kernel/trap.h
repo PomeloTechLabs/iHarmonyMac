@@ -48,12 +48,14 @@ void dispatch(ucontext_t* uc);
 Sys bsd(Ctx& c, int num, const uint64_t* a);
 uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
-// In a forked child: forget the parent's psynch mutex handoffs.
-void reset_sync_after_fork();
+// Discard old psynch handoffs and AIO completions. Only a real fork
+// leaves the new image without any potentially active sibling threads.
+void reset_sync_after_image(bool forked);
 
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
+bool memory_transfer_entitled(const char* guest_path);
 
 // The device number of the volume a file is on (bsd_fs.cpp): what stat's st_dev, the
 // first word of an fsid (statfs, getattrlist) and dyld's file identities all are, one per
@@ -70,10 +72,19 @@ bool net_monitor_fd(int fd);
 Sys net_event_filter(int fd, uint64_t arg, bool get);
 Sys net_event_id(int fd, uint64_t arg);
 void net_poll_link();
+void net_wifi_scan_done(unsigned unit);
+void net_resolver_changed();
 int net_close_fd(int fd);
-int net_duplicate_fd(int from, int arg, int command);
+int net_duplicate_fd(int from, int arg, int command, int flags = 0);
+int guest_get_fd_flags(int fd);
+int guest_set_fd_flags(int fd, int flags);
+Sys guest_pipe(int flags, bool terminal);
+// Kernel-owned snapshot of a spawn action, using the normal guest file layer.
+Sys spawn_open(const char* name, int flags, int mode, uint32_t uid, uint32_t gid);
+int spawn_directory(int fd, char* resolved);
 pid_t fork_with_monitors(pid_t (*run)());
 void net_exec();
+void net_process_exit(int32_t pid);
 bool readonly_volume(const char* host_path);
 void boot_volume_uuid(uint8_t out[16]);
 struct MountedVolume {

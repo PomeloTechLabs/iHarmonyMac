@@ -55,6 +55,10 @@ pwsh -NoProfile -File tools/build-release.ps1
 
 脚本使用仓库中的空签名配置，生成并检查 `harmony/build/outputs/default/harmony-default-unsigned.app`。用 `-Studio` 可指定其他 DevEco Studio 安装目录。调试时可在 DevEco Studio 打开 `harmony/`，使用本机针对 HSM 和目标设备的调试授权。提交前检查构建配置，勿提交本地签名、设备标识、固件或用户卷。已有卷升级应使用同包名和同签名，避免卸载清除数据。
 
+### 隔离构建的产物保留
+
+同一条测试线复用一个暂存目录。验包后在 `artifacts/` 中保留当前包、一个可用回退包及对应的校验和实机记录。用于复现的改动保存到 Git、补丁或 `source.tar`。归档核对后，清理已结束构建暂存目录里的 `.cxx`、`cache`、`generated`、`intermediates` 和重复打包输出。构建所需的 GPU 库和工具链仍按上文的固定路径存放。
+
 ## 核对 Release 权限
 
 HSM 需要在 entry 模块声明 `ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY`，并在内测和上架两份 Release Profile 的 `allowed-acls` 中获得授权。共享目录还需要 `FILE_ACCESS_PERSIST`。默认网络状态及会话中的只读 Wi-Fi 信息使用 `INTERNET`、`GET_NETWORK_INFO` 和 `GET_WIFI_INFO`。当前宿主没有直接读取系统剪贴板，保留签名授权中的 `READ_PASTEBOARD` 即可，无需在应用中申请。

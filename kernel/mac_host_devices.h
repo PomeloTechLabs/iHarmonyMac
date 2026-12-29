@@ -36,15 +36,19 @@ struct Sample {
   BatteryHealth health = BatteryHealth::unknown;
 };
 
-// Optional, current station only. The host controls authorization. No
+// Optional, current station only. The host controls synchronization. No
 // terminator is required for a 32-byte name. Zero means unavailable.
 struct WifiInfo {
   uint8_t length;
   char ssid[32];
   int8_t rssi;
   uint16_t frequency;
+  uint16_t link_speed;
+  uint8_t bssid[6];
+  uint8_t security;
+  uint8_t reserved[3];
 };
-static_assert(sizeof(WifiInfo) == 36);
+static_assert(sizeof(WifiInfo) == 48);
 
 using Word = std::atomic<uint64_t>;
 static_assert(Word::is_always_lock_free && sizeof(Word) == 8);
@@ -119,6 +123,13 @@ inline WifiInfo wifi_fields(const Sample& s, const WifiInfo& info) {
   if (info.rssi < 0 && info.rssi >= -126) result.rssi = info.rssi;
   const auto f = info.frequency;
   if ((f >= 2400 && f <= 2500) || (f >= 4900 && f <= 7125)) result.frequency = f;
+  if (info.link_speed <= 10000) result.link_speed = info.link_speed;
+  if (info.security <= 5) result.security = info.security;
+  if (!(info.bssid[0] & 1)) {
+    bool non_zero = false;
+    for (uint8_t b : info.bssid) non_zero |= b != 0;
+    if (non_zero) memcpy(result.bssid, info.bssid, sizeof result.bssid);
+  }
   return result;
 }
 
@@ -126,10 +137,10 @@ inline WifiInfo wifi_fields(const Sample& s, const WifiInfo& info) {
 // race-free; a reader observing a handover returns no details. The original
 // status word stays first and can still be read with a single load.
 struct DevicePage {
-  Word sample{}, revision{}, fields[5]{}, wifi_generation{};
+  Word sample{}, revision{}, fields[6]{}, wifi_generation{}, signal_generation{};
   WifiInfo load_fields() const {
-    uint64_t data[5];
-    for (unsigned i = 0; i < 5; ++i) data[i] = fields[i].load();
+    uint64_t data[6];
+    for (unsigned i = 0; i < 6; ++i) data[i] = fields[i].load();
     WifiInfo result{};
     memcpy(&result, data, sizeof result);
     return result;
@@ -143,30 +154,37 @@ struct DevicePage {
     const auto previous = load_fields();
     const bool changed = next.rssi && (interrupted || !previous.rssi ||
         decode(sample.load(), stamp).wifi_unit != current.wifi_unit ||
-        previous.length != next.length || memcmp(previous.ssid, next.ssid, next.length));
-    uint64_t data[5]{};
+        previous.length != next.length || memcmp(previous.ssid, next.ssid, next.length) ||
+        memcmp(previous.bssid, next.bssid, sizeof next.bssid) ||
+        previous.security != next.security);
+    uint64_t data[6]{};
     memcpy(data, &next, sizeof next);
     revision.fetch_add(1);
     if (changed) wifi_generation.fetch_add(1);
+    if (next.rssi && (changed || previous.rssi!=next.rssi)) signal_generation.fetch_add(1);
     sample.store(word);
-    for (unsigned i = 0; i < 5; ++i) fields[i].store(data[i]);
+    for (unsigned i = 0; i < 6; ++i) fields[i].store(data[i]);
     revision.fetch_add(1);
   }
 };
 inline DevicePage* devices = nullptr;
 
-inline WifiInfo read_wifi(unsigned expected_unit = 0, uint64_t* generation = nullptr) {
+inline WifiInfo read_wifi(unsigned expected_unit = 0, uint64_t* generation = nullptr,
+                          uint64_t* signal_generation = nullptr) {
   if (generation) *generation = 0;
+  if (signal_generation) *signal_generation = 0;
   if (!source || !devices || source != &devices->sample) return {};
   const auto before = devices->revision.load();
   if (before & 1) return {};
   const auto word = source->load();
   const auto info = devices->load_fields();
   const auto epoch = generation ? devices->wifi_generation.load() : 0;
+  const auto signal_epoch = signal_generation ? devices->signal_generation.load() : 0;
   if (devices->revision.load() != before) return {};
   const Sample sample = decode(word, now());
   if (!sample.wifi_unit || (expected_unit && expected_unit != sample.wifi_unit)) return {};
   if (generation && info.rssi) *generation = epoch;
+  if (signal_generation && info.rssi) *signal_generation = signal_epoch;
   return info;
 }
 

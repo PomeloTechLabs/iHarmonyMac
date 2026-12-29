@@ -13,6 +13,11 @@
 
 namespace idroid::memobj {
 
+// Eligibility is immutable for the lifetime of the backing, including
+// subviews. Only call with a live memory port held under the IPC lock.
+enum class Ledger : uint8_t { None, Tagged, Purgeable };
+Ledger named_ledger(uint64_t handle);
+
 uint32_t shared_entry_id(uint64_t addr, uint64_t offset);
 void log_host_mapping(uint64_t address);
 // Query host permissions only for explicit maximum changes and private snapshots.
@@ -36,11 +41,14 @@ int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint
 // mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
 // ranges map the same file; others are copied). Returns a kern_return_t.
 int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
-          int* cur, int* max);
+          int* cur, int* max, bool inout = false);
 
 // mach_vm_copy within this task: large aligned, non-overlapping copies use CoW for one
 // private destination mapping and stage the source before copying across writable mappings.
 int vm_copy(uint64_t src, uint64_t size, uint64_t dst);
+
+// Install a complete kernel snapshot into existing guest mappings, respecting CoW.
+int write_staged(uint64_t dst, const void* bytes, uint64_t size);
 
 // Async-signal-safe SIGSEGV (SEGV_ACCERR) handler hook: if `addr` lies in a write-protected
 // CoW snapshot range whose logical protection includes PROT_WRITE, restores writable

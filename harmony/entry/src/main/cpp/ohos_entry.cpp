@@ -12,6 +12,7 @@
 #include "mac_arch.h"
 #include "preview_login.h"
 #include "mac_pressure.h"
+#include "mac_host_memory.h"
 #include "system_jobs.h"
 #include "ipc.h"
 #include <napi/native_api.h>
@@ -381,8 +382,11 @@ void run_gpu_host(const std::string& dir, bool trace, bool panel, idroid::boot::
     argv[argc++] = "gpu-host";
     if (trace) argv[argc++] = "--trace-draws";
     else if (verbose) argv[argc++] = "-v";
+    struct sysinfo si{};
+    const uint64_t host_ram = !sysinfo(&si) ? uint64_t(si.totalram) * si.mem_unit : 0;
+    const bool compact_12g = host_ram >= (10ull << 30) && host_ram < (14ull << 30);
     argv[argc++] = "--surface-ram";
-    argv[argc++] = "512";
+    argv[argc++] = compact_12g ? "256" : "512";
     argv[argc++] = socket_path.c_str();
     argv[argc] = nullptr;
     read_device_name = reinterpret_cast<DeviceName>(dlsym(host, "idroid_gpu_name"));
@@ -1243,6 +1247,19 @@ int run_reserved_child(bool recovery) {
   return result;
 }
 
+bool compact_ram_host() {
+  struct sysinfo si{};
+  if (sysinfo(&si) || !si.mem_unit) return false;
+  const uint64_t total = uint64_t(si.totalram) * si.mem_unit;
+  return total > 0 && total < (14ull << 30);
+}
+
+bool effective_panel_small(const std::string& dir) {
+  if (access((dir + "/macos-panel-small").c_str(), F_OK) == 0) return true;
+  if (access((dir + "/macos-panel-full").c_str(), F_OK) == 0) return false;
+  return compact_ram_host();
+}
+
 int request_guest(const char* dir, const char* mode, const char* resources, const std::string& chip,
                   bool compatibility = false) {
 #ifdef IHARMONY_VULKAN_SMOKE
@@ -1252,7 +1269,7 @@ int request_guest(const char* dir, const char* mode, const char* resources, cons
     const bool desktop = !strcmp(mode, "macos-native-full-desktop") || !strcmp(mode, "macos-native-ui-test");
     if (compatibility && strcmp(mode, "macos-native-full-desktop")) return -EINVAL;
     const auto display = idroid::boot::Display::select(compatibility,
-        desktop && access((std::string(dir) + "/macos-panel-small").c_str(), F_OK) == 0,
+        desktop && effective_panel_small(dir),
         desktop && access((std::string(dir) + "/macos-panel-readback").c_str(), F_OK) == 0);
     std::scoped_lock lock(g_session.mutex, gpu_mutex, g_import.mutex);
     if (g_import.active || g_session.running) return -EBUSY;
@@ -1385,7 +1402,7 @@ napi_value inspect_environment(napi_env env, napi_callback_info info) {
   const bool apple_push = access((dir + "/macos-apple-push").c_str(), F_OK) == 0;
   const bool app_services = access((dir + "/macos-app-services").c_str(), F_OK) == 0;
   const bool idle_pageout = access((dir + kIdlePageoutFlag).c_str(), F_OK) == 0;
-  const bool panel_small = access((dir + "/macos-panel-small").c_str(), F_OK) == 0;
+  const bool panel_small = effective_panel_small(dir);
   const bool panel_readback = access((dir + "/macos-panel-readback").c_str(), F_OK) == 0;
 
   std::string active_volume = "missing";
@@ -1519,7 +1536,24 @@ napi_value set_config_flag(napi_env env, napi_callback_info info) {
     else if (name == "panel-readback") file = "/macos-panel-readback";
     if (file) {
       const std::string path = dir + file;
-      if (enabled) {
+      if (name == "panel-small") {
+        const std::string full_path = dir + "/macos-panel-full";
+        if (enabled) {
+          (void)unlink(full_path.c_str());
+          const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+          if (fd >= 0) { close(fd); status = 0; }
+          else status = -errno;
+        } else {
+          const int rc = (unlink(path.c_str()) == 0 || errno == ENOENT) ? 0 : -errno;
+          if (rc == 0 && compact_ram_host()) {
+            const int fd = open(full_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+            if (fd >= 0) { close(fd); status = 0; }
+            else status = -errno;
+          } else {
+            status = rc;
+          }
+        }
+      } else if (enabled) {
         const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
         if (fd >= 0) {
           close(fd);
@@ -1815,10 +1849,11 @@ napi_value cancel_import(napi_env env, napi_callback_info) {
 }
 
 napi_value report_host_devices(napi_env env, napi_callback_info info) {
-  napi_value args[10], result;
-  size_t count = 10;
+  napi_value args[13], result;
+  size_t count = 13;
   int32_t v[7]{};
-  bool valid = napi_get_cb_info(env, info, &count, args, nullptr, nullptr) == napi_ok && (count == 7 || count == 10);
+  bool valid = napi_get_cb_info(env, info, &count, args, nullptr, nullptr) == napi_ok &&
+               (count == 7 || count == 10 || count == 13);
   for (unsigned i = 0; valid && i < 7; ++i)
     valid = napi_get_value_int32(env, args[i], &v[i]) == napi_ok;
   if (valid) {
@@ -1826,7 +1861,7 @@ napi_value report_host_devices(napi_env env, napi_callback_info info) {
                                        v[2], v[3], v[4], v[5], static_cast<unsigned>(v[6]),
                                        idroid::mac_hardware::battery_health(v[1])};
     idroid::mac_hardware::WifiInfo wifi{};
-    if (count == 10 && sample.wifi == 1 && sample.transport == 1 && sample.wifi_unit) {
+    if ((count == 10 || count == 13) && sample.wifi == 1 && sample.transport == 1 && sample.wifi_unit) {
       int32_t n;
       if (napi_get_value_int32(env, args[7], &n) == napi_ok && n >= -126 && n < 0) wifi.rssi = n;
       if (napi_get_value_int32(env, args[8], &n) == napi_ok && n >= 2400 && n <= 7125) wifi.frequency = n;
@@ -1838,6 +1873,23 @@ napi_value report_host_devices(napi_env env, napi_callback_info info) {
           copied == length && !memchr(bytes, 0, length)) {
         wifi.length = length;
         memcpy(wifi.ssid, bytes, length);
+      }
+      if (count == 13) {
+        if (napi_get_value_int32(env, args[10], &n) == napi_ok && n > 0 && n <= 10000)
+          wifi.link_speed = static_cast<uint16_t>(n);
+        if (napi_get_value_int32(env, args[11], &n) == napi_ok && n >= 0 && n <= 5)
+          wifi.security = static_cast<uint8_t>(n);
+        char bssid_str[24];
+        size_t blen = 0, bcopied = 0;
+        if (napi_get_value_string_utf8(env, args[12], nullptr, 0, &blen) == napi_ok && blen == 17 &&
+            napi_get_value_string_utf8(env, args[12], bssid_str, sizeof bssid_str, &bcopied) == napi_ok &&
+            bcopied == 17) {
+          unsigned oct[6]{};
+          if (sscanf(bssid_str, "%2x:%2x:%2x:%2x:%2x:%2x",
+                     &oct[0], &oct[1], &oct[2], &oct[3], &oct[4], &oct[5]) == 6) {
+            for (unsigned i = 0; i < 6; ++i) wifi.bssid[i] = static_cast<uint8_t>(oct[i]);
+          }
+        }
       }
     }
     std::lock_guard lock(g_session.mutex);
@@ -1928,6 +1980,7 @@ static void configure_idle_pageout(const std::string& dir) {
 extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChildProcess_Args args) {
   // Never inherit this opt-in from another session, including utility modes.
   unsetenv("MINE_TEST_IDLE_PAGEOUT");
+  unsetenv("MINE_TEST_COMPACT_12G");
   for (auto* fd = args.fdList.head; fd; fd = fd->next) {
     if (strcmp(fd->fdName, kLogFd) != 0) continue;
     if (dup2(fd->fd, STDOUT_FILENO) < 0 || dup2(fd->fd, STDERR_FILENO) < 0) _exit(125);
@@ -2159,10 +2212,18 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
              "MINE_TEST_CACHE_SOURCE", "MINE_TEST_CACHE_COMPACT",
              "MINE_TEST_TRACKED_REUSE"})
           setenv(flag, "1", 0);
-        // Keep validated read-only runs >=3 MiB file-backed, still bounded
-        // by the compact planner. Retain the 8 MiB layout as an opt-out.
-        setenv("MINE_TEST_CACHE_LONG",
-               access((dir + "/macos-cache-long").c_str(), F_OK) == 0 ? "1" : "0", 0);
+        // Choose once before loading dyld. The pressure sampler starts later.
+        const uint64_t host_phys = idroid::host_memory_stats::capacity().physical;
+        const bool long_runs = idroid::host_memory_stats::long_cache_runs(
+            host_phys,
+            access((dir + "/macos-cache-long").c_str(), F_OK) == 0,
+            access((dir + "/macos-cache-short").c_str(), F_OK) == 0);
+        setenv("MINE_TEST_CACHE_LONG", long_runs ? "1" : "0", 0);
+        if (idroid::host_memory_stats::tablet_12g_tier(host_phys) &&
+            access((dir + "/macos-no-compact-12g").c_str(), F_OK) != 0)
+          setenv("MINE_TEST_COMPACT_12G", "1", 1);
+        else
+          unsetenv("MINE_TEST_COMPACT_12G");
         if (access((dir + "/macos-no-tracked-reuse").c_str(), F_OK) == 0)
           setenv("MINE_TEST_TRACKED_REUSE", "0", 1);
         if (access((dir + "/macos-no-service-heap").c_str(), F_OK) == 0)
@@ -2176,10 +2237,16 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
           setenv("MINE_TEST_FILE_SNAPSHOT","0",1);
         else
           setenv("MINE_TEST_FILE_SNAPSHOT","1",0);
-        printf("macOS policy tracked_reuse=%s service_heap=%s pretrim=%s refresh_hz=%u\n",
+        if (access((dir + "/macos-no-lazy-cache").c_str(), F_OK) == 0)
+          setenv("MINE_TEST_LAZY_CACHE","0",1);
+        else
+          setenv("MINE_TEST_LAZY_CACHE","1",0);
+        printf("macOS policy tracked_reuse=%s service_heap=%s pretrim=%s lazy_cache=%s compact_12g=%d refresh_hz=%u\n",
                getenv("MINE_TEST_TRACKED_REUSE") ? getenv("MINE_TEST_TRACKED_REUSE") : "default",
                getenv("MINE_TEST_SERVICE_HEAP") ? getenv("MINE_TEST_SERVICE_HEAP") : "default",
                getenv("MINE_TEST_CACHE_PRETRIM") ? getenv("MINE_TEST_CACHE_PRETRIM") : "default",
+               getenv("MINE_TEST_LAZY_CACHE") ? getenv("MINE_TEST_LAZY_CACHE") : "default",
+               int(getenv("MINE_TEST_COMPACT_12G") != nullptr),
                host_refresh_hz);
         bool controls = false;
         const bool pcm = idroid::mac_audio::output >= 0 &&
@@ -2311,6 +2378,8 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
       }
 #endif
       setenv("MINE_DESKTOP_NET", (dir + "/macos-network.json").c_str(), 1);
+      if (access((dir + "/macos-native-dnssd").c_str(), F_OK) == 0) setenv("MINE_NATIVE_DNSSD", "1", 1);
+      else unsetenv("MINE_NATIVE_DNSSD");
     }
     unsetenv("MINE_TEST_STATIC_BACKDROP");
     if (imported_desktop || test_desktop) {
@@ -2442,6 +2511,17 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
       command[argc++] = "/System/Cryptexes/App";
       command[argc++] = "/System/Volumes/Preboot/Cryptexes/App";
     }
+#if defined(MINE_UPDATE_LOOKUP_TRIAL)
+    // The imported desktop sets defaults in release builds too. The debug
+    // profile controls above apply only to the alternate test desktop.
+    if (imported_desktop) {
+      const char* local = getenv("MINE_TEST_LOCAL_SERVICES");
+      if (local && !strcmp(local, "1")) {
+        idroid::system_jobs::claim_update_trial(dir.c_str());
+        puts("macOS imported desktop requested update lookup trial");
+      }
+    }
+#endif
     _exit(ikernel_main(argc, const_cast<char**>(command)));
   }
 

@@ -156,9 +156,10 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       if (!th) return 0;
       // XNU's thread_self_trap copies out a new send right on every call; callers balance
       // it with mach_port_deallocate(mach_task_self(), port).
-      if (!th->thread_port || ipc::port_mod_refs(th->thread_port, 0 /*MACH_PORT_RIGHT_SEND*/, 1) != 0)
-        th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
-      return th->thread_port;
+      const auto name = th->thread_key ? ipc::thread_port_copyout(th->thread_key)
+                                       : ipc::thread_port_create(th->thread_key);
+      if (name) th->thread_port = name;
+      return name;
     }
     case M_mach_reply_port: return ipc::port_allocate(1);
     case M_thread_get_special_reply_port: {
@@ -181,11 +182,11 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return kr;
     }
     case M__kernelrpc_mach_port_destruct_trap:   // (task, name, srdelta, guard)
-      return static_cast<uint64_t>(ipc::port_destruct(static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), a[3]));
+      return static_cast<uint64_t>(ipc::port_destruct(static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), a[3], uint32_t(a[0])));
     case M__kernelrpc_mach_port_deallocate_trap:
-      return static_cast<uint64_t>(ipc::port_deallocate(static_cast<uint32_t>(a[1])));
+      return static_cast<uint64_t>(ipc::port_deallocate(static_cast<uint32_t>(a[1]), uint32_t(a[0])));
     case M__kernelrpc_mach_port_mod_refs_trap:   // (task, name, right, delta)
-      return static_cast<uint64_t>(ipc::port_mod_refs(static_cast<uint32_t>(a[1]), static_cast<uint32_t>(a[2]), static_cast<int32_t>(a[3])));
+      return static_cast<uint64_t>(ipc::port_mod_refs(static_cast<uint32_t>(a[1]), static_cast<uint32_t>(a[2]), static_cast<int32_t>(a[3]), uint32_t(a[0])));
     case M__kernelrpc_mach_port_insert_right_trap:  // (task, name, poly, disposition)
       return static_cast<uint64_t>(ipc::port_insert_right(static_cast<uint32_t>(a[1]), static_cast<uint32_t>(a[2]), static_cast<uint32_t>(a[3])));
     case M__kernelrpc_mach_port_move_member_trap:
@@ -203,7 +204,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       uint32_t prev = 0;
       uint64_t kr = static_cast<uint64_t>(ipc::port_request_notification(
           static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), static_cast<uint32_t>(a[3]),
-          static_cast<uint32_t>(a[4]), static_cast<uint32_t>(a[5]), &prev));
+          static_cast<uint32_t>(a[4]), static_cast<uint32_t>(a[5]), &prev, uint32_t(a[0])));
       if (a[6]) put<uint32_t>(a[6], prev);
       return kr;
     }
@@ -214,7 +215,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return kr;
     }
     case M__kernelrpc_mach_port_get_attributes_trap:  // (task, name, flavor, info, count*)
-      return static_cast<uint64_t>(ipc::port_get_attributes(static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), a[3], a[4]));
+      return static_cast<uint64_t>(ipc::port_get_attributes(static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), a[3], a[4], uint32_t(a[0])));
     case M_mk_timer_create_trap: return ipc::mk_timer_create();
     case M_mk_timer_destroy_trap: return static_cast<uint64_t>(ipc::mk_timer_destroy(static_cast<uint32_t>(a[0])));
     case M_mk_timer_arm_trap: return static_cast<uint64_t>(ipc::mk_timer_arm(static_cast<uint32_t>(a[0]), a[1]));
@@ -228,6 +229,8 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     }
 
     case M_mach_vm_reclaim_update_kernel_accounting_trap: {
+      if (!loader::macos_profile()) return KERN_INVALID_ARGUMENT;
+      const bool self = ipc::is_current_task_port(static_cast<uint32_t>(a[0]));
       // The accounting trap reports background work for this registration.
       if (reclaim::desktop()) {
         uint32_t count=0;
@@ -236,9 +239,8 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
           ILOG(kLoad,"macOS deferred sample task=%d terminal=%d queued=%u",
                ipc::current_task(),int(has_terminal()),count);
       }
-      uint64_t bytes = 0;
-      if (!vm::range_in_guest(a[1], sizeof bytes) || !reclaim::accounting(bytes)) return 4;
-      return copy_local(reinterpret_cast<void*>(a[1]), &bytes, sizeof bytes) == sizeof bytes ? 0 : 1;
+      return reclaim::accounting(self, a[1], a[2], commpage::absolute_time(),
+                                 c.th ? &c.th->exec_retired : nullptr);
     }
     case M__kernelrpc_mach_vm_allocate_trap:
       if (loader::macos_profile() && !ipc::is_current_task_port(static_cast<uint32_t>(a[0])))
@@ -317,17 +319,20 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     }
     case M_semaphore_signal_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), false);
     case M_semaphore_signal_all_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), true);
-    case M_semaphore_wait_trap: return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
-    case M_semaphore_timedwait_trap:
-      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]),
-                                     static_cast<int64_t>(static_cast<uint32_t>(a[1])) * 1000000000 + static_cast<uint32_t>(a[2]));
+    case M_semaphore_wait_trap: return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1, c.th);
     case M_semaphore_wait_signal_trap:
-      ipc::semaphore_signal(static_cast<uint32_t>(a[1]), false);
-      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
-    case M_semaphore_timedwait_signal_trap:
-      ipc::semaphore_signal(static_cast<uint32_t>(a[1]), false);
-      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]),
-                                     static_cast<int64_t>(static_cast<uint32_t>(a[2])) * 1000000000 + static_cast<uint32_t>(a[3]));
+      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1, c.th, static_cast<uint32_t>(a[1]));
+    case M_semaphore_timedwait_trap:
+    case M_semaphore_timedwait_signal_trap: {
+      const bool paired = n == M_semaphore_timedwait_signal_trap;
+      const uint32_t sec = static_cast<uint32_t>(a[paired ? 2 : 1]);
+      const uint32_t ns = static_cast<uint32_t>(a[paired ? 3 : 2]);
+      if (ns >= 1000000000) return 18; // KERN_INVALID_VALUE, no side effects
+      const int64_t timeout = int64_t(sec) * 1000000000 + ns;
+      if (paired)
+        return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), timeout, c.th, static_cast<uint32_t>(a[1]));
+      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), timeout, c.th);
+    }
     case M_swtch_pri: case M_swtch: case M_thread_switch:
       sched_yield();
       return KERN_SUCCESS;
@@ -364,21 +369,23 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       // this kernel keeps one, the bank attribute's persona: how a thread acts as another
       // persona (libdispatch asks the adopted voucher for it). A voucher without a bank
       // attribute is the null voucher, which every client takes for "nothing to carry".
-      // Vouchers do not travel in messages here (msgh_voucher_port is not carried).
+      // Messages carry a right. Receipt does not change process credentials.
       // Recipes: {u32 key, command, previous_voucher, content_size; content}.
       constexpr uint32_t kKeyAll = ~0u, kKeyBank = 3, kCopy = 1, kRemove = 2, kSendPreprocess = 5, kRedeem = 10,
                          kBankCreate = 610, kModifyPersona = 611;
       uint32_t persona = 0;
       bool have = false;
       if (a[2] > 5120) return KERN_INVALID_ARGUMENT;
-      for (uint64_t off = 0; off + 16 <= a[2];) {
+      if (!vm::range_in_guest(a[3],4) || (a[2] && !vm::range_in_guest(a[1],a[2]))) return 1;
+      for (uint64_t off = 0; off < a[2];) {
+        if (a[2]-off<16) return KERN_INVALID_ARGUMENT;
         uint32_t r[4];
-        memcpy(r, reinterpret_cast<void*>(a[1] + off), 16);
+        if (copy_local(r,reinterpret_cast<void*>(a[1]+off),16)!=16) return 1;
         if (r[3] > a[2] - off - 16) return KERN_INVALID_ARGUMENT;
         bool bank = r[0] == kKeyBank;
         if ((r[0] == kKeyAll && r[1] == kCopy) || (bank && (r[1] == kCopy || r[1] == kRedeem))) {
           uint64_t data = 0;
-          if (r[2] && ipc::kobject_of(r[2], &data) == mig::Kobj::kVoucher) {
+          if (r[2] && ipc::kobject_of(r[2], &data, true) == mig::Kobj::kVoucher) {
             persona = static_cast<uint32_t>(data);
             have = true;
           } else if (bank && r[1] == kRedeem) {
@@ -387,14 +394,14 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
         } else if (bank && r[1] == kBankCreate) {
           // The calling task's own bank attribute: its persona (mach_voucher_persona_self;
           // libdispatch's task voucher).
-          persona = proc::persona_of_pid(proc::self_pid());
+          persona = proc::self_persona();
           have = true;
         } else if (bank && r[1] == kSendPreprocess) {
           // (made ready to travel in a message: the same attribute)
         } else if (bank && r[1] == kModifyPersona && r[3] >= 4) {
-          // struct persona_modify_info { persona_id; unique_pid }. (XNU asks for the
-          // persona-management entitlement; entitlements are not enforced here.)
-          memcpy(&persona, reinterpret_cast<void*>(a[1] + off + 16), 4);
+          // No guest persona-management entitlement is established here.
+          if (copy_local(&persona,reinterpret_cast<void*>(a[1]+off+16),4)!=4) return 1;
+          if (persona!=proc::self_persona()) return 8; // KERN_NO_ACCESS
           have = true;
         } else if ((bank || r[0] == kKeyAll) && r[1] == kRemove) {
           have = false;
@@ -403,7 +410,12 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
         }
         off += 16 + r[3];
       }
-      put<uint32_t>(a[3], have ? ipc::kobject_port(mig::Kobj::kVoucher, persona) : 0);
+      const uint32_t name=have ? ipc::kobject_port(mig::Kobj::kVoucher,persona) : 0;
+      if (have && (!name || name==UINT32_MAX)) return 3;
+      if (copy_local(reinterpret_cast<void*>(a[3]),&name,4)!=4) {
+        if (name) ipc::port_deallocate(name);
+        return 1;
+      }
       return KERN_SUCCESS;
     }
     case M_task_dyld_process_info_notify_get_trap:

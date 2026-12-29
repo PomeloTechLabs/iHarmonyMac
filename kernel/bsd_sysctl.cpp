@@ -16,9 +16,13 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "cpu_topo.h"
 #include "ipc.h"
 #include "mac_hardware.h"
 #include "mac_host_memory.h"
+#include "host_memory.h"
+#include "vm.h"
+#include "system_jobs.h"
 #include "mac_reclaim.h"
 #include "darwin.h"
 #include "loader.h"
@@ -34,9 +38,14 @@ namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys resolve_desktop(const uint64_t* a);
 Sys net_publish_resolver(const uint64_t* a);
-Sys route_iflist(int family, int index, const uint64_t* args);
+Sys route_iflist(int family, int index, const uint64_t* args, bool extended);
+Sys route_dump(int af, int op, int flags_arg, const uint64_t* args);
+Sys interface_mib(const int* name, unsigned n, const uint64_t* args);
 namespace {
+constexpr char kInterfaceCountName[]="net.link.generic.system.ifcount";
+constexpr int kInterfaceCountOid[]={4,18,0,1,1};
 
 namespace d = idroid::darwin;
 
@@ -58,11 +67,11 @@ struct Entry {
   Getter get;
 };
 
-int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+int ncpu() { return cpu_topo::count(); }
+bool two_levels() { return loader::macos_profile() && cpu_topo::info().heterogeneous; }
+int performance_cpus() { return two_levels() ? cpu_topo::info().p_cpus : ncpu(); }
 int64_t memsize() {
-  struct sysinfo si;
-  sysinfo(&si);
-  return static_cast<int64_t>(si.totalram) * si.mem_unit;
+  return static_cast<int64_t>(host_memory_stats::capacity().visible());
 }
 
 Value str(const char* s) { return {T::kStr, s}; }
@@ -135,7 +144,7 @@ const Entry kEntries[] = {
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
     {"kern.memorystatus_level", {0}, [] {
-      return i32(loader::macos_profile() ? host_memory_stats::level() : 80);
+      return i32(loader::macos_profile() ? ipc::memory_available_percent() : 80);
     }},
     {"hw.machine", {6, 1}, [] { return str(loader::macos_profile() ? "arm64" : "iPhone14,7"); }},
     {"hw.model", {6, 2}, [] { return str(loader::macos_profile() ? "VirtualMac2,1" : "D27AP"); }},
@@ -164,11 +173,11 @@ const Entry kEntries[] = {
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
     {"hw.targettype", {0}, [] { return str(loader::macos_profile() ? "VMA2MACOS" : "D27"); }},
     {"hw.product", {0}, [] { return str(loader::macos_profile() ? "VirtualMac2,1" : "iPhone14,7"); }},
-    {"hw.nperflevels", {0}, [] { return i32(1); }},
-    {"hw.perflevel0.physicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
+    {"hw.nperflevels", {0}, [] { return i32(two_levels() ? 2 : 1); }},
+    {"hw.perflevel0.physicalcpu", {0}, [] { return i32(performance_cpus()); }},
+    {"hw.perflevel0.logicalcpu", {0}, [] { return i32(performance_cpus()); }},
+    {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(performance_cpus()); }},
+    {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(performance_cpus()); }},
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
@@ -178,7 +187,9 @@ const Entry kEntries[] = {
     {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(1); }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
-    {"vm.memory_pressure", {0}, [] { return i32(0); }},
+    {"vm.memory_pressure", {0}, [] {
+      return i32(loader::macos_profile() && ipc::memory_pressure_level() != pressure::normal);
+    }},
     {"vm.page_free_count", {0}, [] {
       return i32(loader::macos_profile() ? host_memory_stats::free_pages() : 100000);
     }},
@@ -195,30 +206,44 @@ const Entry kEntries[] = {
     {"hw.productname", {0}, [] { return str(mine::hardware::profile.product.c_str()); }},
     {"hw.socname", {0}, [] { return str(mine::hardware::profile.chip.c_str()); }},
     {"hw.gpuname", {0}, [] { return str(mine::hardware::profile.gpu.c_str()); }},
-    // Synchronous reclamation for the terminal session and child programs.
+    // Advertise the same reclamation support as the VM registration RPC.
     {"vm.reclaim.enabled", {0}, [] { return i32(reclaim::available(has_terminal()) ? 1 : 0); }},
     {"vfs.generic.vfsidlist", {0}, [] { return Value{T::kOpaque}; }},
     {"kern.memorystatus_vm_pressure_level", {0}, [] { return i32(ipc::memory_pressure_level()); }},
+    {"vm.swapusage", {2, 5}, [] { return Value{T::kOpaque}; }},
+    // Append so existing synthetic OIDs are stable between boots.
+    {"hw.perflevel1.physicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.logicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.logicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
-constexpr int kCommonCount = kCount - 7;
+constexpr int kSingleLevelCount=kCount-4;
+constexpr int kCommonCount=kSingleLevelCount-8;
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
+
+int visible_count() {
+  if (!loader::macos_profile()) return kCommonCount;
+  return two_levels() ? kCount : kSingleLevelCount;
+}
 
 const Entry* by_name(const char* n, size_t len) {
   if (!loader::macos_profile() && len == 13 && !memcmp(n, "kern.bootuuid", len)) return nullptr;
-  for (const auto& e : kEntries) {
-    if (&e == kEntries + kCommonCount && !loader::macos_profile()) break;
+  const int limit=visible_count();
+  for (int i=0;i<limit;++i) {
+    const auto& e=kEntries[i];
     if (strlen(e.name) == len && memcmp(e.name, n, len) == 0) return &e;
   }
   return nullptr;
 }
 
 const Entry* by_oid(const int* oid, unsigned n) {
-  if (n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + (loader::macos_profile() ? kCount : kCommonCount))
+  const int limit=visible_count();
+  if (n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + limit)
     return &kEntries[oid[0] - kSyntheticBase];
   if (n != 2 || !oid[0]) return nullptr;
-  for (const auto& e : kEntries)
-    if (e.oid[0] == oid[0] && e.oid[1] == oid[1]) return &e;
+  for (int i = 0; i < limit; ++i)
+    if (kEntries[i].oid[0] == oid[0] && kEntries[i].oid[1] == oid[1]) return &kEntries[i];
   return nullptr;
 }
 
@@ -252,11 +277,12 @@ Sys oid_info(const Entry& entry, int operation, uint64_t out, uint64_t size) {
     case T::kI64: kind |= 4; fmt = "Q"; break;
     case T::kOpaque:
       kind |= 5;
-      fmt = !strcmp(entry.name, "vfs.generic.vfsidlist") ? "S,fsid_t" : "S,timeval";
+      fmt = !strcmp(entry.name, "vfs.generic.vfsidlist") ? "S,fsid_t" :
+            !strcmp(entry.name, "vm.swapusage") ? "S,xsw_usage" : "S,timeval";
       break;
     default: return Sys::fail(d::ENOENT_);
   }
-  char data[sizeof kind + sizeof "S,timeval"];
+  char data[sizeof kind + sizeof "S,xsw_usage"];
   memcpy(data, &kind, sizeof kind);
   memcpy(data + sizeof kind, fmt, strlen(fmt) + 1);
   return oid_output(data, sizeof kind + strlen(fmt) + 1, out, size);
@@ -265,7 +291,15 @@ Sys oid_info(const Entry& entry, int operation, uint64_t out, uint64_t size) {
 Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
   Value v = e.get();
   int32_t ids[16][2];
-  if (v.type == T::kOpaque && !strcmp(e.name, "vfs.generic.vfsidlist")) {
+  host_memory_stats::SwapUsage swap;
+  if (v.type == T::kOpaque && !strcmp(e.name, "vm.swapusage")) {
+    struct sysinfo si{};
+    if (sysinfo(&si) || !host_memory_stats::swap_usage(si,
+          host_memory_stats::capacity(uint64_t(si.totalram) * si.mem_unit), swap))
+      return Sys::fail(d::EIO_);
+    v.p = &swap;
+    v.len = sizeof swap;
+  } else if (v.type == T::kOpaque && !strcmp(e.name, "vfs.generic.vfsidlist")) {
     const size_t count = active_fsids(ids, sizeof ids / sizeof ids[0]);
     if (count > sizeof ids / sizeof ids[0]) return Sys::fail(d::ENOMEM_);
     v.p = ids;
@@ -293,6 +327,12 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
     if (cap < len && v.type != T::kStr) return Sys::fail(d::ENOMEM_);
     size_t n = cap < len ? cap : len;
     memcpy(reinterpret_cast<void*>(oldp), src, n);
+#if defined(MINE_DESKTOP_PROBE)
+    if (!strcmp(e.name, "vm.memory_pressure")) proc::observe_memory(101);
+    else if (!strcmp(e.name, "kern.memorystatus_vm_pressure_level")) proc::observe_memory(102);
+    else if (!strcmp(e.name, "kern.memorystatus_level")) proc::observe_memory(103);
+    else if (!strcmp(e.name, "vm.swapusage")) proc::observe_memory(104);
+#endif
     if (cap < len) {
       memcpy(reinterpret_cast<void*>(oldlenp), &n, 8);
       return Sys::fail(d::ENOMEM_);
@@ -398,6 +438,16 @@ static Sys desktop_apps(const uint64_t* a) {
   auto n=proc::desktop_gui_pids(pids,512,front);
   return oid_output(pids,n*sizeof(*pids),a[2],a[3]);
 }
+constexpr int kDnsOid = 0x1fdf;
+constexpr char kDnsName[] = "mine.desktop.dnssd";
+static Sys dns_query(const uint64_t* a) {
+  if (!getenv("MINE_DESKTOP_NET") || !loader::macos_profile() || proc::cred().euid != 0 ||
+      strcmp(g_exe_path, "/Library/MineTLV/mine-desktop-network")) return Sys::fail(d::ENOENT_);
+  const int active = system_jobs::dns_active();
+  if (!a[4] && !a[5]) return oid_output(&active, sizeof active, a[2], a[3]);
+  return active ? resolve_desktop(a) : Sys::fail(d::ENOENT_);
+}
+
 constexpr int kResolverOid=0x1ffa;
 constexpr char kResolverName[]="mine.desktop.resolver";
 static Sys publish_resolver(const uint64_t* a) {
@@ -454,6 +504,14 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const int* name = reinterpret_cast<const int*>(a[0]);
   unsigned n = static_cast<unsigned>(a[1]);
+  int network_oid[6];
+  if (loader::macos_profile() && (n==5 || n==6)) {
+    const auto bytes=n*sizeof(int);
+    if (!vm::range_in_guest(a[0],bytes) || copy_local(network_oid,name,bytes)!=ssize_t(bytes))
+      return Sys::fail(d::EFAULT_);
+    name=network_oid;
+    if (name[0]==4 && name[1]==18) return interface_mib(name,n,a);
+  }
   if (n > 2 && name[0] == 0 && (name[1] == 1 || name[1] == 4) && loader::macos_profile()) {
     if (a[4]) return Sys::fail(d::EPERM_);
     const Entry* e = by_oid(name + 2, n - 2);
@@ -465,8 +523,12 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     size_t nl = a[5];
     if (!nm || !nl || nl > 1024) return Sys::fail(d::EINVAL_);
     while (nl && nm[nl - 1] == 0) --nl;
+    if (nl==sizeof(kInterfaceCountName)-1 && !memcmp(nm,kInterfaceCountName,nl) && loader::macos_profile())
+      return oid_output(kInterfaceCountOid,sizeof kInterfaceCountOid,a[2],a[3]);
     if (nl == sizeof(kNetworkName) - 1 && !memcmp(nm, kNetworkName, nl))
       return oid_output(&kNetworkOid, sizeof kNetworkOid, a[2], a[3]);
+    if (nl == sizeof(kDnsName) - 1 && !memcmp(nm, kDnsName, nl))
+      return oid_output(&kDnsOid, sizeof kDnsOid, a[2], a[3]);
     if (nl == sizeof(kResolverName)-1 && !memcmp(nm,kResolverName,nl))
       return oid_output(&kResolverOid,sizeof kResolverOid,a[2],a[3]);
     if (nl == sizeof(MINE_DOCK_STATUS)-1 && !memcmp(nm,MINE_DOCK_STATUS,nl))
@@ -505,6 +567,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return oid_output(oid, on * sizeof(int), a[2], a[3]);
   }
   if (n == 1 && name[0] == kNetworkOid) return network_snapshot(a);
+  if (n == 1 && name[0] == kDnsOid) return dns_query(a);
   if (n == 1 && name[0] == kResolverOid) return publish_resolver(a);
   if (n == 1 && name[0] == kDesktopAppsOid) return desktop_apps(a);
   if (n == 1 && name[0] == kDockOid) return dock_status(a);
@@ -521,9 +584,13 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     if (!dv.set) return Sys::fail(d::ENOENT_);
     return dyn_read(dv, a[2], a[3]);
   }
-  // CTL_NET, PF_ROUTE, protocol 0, address family, NET_RT_IFLIST, interface index.
-  if (n == 6 && name[0] == 4 && name[1] == 17 && name[2] == 0 && name[4] == 3)
-    return route_iflist(name[3], name[5], a);
+  // CTL_NET, PF_ROUTE, protocol 0, address family, NET_RT_IFLIST / NET_RT_DUMP.
+  if (n == 6 && name[0] == 4 && name[1] == 17 && name[2] == 0) {
+    if (name[4] == 3 || (name[4] == 6 && loader::macos_profile()))
+      return route_iflist(name[3], name[5], a, name[4]==6);
+    if (loader::macos_profile() && (name[4] == 1 || name[4] == 2 || name[4] == 7 || name[4] == 10))
+      return route_dump(name[3], name[4], name[5], a);
+  }
   if (loader::macos_profile() && n == 3 && name[0] == 1 && name[1] == 49) {
     if (a[4]) return Sys::fail(d::EPERM_);
     return proc::kern_procargs2(name[2], a[2], a[3]);
@@ -542,7 +609,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     ILOG(kMissing, "sysctl oid %d.%d (%u)", n > 0 ? name[0] : -1, n > 1 ? name[1] : -1, n);
     return Sys::fail(d::ENOENT_);
   }
-  if (a[4] && !strcmp(e->name, "vfs.generic.vfsidlist")) return Sys::fail(d::EPERM_);
+  if (a[4] && (!strcmp(e->name, "vfs.generic.vfsidlist") || !strcmp(e->name, "vm.swapusage")))
+    return Sys::fail(d::EPERM_);
   if (a[4]) return Sys::ok();  // writes are accepted and ignored
   return read_value(*e, a[2], a[3]);
 }
@@ -551,7 +619,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
+  if (a[1]==sizeof(kInterfaceCountName)-1 && !memcmp(nm,kInterfaceCountName,a[1]) && loader::macos_profile())
+    return interface_mib(kInterfaceCountOid,5,a);
   if (a[1] == sizeof(kNetworkName)-1 && !memcmp(nm,kNetworkName,a[1])) return network_snapshot(a);
+  if (a[1] == sizeof(kDnsName) - 1 && !memcmp(nm, kDnsName, a[1])) return dns_query(a);
   if (a[1] == sizeof(kResolverName)-1 && !memcmp(nm,kResolverName,a[1])) return publish_resolver(a);
   if (a[1] == sizeof(kDesktopAppsName)-1 && !memcmp(nm,kDesktopAppsName,a[1])) return desktop_apps(a);
   if (a[1] == sizeof(MINE_DOCK_STATUS)-1 && !memcmp(nm,MINE_DOCK_STATUS,a[1])) return dock_status(a);
@@ -578,7 +649,8 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
     ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(a[1]), nm);
     return Sys::fail(d::ENOENT_);
   }
-  if (a[4] && !strcmp(e->name, "vfs.generic.vfsidlist")) return Sys::fail(d::EPERM_);
+  if (a[4] && (!strcmp(e->name, "vfs.generic.vfsidlist") || !strcmp(e->name, "vm.swapusage")))
+    return Sys::fail(d::EPERM_);
   if (a[4]) return Sys::ok();
   return read_value(*e, a[2], a[3]);
 }

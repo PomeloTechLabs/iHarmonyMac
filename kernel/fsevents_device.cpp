@@ -94,14 +94,17 @@ int event_type(uint32_t flags) {
 
 void run_stream(int writer, ino_t inode, std::shared_ptr<Stream> stream,
                 std::unique_ptr<fs_events::FileEvents> events) {
-  pollfd descriptors[] = {{writer, 0, 0}, {events->fd, POLLIN, 0}};
+  const bool have_inotify = events && events->fd >= 0 && !events->roots.empty();
+  pollfd descriptors[] = {{writer, 0, 0}, {have_inotify ? events->fd : -1, POLLIN, 0}};
+  const nfds_t nfds = have_inotify ? 2 : 1;
   std::vector<uint8_t> packet;
   packet.reserve(4096);
   bool dropped = false;
   for (;;) {
-    const int ready = poll(descriptors, 2, -1);
+    const int ready = poll(descriptors, nfds, -1);
     if (ready < 0 && errno == EINTR) continue;
     if (ready <= 0 || (descriptors[0].revents & (POLLHUP | POLLERR))) break;
+    if (!have_inotify) continue;
     mine_fs_change change{};
     while (events->next(change)) {
       const int type = event_type(change.flags);
@@ -165,13 +168,28 @@ Sys clone_stream(uint64_t argument) {
   if (!copy_guest(stream->actions.data(), request.actions, request.count)) return Sys::fail(d::EFAULT_);
   auto events = std::make_unique<fs_events::FileEvents>(fs_events::fileEvents);
   events->fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-  if (events->fd < 0) return Sys::fail(d::err(errno));
+  if (events->fd < 0 && errno != EMFILE && errno != ENFILE && errno != ENOMEM)
+    return Sys::fail(d::err(errno));
+  // Bound watches per stream (BFS) so fseventsd cannot exhaust HarmonyOS's
+  // per-UID fs.inotify.max_user_watches ceiling and starve coreservicesd,
+  // and skip roots already covered by an earlier resolved tree (e.g.
+  // /private/var inside /System/Volumes/Data).
+  constexpr size_t kMaxWatchesPerStream = 1024;
+  bool any_resolved = false;
   for (const char* guest : {"/System/Volumes/Data", "/private/var"}) {
     char physical[path::kMax];
-    if (!path::resolve(guest, true, physical) && events->addTree(physical, guest))
+    if (path::resolve(guest, true, physical)) continue;
+    any_resolved = true;
+    const std::string_view phys_view(physical);
+    const bool covered = std::any_of(events->roots.begin(), events->roots.end(),
+        [&](const auto& r) { return fs_events::atOrBelow(phys_view, r.host.native()); });
+    if (covered) continue;
+    if (events->fd >= 0 && events->addTreeBounded(physical, guest, kMaxWatchesPerStream))
       events->roots.push_back({physical, guest});
   }
-  if (events->roots.empty()) return Sys::fail(d::ENXIO_);
+  if (!any_resolved) return Sys::fail(d::ENXIO_);
+  const size_t watch_count = events->watched.size();
+  const bool truncated = events->fd < 0 || events->watchTruncated || events->roots.empty();
 
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0)
@@ -187,7 +205,8 @@ Sys clone_stream(uint64_t argument) {
     streams.emplace(stat.st_ino, stream);
   }
   std::thread(run_stream, pair[1], stat.st_ino, std::move(stream), std::move(events)).detach();
-  ILOG(kLoad, "macOS /dev/fsevents stream opened (pid %d, fd %d)", proc::self_pid(), pair[0]);
+  ILOG(kLoad, "macOS /dev/fsevents stream opened (pid %d, fd %d, watches %zu, truncated %d)",
+       proc::self_pid(), pair[0], watch_count, truncated ? 1 : 0);
   return Sys::ok();
 }
 }  // namespace

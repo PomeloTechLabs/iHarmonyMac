@@ -38,6 +38,7 @@ namespace {
 struct Entry {
   bool used;
   bool immutable;  // true => CoW snapshot (VM_COPY / vm_copy); clients always map MAP_PRIVATE
+  Ledger ledger;
   int32_t owner;   // host pid of the process that made it
   int32_t ports;   // kernel-object ports naming it (and 1 while it is being made)
   uint64_t size;
@@ -284,7 +285,8 @@ struct EntryView {
   static constexpr uint64_t start_mask=(1ull<<start_bits)-1;
   static constexpr uint64_t length_mask=(1ull<<length_bits)-1;
   static_assert(kEntries==1<<id_bits && id_bits+start_bits+length_bits==61);
-  static_assert(vm::kWideSize/kHostPage<=start_mask+1 && vm::kWideSize/vm::kPage<=length_mask);
+  static_assert((128ull << 30) / kHostPage <= start_mask + 1 &&
+                (vm::kMaxWideSize - vm::kPage) / vm::kPage <= length_mask);
   int id;
   uint64_t start, length;
   unsigned access=7;
@@ -334,7 +336,7 @@ int sub_entry(EntryView parent, uint64_t offset, uint64_t len, uint64_t* size, u
   return 0;
 }
 
-int new_backing(uint64_t len, int* index, bool immutable) {
+int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger::None) {
   int idx;
   {
     shm::Hold h(g->lock);
@@ -358,7 +360,7 @@ int new_backing(uint64_t len, int* index, bool immutable) {
     for (int pass = 0; pass < 2 && idx < 0; ++pass) {
       for (int i = 1; i < kEntries; ++i)
         if (!g->entries[i].used) {
-          g->entries[i] = {true, immutable, static_cast<int32_t>(getpid()), 1, len};
+          g->entries[i] = {true, immutable, ledger, static_cast<int32_t>(getpid()), 1, len};
           idx = i;
           break;
         }
@@ -665,6 +667,17 @@ bool writable_now(uint64_t addr, uint64_t len) {
   return ok;
 }
 
+int install_bytes(uint64_t dst, const void* bytes, uint64_t size, bool dst_checked) {
+  prepare_write(dst, size);
+  const bool one_page = !((dst ^ (dst + size - 1)) & ~(kHostPage - 1));
+  if (!dst_checked && !one_page && !writable_now(dst, size)) {
+    CopyTarget target;
+    int prot;
+    if (int kr = classify_copy_target(dst, size, &target, &prot); kr) return kr;
+  }
+  return write_guest_bytes(dst, bytes, size);
+}
+
 // Copies through a staging buffer: the whole source is read before any destination byte is
 // written, since it may overlap or alias the destination, or fault. A destination the caller
 // has not checked is checked here once the source is known to be good, unless it lies in one
@@ -680,14 +693,7 @@ int copy_bytes(uint64_t src, uint64_t size, uint64_t dst, bool dst_checked) {
     bytes = static_cast<uint8_t*>(m);
   }
   int kr = stage_source(bytes, src, size);
-  const bool one_page = !((dst ^ (dst + size - 1)) & ~(kHostPage - 1));
-  if (!kr) prepare_write(dst, size);
-  if (!kr && !dst_checked && !one_page && !writable_now(dst, size)) {
-    CopyTarget target;
-    int prot;
-    kr = classify_copy_target(dst, size, &target, &prot);
-  }
-  if (!kr) kr = write_guest_bytes(dst, bytes, size);
+  if (!kr) kr = install_bytes(dst, bytes, size, dst_checked);
   if (bytes != on_stack) munmap(bytes, size);
   return kr;
 }
@@ -846,6 +852,15 @@ int protection_info(uint64_t addr, uint64_t len, int* host, bool* backed) {
 
 void init() { ensure_table(); }
 
+// A live port prevents collection. Avoid the reverse of the collector's
+// lock order and never take the memory table lock while holding IPC.
+Ledger named_ledger(uint64_t handle) {
+  const int id = EntryView::decode(handle).id;
+  if (!g || !id) return Ledger::None;
+  const auto& e = g->entries[id];
+  return e.used && __atomic_load_n(&e.ports, __ATOMIC_ACQUIRE) > 0 ? e.ledger : Ledger::None;
+}
+
 // Called with the IPC lock held: takes no lock of its own (an entry a port names is not
 // freed under it, so the count is all that changes).
 void port_gone(uint64_t handle) {
@@ -976,6 +991,12 @@ int logical_prot(uint64_t addr, int host_prot) {
     if (m.cow_ro && addr >= m.lo && addr < m.hi) return m.orig_prot;
   }
   return host_prot;
+}
+
+int write_staged(uint64_t dst, const void* bytes, uint64_t size) {
+  if (!size) return 0;
+  if (!vm::range_in_guest(dst, size)) return kKernInvalidAddress;
+  return install_bytes(dst, bytes, size, false);
 }
 
 int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
@@ -1115,7 +1136,10 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   }
 
   int idx = -1;
-  int fd = new_backing(len, &idx, /*immutable=*/!named_create && want_copy);
+  const auto ledger = !named_create ? Ledger::None :
+                      (permission & 0x040000) ? Ledger::Purgeable :
+                      (permission & 0x002000) ? Ledger::Tagged : Ledger::None;
+  int fd = new_backing(len, &idx, /*immutable=*/!named_create && want_copy, ledger);
   if (fd < 0) return 6;  // KERN_RESOURCE_SHORTAGE
 
   if (!named_create) {
@@ -1189,7 +1213,15 @@ int map_entry(uint64_t handle, uint64_t* addr_io, uint64_t size, uint64_t mask, 
   }
   if (!e.used) return 4;
   const bool desktop=path::has_macos_firmlinks();
-  const unsigned current=EntryView::requested(cur_prot,view.access);
+  // Darwin clips current protection to the requested maximum before
+  // applying the entry's mask. Keep explicit requests strict: only a
+  // VM_PROT_IS_MASK argument can silently lose rights held by the view.
+  unsigned requested = unsigned(cur_prot);
+  if (desktop) {
+    requested &= unsigned(max_prot) | 0x40u;
+    if (requested & PROT_EXEC) requested |= PROT_READ;
+  }
+  const unsigned current=EntryView::requested(requested,view.access);
   const unsigned maximum=desktop ? EntryView::requested(max_prot,view.access) : 7u;
   if ((current | maximum) & ~view.access) {
 #if defined(__OHOS__) && !defined(NDEBUG)
@@ -1245,7 +1277,7 @@ int map_entry(uint64_t handle, uint64_t* addr_io, uint64_t size, uint64_t mask, 
     if (!tracked) map_prot = prot;
   }
   void* r = reuse::map(reinterpret_cast<void*>(addr), len, map_prot,
-                 (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, static_cast<off_t>(offset));
+                 (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED | MAP_NORESERVE, fd, static_cast<off_t>(offset));
   close(fd);
   if (r == MAP_FAILED) {
     if (tracked) on_unmap(addr, len);
@@ -1300,67 +1332,138 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
   return true;
 }
 
+// A shared file mapped MAP_PRIVATE still observes writes to clean pages.
+// Snapshot before committing the target. For overlapping non-copy maps,
+// hold another alias instead, so writes remain visible at both addresses.
+int stage_remap(uint64_t& addr, uint64_t len, uint64_t mask, uint32_t flags,
+                uint64_t start, const MapInfo& mi, int prot, bool copy) {
+  if (!copy && start + len > mi.hi) return 46;
+  void* temp = mmap(nullptr, len, copy ? PROT_READ | PROT_WRITE : PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (temp == MAP_FAILED) return kKernResourceShortage;
+  int kr = 0;
+  if (copy) kr = stage_source(temp, start, len);
+  else if (!share_range(start, len, reinterpret_cast<uint64_t>(temp), &mi)) kr = 46;
+  if (!kr && (prot & PROT_EXEC))
+    __builtin___clear_cache(static_cast<char*>(temp), static_cast<char*>(temp) + len);
+  if (!kr && mprotect(temp, len, prot) != 0) kr = kKernProtectionFailure;
+  const bool replace = !(flags & 1) && (flags & 0x4000);
+  if (!kr && !replace) kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
+  if (!kr) {
+    // Do not replace an overlapping destination with zeroes before
+    // the atomic move. A failed move leaves the old mapping intact.
+    if (install_private(addr, len, temp)) {
+      if (replace) {
+        loader::forget_application_text(addr, len);
+        vm::note_ro_cache_write(addr, len);
+        vm::mark(addr, len, true, prot);
+      } else if (prot & PROT_EXEC) vm::note_may_execute(addr, len);
+      return 0;
+    }
+    if (!replace) vm::release(addr, len);
+    kr = 3;
+  }
+  munmap(temp, len);
+  return kr;
+}
+
 }  // namespace
 
 int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
-          int* cur, int* max) {
-  uint64_t off_in_page = src & (vm::kPage - 1);
-  uint64_t start = vm::round_down(src);
-  uint64_t len = vm::round_up(size + off_in_page);
-  if (!vm::range_in_guest(start, len)) return 1;
-  // Unprotect CoW src before shared remap so share_range sees the real private/shared state,
-  // and preserve logical guest protection for both copy and shared paths.
-  if (!copy) prepare_write(start, len);
-  MapInfo mi;
-  if (!map_info(start, &mi)) return 1;
-  mi.prot = logical_prot(start, mi.prot);
+          int* cur, int* max, bool inout) {
+  if (!size || mask == UINT64_MAX || (inout && ((*max & ~7) || (*cur & ~*max)))) return 4;
+  if (inout && (*max & 6) == 6) return kKernProtectionFailure;
+  const uint64_t start = vm::round_down(src), off = src - start;
+  if (size > UINT64_MAX - off - (vm::kPage - 1)) return kKernInvalidAddress;
+  const uint64_t len = vm::round_up(size + off);
+  if (!vm::range_in_guest(start, len)) return kKernInvalidAddress;
   uint64_t addr = *addr_io;
-  int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
-  if (kr) return kr;
-  // A remap can include multiple mappings with different permissions.
-  vm::note_may_execute(addr, len);
-  bool whole = start + len <= mi.hi;
-  bool done = false;
-  const bool shared = !copy && share_range(start, len, addr, &mi);
-  if (shared) {
-    done = true;
-  } else if (whole && mi.path[0] == '/') {
-    // File-backed (shared cache, a memory entry): map the same file pages, shared for a
-    // memory entry without copy, private otherwise; code stays executable.
-    int fd = open(mi.path, (mi.prot & PROT_WRITE) && mi.shared ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
-#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
-    if (fd >= 0 && strstr(mi.path,"/.ikernel-shm/mem-") && !mac_mapping::pin(fd)) {
-      close(fd);
-      fd=-1;
+  if (!(flags & 1) && ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)))
+    return kKernInvalidAddress;
+  const bool overlap = !(flags & 1) && addr < start + len && start < addr + len;
+  if (overlap && !(flags & 0x4000)) return 3;
+
+  // Capture permissions before an overwrite can remove their source.
+  int ceiling = 7;
+  for (uint64_t p = start; p < start + len;) {
+    uint64_t lo = p, hi = start + len;
+    ceiling &= vm::region_maximum(p, lo, hi);
+    p = hi;
+  }
+  if (inout && (*max & ~ceiling)) return kKernProtectionFailure;
+  MapInfo mi;
+  if (!map_info(start, &mi)) return kKernInvalidAddress;
+  const int first = logical_prot(start, mi.prot);
+  const int prot = inout ? *cur : first;
+  const int needed = copy ? PROT_READ : prot;
+  if (prot & ~ceiling) return kKernProtectionFailure;
+  for (uint64_t p = start; p < start + len;) {
+    MapInfo next;
+    if (p != start && !map_info(p, &next)) return kKernInvalidAddress;
+    const auto& m = p == start ? mi : next;
+    const uint64_t end = std::min(m.hi, start + len);
+    for (;;) {
+      if (!m.prot && vm::is_free(vm::round_down(p), vm::kPage)) return kKernInvalidAddress;
+      const int access = logical_prot(p, m.prot);
+      if ((needed & ~access) || ((prot & PROT_EXEC) && !(access & PROT_EXEC)))
+        return kKernProtectionFailure;
+      if (m.prot && !g_cow_count.load(std::memory_order_relaxed)) break;
+      p = vm::round_down(p) + vm::kPage;
+      if (p >= end) break;
     }
+    p = end;
+  }
+  if (!copy) prepare_write(start, len);
+  mi.prot = first;
+  const bool whole = start + len <= mi.hi;
+  // Preserve file-backed code and read-only dyld segments. Writable
+  // private data may already differ from the file on disk.
+  const bool file_ro = whole && !mi.shared && mi.path[0] == '/' &&
+                       (mi.prot & PROT_READ) && !(mi.prot & PROT_WRITE) &&
+                       !strstr(mi.path, "/.ikernel-shm/mem-");
+  const bool replace = !(flags & 1) && (flags & 0x4000);
+  if (overlap || (copy && !file_ro) || (inout && replace)) {
+    const int kr = stage_remap(addr, len, mask, flags, start, mi, prot, copy);
+    if (kr) return kr;
+  } else {
+    int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
+    if (kr) return kr;
+    vm::note_may_execute(addr, len);
+    bool done = !copy && share_range(start, len, addr, &mi);
+    if (done && inout && reuse::protect(reinterpret_cast<void*>(addr), len, prot) != 0) {
+      vm::release(addr, len);
+      return kKernProtectionFailure;
+    }
+    if (!done && file_ro) {
+      int fd = open(mi.path, O_RDONLY | O_CLOEXEC);
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+      if (fd >= 0 && strstr(mi.path,"/.ikernel-shm/mem-") && !mac_mapping::pin(fd)) {
+        close(fd);
+        fd = -1;
+      }
 #endif
-    if (fd >= 0) {
-      int mf = (mi.shared && !copy ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
-      int prot = mi.prot;
-      if (!mi.shared) prot |= mi.prot & PROT_WRITE;
-      void* r = reuse::map(reinterpret_cast<void*>(addr), len, prot, mf, fd,
-                     static_cast<off_t>(mi.offset + (start - mi.lo)));
-      close(fd);
-      done = r != MAP_FAILED;
-      // Private writable data may differ from the file: copy the current bytes.
-      if (done && !mi.shared && (mi.prot & PROT_WRITE)) {
-        safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
+      if (fd >= 0) {
+        done = reuse::map(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_FIXED, fd,
+                          static_cast<off_t>(mi.offset + (start - mi.lo))) != MAP_FAILED;
+        close(fd);
+      }
+    }
+    if (!done) {
+      // Legacy callers keep the existing fallback for non-shareable
+      // regions. An explicit remap_new alias cannot silently be a copy.
+      if (inout && !copy) kr = 46;
+      else kr = stage_remap(addr, len, 0, 0x4000, start, mi, prot, true);
+      if (kr) {
+        vm::release(addr, len);
+        return kr;
       }
     }
   }
-  if (!done) {
-    // Anonymous memory: a copy (sharing would need the source moved into a file).
-    if (!copy) ILOG(kMissing, "mach_vm_remap %#llx: shared remap of anonymous memory done as a copy",
-                    (unsigned long long)src);
-    reuse::map(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
-    reuse::protect(reinterpret_cast<void*>(addr), len, mi.prot);
-  }
-  *addr_io = addr + off_in_page;
-  *cur = mi.prot;
-  *max = vm::inherit_maximum(start, len, addr);
-  ILOG(kVm, "remap %#llx+%#llx -> %#llx (%s)", (unsigned long long)src, (unsigned long long)size,
-       (unsigned long long)*addr_io, shared ? "the same pages" : done ? mi.path : "copy");
+  *addr_io = addr + off;
+  *cur = prot;
+  if (!inout) *max = ceiling;
+  if (inout || overlap) vm::entry_maximum(addr, len, *max);
+  else vm::inherit_maximum(start, len, addr);
   return 0;
 }
 

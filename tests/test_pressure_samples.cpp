@@ -3,6 +3,7 @@
 #include <cassert>
 #include <initializer_list>
 #include "mac_task_memory.h"
+#include "mac_host_memory.h"
 #include "mac_pressure.h"
 #include "mac_settings.h"
 
@@ -58,6 +59,223 @@ static void tier_boundaries() {
     policy.tick(180+extra); assert(!policy.busy);
   }
   Usage::reset_runtime_limits();
+}
+
+static void compact_window_pressure() {
+  using namespace pressure;
+  constexpr uint64_t mib=1024, gib=1024*mib, limit=3008*mib;
+  static_assert(SessionTrim::window_limit(host_ram_tier(10*gib-1))==3776*mib);
+  static_assert(SessionTrim::window_limit(host_ram_tier(10*gib))==limit);
+  static_assert(SessionTrim::window_limit(host_ram_tier(14*gib-1))==limit);
+  static_assert(SessionTrim::window_limit(host_ram_tier(14*gib))==3776*mib);
+  static_assert(SessionTrim::window_limit(host_ram_tier(24*gib))==3456*mib);
+  HostSample host{12*gib,4*gib,0,false};
+  DesktopUsage::configure_for_ram(host.total);
+  DesktopUsage u{limit+1,170,170,0,second};
+  SessionTrim state{};
+  auto poll=[&] {
+    state.update(u,host,u.newest_ns);
+    u.newest_ns+=second/2;
+  };
+  // The compact window limit is independent of the 5120 MiB launch
+  // estimate. At 4 GiB available this footprint alone cannot start trim.
+  assert(DesktopUsage::active_ceiling_kib()==5120*mib && u.fits_launch(640,320));
+  poll(); poll();
+  assert(!state.active && !state.tight_until);
+  --host.available;
+  u.kib=limit;
+  poll(); poll();
+  assert(!state.active && !SessionTrim::reserve_window(u,true));
+  ++u.kib;
+  state.update(u,host,u.newest_ns);
+  state.update(u,host,u.newest_ns+1);
+  assert(!state.active && !state.tight_until);
+  u.newest_ns+=second/2;
+  state.update(u,host,u.newest_ns);  // second fresh reading
+  assert(state.active && state.held(state.tight_until,u.newest_ns) && !state.hold_until);
+  assert(SessionTrim::reserve_window(u,true) && !SessionTrim::reserve_window(u,false));
+  assert(!SessionTrim::queue_window(u,u.newest_ns,u.newest_ns,640));
+  assert(SessionTrim::pool_candidate(u,u.newest_ns));
+  // A reservation may briefly park a window, but only from the last
+  // 192 MiB of measured headroom. It cannot qualify a pool on its own.
+  u.kib=limit-192*mib;
+  u.pending_kib=192*mib;
+  assert(!SessionTrim::reserve_window(u,true));
+  ++u.pending_kib;
+  assert(SessionTrim::queue_window(u,u.newest_ns,u.newest_ns,640));
+  assert(!SessionTrim::pool_candidate(u,u.newest_ns));
+  --u.kib;
+  ++u.pending_kib;
+  assert(!SessionTrim::reserve_window(u,true));
+  DesktopUsage::reset_runtime_limits();
+}
+
+static void pool_headroom() {
+  using namespace pressure;
+  struct Member {
+    bool used=true, exited=false, gui_client=false, content_worker=false;
+    bool task_gone=false;
+    struct { uint32_t value{}; uint32_t load() const { return value; } } execs;
+    uint64_t start_ticks=1;
+    int pid=4, task=2, host_pid=200;
+    uint64_t coalition[2]{}, content_owner=0, content_birth=0;
+  } procs[4]{};
+  procs[0].gui_client=true;
+  procs[0].coalition[1]=91;
+  for (int i : {1,2}) {
+    procs[i].pid+=i;
+    procs[i].host_pid+=i;
+    procs[i].task+=i;
+    procs[i].content_worker=true;
+    procs[i].content_owner=91;
+    procs[i].content_birth=(i+1)*second;
+  }
+  // Pro S R22, immediately before the second site. The guest sampler
+  // measured all 183 tasks. No application name or URL enters the policy.
+  constexpr uint64_t mib=1024, now=5*second;
+  HostSample host{23876*mib,6098*mib,394*mib,true};
+  DesktopUsage u{3513*mib,183,183,0,now};
+  task_memory::ServiceBudget<4> ledger{};
+  auto owner=[&](bool adaptive=true) {
+    return pool_owner(procs,u.kib,u.measured,u.live,now,adaptive,
+                      SessionTrim::pool_candidate(u,now),ledger);
+  };
+  for (auto ram : {16u,28u,32u}) {
+    DesktopUsage::configure_for_ram(uint64_t(ram)<<20);
+    assert(!owner().pid);
+  }
+  DesktopUsage::configure_for_ram(host.total);
+  auto o=owner();
+  assert(!owner(false).pid && o.early && o.pid==4 && o.pages==2);
+  SessionTrim trim{};
+  trim.update(u,host,now);
+  assert(!trim.allow_pool(o,now));
+  ++u.newest_ns;
+  trim.update(u,host,now+1);
+  assert(trim.allow_pool(o,now+1) && !trim.allow_pool(o,now+1+2*second));
+  assert(!owner().pid);  // future
+  u.newest_ns=now-2*second;
+  assert(!owner().pid);
+  u.newest_ns=now;
+  --u.measured;
+  assert(!owner().pid);
+  for (int i : {0,1,2}) {
+    auto& e=ledger.data[i];
+    e.key=ledger.key(procs[i]);
+    e.time=now;
+    e.anon=1024;
+    assert(bool(owner().pid)==(i==2));
+  }
+  for (auto missing : {1u,4u}) {
+    // R74 cache trim logs. 3520/3543 MiB exclude all unseen tasks.
+    const auto charged=(missing==1 ? 3520 : 3543)+20*missing;
+    u={charged*mib,181,181+missing,0,now};
+    const HostSample sample{23876*mib,(missing==1 ? 6445 : 6189)*mib,
+                            (missing==1 ? 335 : 278)*mib,true};
+    SessionTrim replay{};
+    --u.newest_ns;
+    replay.update(u,sample,now-1);
+    ++u.newest_ns;
+    replay.update(u,sample,now);
+    assert(owner().early && owner().pages==2 && replay.allow_pool(owner(),now));
+    assert(!owner(false).pid && !replay.allow_pool(owner(),now+2*second));
+  }
+  u={3600*mib,180,185,0,now};
+  assert(!owner().pid);
+  u={3476*mib-1,181,182,1024*mib,now};
+  assert(!owner().pid);
+  ++u.kib;
+  assert(owner().early);
+  ++procs[0].execs.value;
+  assert(!owner().pid);
+  --procs[0].execs.value;
+  procs[1].task_gone=true;
+  assert(!owner().pid);
+  procs[1].task_gone=false;
+  ledger.data[2].time=procs[2].content_birth-1;
+  assert(!owner().pid);
+  ledger.data[2].time=now+1;
+  assert(!owner().pid);
+  ledger.data[2].time=now;
+  assert(!ledger.pool_member(2,procs[2],now+6*second,procs[2].content_birth));
+  procs[3]=procs[0];
+  procs[3].pid=8;
+  assert(!owner().pid);
+  procs[3]={};
+  assert(owner().early);
+  u={3513*mib,183,183,0,now};
+  u.kib=3456*mib-1;
+  u.pending_kib=256*mib;
+  assert(!owner().pid);
+  ++u.kib;
+  assert(owner().early);
+  procs[2].content_birth++;
+  assert(!owner().pid);  // unsettled
+  procs[2].content_birth--;
+  procs[2].content_owner=77;
+  assert(!owner().pid);
+  procs[2].content_owner=91;
+  procs[3]=procs[0];
+  procs[3].pid=8;
+  assert(!owner().pid);  // shared coalition
+  procs[3].exited=true;
+  assert(owner().early);
+  u.kib=3800*mib;
+  assert(owner().pid && !owner().early && SessionTrim{}.allow_pool(owner(),now));
+
+  Policy p{};
+  for (unsigned i=0;i<=Policy::grace;++i) {
+    p.tick(183,u,true);
+    assert(!p.take(0,44));
+  }
+  assert(!p.pool_warning(0,45,o) && p.pool_warning(0,44,o));
+  for (unsigned i=1;i<=Policy::duration;++i) {
+    p.tick(183,u,true);
+    assert(p.take(0,44)==(i==Policy::duration ? normal : 0));
+    assert(!p.pool_warning(0,44,o));
+  }
+  DesktopUsage::reset_runtime_limits();
+}
+
+static void guest_status() {
+  using namespace pressure;
+  using namespace host_memory_stats;
+  constexpr auto word = GuestPressure::encode({23876,5853}, true, second);
+  constexpr auto last = GuestPressure::decode(word, 3*second-1);
+  static_assert(last.available == 24 && last.trim && last.level(normal) == warning);
+  static_assert(last.reported(normal) == 20 && last.reported(critical) == 11);
+  static_assert(GuestPressure{9,true}.reported(warning)==9);
+  static_assert(GuestPressure{26,false}.reported(normal)==26);
+  static_assert(GuestPressure::decode(word,3*second).reported(normal)==80);
+  static_assert(GuestPressure::decode(word, 3*second).available == -1);
+  static_assert(!GuestPressure::decode(word, 3*second).trim);
+  static_assert(GuestPressure::decode(word, second-1000000).available == -1);
+  static_assert(!GuestPressure::encode({0,0}, true, second));
+  static_assert(!GuestPressure::encode({1,2}, true, second));
+  static_assert(!GuestPressure::encode({1,1}, true, 0));
+  static_assert(GuestPressure::decode(0, second).level(0) == normal);
+  static_assert(GuestPressure::decode(0, second).level(critical) == critical);
+  static_assert(GuestPressure{11,false}.level(warning) == critical);
+  static_assert(GuestPressure{25,false}.level(critical) == critical);
+  static_assert(GuestPressure::decode(GuestPressure::encode({UINT64_MAX,UINT64_MAX},
+                false,second), second).available == 100);
+  constexpr uint64_t gib = 1ull << 30;
+  struct sysinfo si{};
+  si.mem_unit = 4096;
+  const auto ram = desktop_capacity(24*gib,true);
+  SwapUsage swap;
+  assert(swap_usage(si,ram,swap) && !swap.available && !swap.total && !swap.used);
+  si.totalswap = 12*gib/4096;
+  si.freeswap = 6*gib/4096;
+  assert(swap_usage(si,ram,swap) && swap.total == 2*gib && swap.used == gib &&
+         swap.available == gib && !swap.encrypted && swap.page_size == 16384);
+  assert(swap_usage(si,{},swap) && swap.total == 12*gib && swap.available == 6*gib);
+  si.freeswap = si.totalswap+1;
+  assert(!swap_usage(si,ram,swap));
+  si.totalswap = UINT64_MAX;
+  assert(!swap_usage(si,ram,swap));
+  si.mem_unit = 0;
+  assert(!swap_usage(si,ram,swap));
 }
 static void overflow_admission() {
   using Usage=pressure::DesktopUsage;
@@ -665,6 +883,64 @@ static void session_trim() {
   for (int i=0;i<3;++i) { poll(x90); assert(state.active); }
   poll(x90); assert(!state.active);
   DesktopUsage::configure_for_ram(pros.total);
+  {
+    constexpr uint64_t gib=1ull<<30;
+    using namespace host_memory_stats;
+    static_assert(desktop_capacity(10*gib-1,true).visible()==10*gib-1);
+    static_assert(desktop_capacity(10*gib,true).visible()==3*gib);
+    static_assert(desktop_capacity(12*gib,true).visible()==3*gib);
+    static_assert(desktop_capacity(14*gib-1,true).visible()==3*gib);
+    static_assert(desktop_capacity(14*gib,true).visible()==4*gib);
+    static_assert(desktop_capacity(20*gib,true).visible()==4*gib);
+    static_assert(desktop_capacity(24*gib,false).visible()==24*gib);
+    static_assert(desktop_capacity(28*gib,true).visible()==28*gib);
+    static_assert(desktop_capacity(0,true).visible()==0);
+    static_assert(!long_cache_runs(0,false,false));
+    static_assert(!long_cache_runs(10*gib-1,false,false));
+    static_assert(long_cache_runs(12*gib,false,false));
+    static_assert(long_cache_runs(20*gib,false,false));
+    static_assert(long_cache_runs(28*gib-1,false,false));
+    static_assert(!long_cache_runs(28*gib,false,false));
+    static_assert(long_cache_runs(8*gib,true,false));
+    static_assert(!long_cache_runs(24*gib,false,true));
+    static_assert(long_cache_runs(24*gib,true,true));
+    const auto ram=desktop_capacity(pros.total*1024,true);
+    assert(ram.visible()==4*gib && ram.project(ram.physical)==ram.visible());
+    const Counts c{120,240,600,60,180,360};
+    const auto scaled=c.project(desktop_capacity(24*gib,true));
+    assert(scaled.free==20 && scaled.active==40 && scaled.inactive==100 &&
+           scaled.unevictable==10 && scaled.file==30 && scaled.anon==60);
+    assert(pages(ram.visible())==262144 && DesktopUsage::active_ceiling_kib()==5120*mib);
+
+    struct Client {
+      bool used=true,exited=false,gui_client=false,content_worker=false;
+      uint64_t content_owner{},content_birth{},coalition[2]{};
+    } jobs[3];
+    jobs[0].gui_client=true;
+    jobs[0].coalition[1]=71;
+    DesktopUsage burst{3103*mib,164,164,292*mib,4*second};
+    auto after=[&](unsigned spare=640) {
+      return SessionTrim::second_page_after(jobs,71,4*second,burst,spare);
+    };
+    assert(!after()); // first page, networking and GPU cannot delay it
+    jobs[1].content_worker=true;
+    jobs[1].content_birth=second;
+    jobs[1].content_owner=72;
+    assert(!after());
+    jobs[1].content_owner=71;
+    assert(after()==7*second && !after(483));
+    jobs[0].exited=true; assert(!after()); jobs[0].exited=false;
+    jobs[2]=jobs[0]; assert(!after());
+    jobs[2]=jobs[1]; assert(!after());
+    jobs[2].used=false;
+    burst.newest_ns=second; assert(!after()); burst.newest_ns=4*second;
+    --burst.measured; assert(!after()); ++burst.measured;
+    burst.pending_kib=0; assert(!after()); burst.pending_kib=292*mib;
+    DesktopUsage::configure_for_ram(x90.total); assert(!after());
+    DesktopUsage::configure_for_ram(pros.total);
+    burst.newest_ns=7*second;
+    assert(!SessionTrim::second_page_after(jobs,71,7*second,burst,640));
+  }
   state={};
   u={3702280,169,169,0,second};
   poll(missing); assert(!state.active);
@@ -915,8 +1191,80 @@ static void settings_expired_proxy() {
   u=ledger.total(tasks,now);
   assert(fits(224) && !fits(223));
 }
+static void pool_escalation() {
+  using namespace pressure;
+  Policy p{};
+  p.early=true;
+  const uint64_t id=77;
+  for (unsigned t=0;t<Policy::grace+1;++t) {
+    p.tick(175,{},true);
+    assert(p.take(0,id)==0);
+  }
+  PoolOwner o{10,0,2,3500*1024,1000,1000,true};
+  uint8_t note=0;
+  // First pool warning is always warning.
+  assert(p.pool_warning(0,id,o,&note) && note==warning);
+  // Restore to normal after duration ticks.
+  for (unsigned t=0;t<Policy::duration;++t) {
+    p.tick(175,{},true);
+    const uint8_t n=p.take(0,id);
+    assert(n==(t==Policy::duration-1 ? normal : 0));
+  }
+  // A fresh 3rd settled page escalates once to critical.
+  o.pages=3;
+  o.settled_birth=o.newest_birth=2000;
+  note=0;
+  assert(p.pool_warning(0,id,o,&note) && note==critical);
+  for (unsigned t=0;t<Policy::duration;++t) {
+    p.tick(175,{},true);
+    const uint8_t n=p.take(0,id);
+    assert(n==(t==Policy::duration-1 ? normal : 0));
+  }
+  // A subsequent fresh page stays at warning (escalates at most once per episode).
+  o.settled_birth=o.newest_birth=3000;
+  note=0;
+  assert(p.pool_warning(0,id,o,&note) && note==warning);
+  for (unsigned t=0;t<Policy::duration;++t) {
+    p.tick(175,{},true);
+    (void)p.take(0,id);
+  }
+  // Returning to low occupancy clears the escalation latch.
+  p.tick(150,{},false);
+  assert(p.take(0,id)==0);
+  p.tick(175,{},true);
+  o.pages=2;
+  o.settled_birth=o.newest_birth=4000;
+  assert(p.pool_warning(0,id,o,&note) && note==warning);
+}
+static void pte_pressure_levels() {
+  using namespace pressure;
+  const char* sample_text =
+      "MemTotal:       11880768 kB\n"
+      "MemFree:          654321 kB\n"
+      "MemAvailable:    4123456 kB\n"
+      "Buffers:           12345 kB\n"
+      "PageTables:       270000 kB\n";
+  const HostSample s = HostSample::parse(sample_text);
+  assert(s.total == 11880768 && s.available == 4123456 && s.valid_free && s.free == 654321);
+  assert(s.valid_ptes && s.page_tables == 270000);
+  // 11880768 * 27 / 1000 = 320780 KiB cap (~313 MiB).
+  // 70% = 224546, 80% = 256624, 92% = 295118.
+  assert(pte_pressure_level(0, 1000) == 0);
+  assert(pte_pressure_level(s.total, 0) == 0);
+  assert(pte_pressure_level(s.total, 224545) == 0);
+  assert(pte_pressure_level(s.total, 224547) == 1);
+  assert(pte_pressure_level(s.total, 256623) == 1);
+  assert(pte_pressure_level(s.total, 256625) == 2);
+  assert(pte_pressure_level(s.total, 295117) == 2);
+  assert(pte_pressure_level(s.total, 295119) == 3);
+}
 int main() {
   tier_boundaries();
+  compact_window_pressure();
+  pool_headroom();
+  pool_escalation();
+  pte_pressure_levels();
+  guest_status();
   settings_expired_proxy();
   idle_service_trim();
   idle_service_recheck();

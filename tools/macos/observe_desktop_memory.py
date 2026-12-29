@@ -124,7 +124,7 @@ def observe(shell, apps, seconds, interval, pss, footprint=False, cpu=False):
             raise ValueError("could not read device clock tick rate")
         hz = int(frequency)
     initial, before, stats = snapshot(shell, apps, footprint, cpu)
-    if footprint:
+    if footprint and not pss:
         last_faults = stats["faults"]
         first_faults = {name: list(pair) for name, pair in last_faults.items()}
     if cpu:
@@ -132,11 +132,22 @@ def observe(shell, apps, seconds, interval, pss, footprint=False, cpu=False):
     start = time.monotonic()
     if pss:
         dump = shell("hidumper --mem | grep -F " + BUNDLE)
-        current, after, _ = snapshot(shell, apps)
+        elapsed = time.monotonic() - start
+        current, after, end = snapshot(shell, apps, footprint)
         if current != initial:
             raise ValueError("tracked process changed during hidumper")
-        stats = group_memory(dump, initial, before, after)
-        yield dict(stats, dumpSeconds=round(time.monotonic() - start, 1))
+        result = group_memory(dump, initial, before, after)
+        result.update(dumpSeconds=round(elapsed, 1), joined=len(after-before), left=len(before-after))
+        if footprint:
+            # Bound the slow, non-atomic PSS scan with two cheap reads.
+            # Do not add or subtract the estimates: their coverage and
+            # accounting of shared and swapped pages differ.
+            for key, group, sample in (("before", before, stats), ("after", after, end)):
+                sample.pop("faults")
+                sample["residentTasks"] = len(group)
+                sample["footprintKiB"] = sum(sample[k] for k in ("anonKiB", "pageTablesKiB", "swapKiB"))
+                result[key] = sample
+        yield result
         return
 
     current, group = initial, before
@@ -185,8 +196,6 @@ def main():
                         help="include CPU seconds since the first reading for each tracked process")
     parser.add_argument("--interval", type=int, default=45)
     args = parser.parse_args()
-    if args.pss and args.footprint:
-        parser.error("use --footprint separately from --pss")
     if args.pss and args.cpu:
         parser.error("use --cpu separately from --pss")
     if not args.target.strip() or args.target.startswith("-") or args.seconds < 0 or args.interval < 1:

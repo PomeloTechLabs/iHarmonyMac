@@ -1,0 +1,16 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1639,7 +1639,12 @@
+         // Query the selected device, never another candidate in the list.
+         // SAFETY: the live instance listed this device above.
+         let props = unsafe { raw.get_physical_device_properties(physical.raw()) };
+-        options.packed_vertex_half = props.driver_version == 2_511_618_150
++        // MatePad Mini's Maleoon 910 v200 compiler also faults on the compositor vertex path.
++        // Keep the existing shader pattern and static render-pass guards.
++        let mini_v200 = props.vendor_id == 0x19e5
++            && props.device_id == 0x1000_1000
++            && props.driver_version == 0x4916_ea83;
++        options.packed_vertex_half = (props.driver_version == 2_511_618_150 || mini_v200)
+             && props.api_version == vk::make_api_version(0, 1, 2, 309);
+     }
+     // rt's pool allocations, noted as rt maps them and forgotten as it unmaps them, among which a

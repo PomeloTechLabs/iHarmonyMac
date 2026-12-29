@@ -231,6 +231,9 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     sessionBrightness.setForeground(true);
+    if (AppStorage.get<boolean>('macHostForeground') === false) {
+      MacRuntimeManager.refreshAfterResume();
+    }
     AppStorage.setOrCreate('macHostForeground', true);
     MacJournal.event('foreground');
     hilog.info(0x1200, 'IHarmony', 'macOS host lifecycle foreground');

@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -64,13 +66,23 @@ struct FileEvents {
     uint32_t rescan = 0;
     std::vector<std::pair<std::string, uint32_t>> pending;
     size_t nextPending = 0;
+    size_t maxWatches = 0;
+    bool watchTruncated = false;
 
     explicit FileEvents(uint32_t flags) : options(flags) {}
     ~FileEvents() { if (fd >= 0) close(fd); }
 
     bool addWatch(const fs::path &host, const std::string &guest) {
+        if (fd < 0) return false;
+        if (maxWatches && watched.size() >= maxWatches) {
+            watchTruncated = true;
+            return false;
+        }
         int watch = inotify_add_watch(fd, host.c_str(), fsMask | IN_DONT_FOLLOW);
-        if (watch < 0) return false;
+        if (watch < 0) {
+            if (errno == ENOSPC || errno == ENOMEM || errno == EMFILE) watchTruncated = true;
+            return false;
+        }
         auto &names = watched[watch];
         if (std::none_of(names.begin(), names.end(), [&](const auto &entry) { return entry.guest == guest; }))
             names.push_back({host, guest});
@@ -88,6 +100,46 @@ struct FileEvents {
                 return false;
         }
         return !error;
+    }
+
+    // Breadth-first watch attachment with an optional cap. Transient child errors
+    // (vanishing temp dirs or unreadable entries) are skipped instead of failing
+    // the root, and hitting maxWatches or ENOSPC truncates cleanly.
+    bool addTreeBounded(const fs::path &host, const std::string &guest, size_t limit) {
+        maxWatches = limit;
+        if (!addWatch(host, guest)) return false;
+        std::error_code error;
+        if (!fs::is_directory(fs::symlink_status(host, error))) return !error;
+        std::deque<EventPath> queue;
+        queue.push_back({host, guest});
+        while (!queue.empty()) {
+            EventPath cur = std::move(queue.front());
+            queue.pop_front();
+            if (maxWatches && watched.size() >= maxWatches) {
+                watchTruncated = true;
+                break;
+            }
+            error.clear();
+            fs::directory_iterator it(cur.host, error);
+            if (error) continue;
+            for (; it != fs::directory_iterator(); ) {
+                std::error_code stErr;
+                auto status = it->symlink_status(stErr);
+                if (!stErr && fs::is_directory(status)) {
+                    const fs::path childHost = it->path();
+                    const std::string childGuest = append(cur.guest, childHost.filename().native());
+                    if (addWatch(childHost, childGuest)) {
+                        queue.push_back({childHost, childGuest});
+                    } else if (watchTruncated) {
+                        return true;
+                    }
+                }
+                error.clear();
+                it.increment(error);
+                if (error) break;
+            }
+        }
+        return true;
     }
 
     bool isRoot(std::string_view guest) const {
@@ -111,7 +163,8 @@ struct FileEvents {
         std::string name = child ? append(entry.guest, change.name) : entry.guest;
         if (child && directory && (mask & (IN_MOVED_FROM | IN_DELETE))) removeSubtree(name);
         if (child && directory && (mask & (IN_MOVED_TO | IN_CREATE))) {
-            addTree(entry.host / change.name, name);
+            if (maxWatches) addTreeBounded(entry.host / change.name, name, maxWatches);
+            else addTree(entry.host / change.name, name);
             flags |= mustScan;
         }
         if (!child && (mask & (IN_MOVE_SELF | IN_DELETE_SELF | IN_UNMOUNT))) {
@@ -179,7 +232,10 @@ struct FileEvents {
             const auto &change = *reinterpret_cast<const inotify_event *>(buffer.data() + offset);
             offset += sizeof(change) + change.len;
             if (change.mask & IN_Q_OVERFLOW) {
-                for (const auto &root : roots) addTree(root.host, root.guest);
+                for (const auto &root : roots) {
+                    if (maxWatches) addTreeBounded(root.host, root.guest, maxWatches);
+                    else addTree(root.host, root.guest);
+                }
                 nextRoot = 0;
                 rescan = mustScan | kernelDropped;
                 continue;

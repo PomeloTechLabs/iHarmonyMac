@@ -1,0 +1,1588 @@
+{
+  "upstream": "82cf855ebb0251cc4e6d84f6f8db83c57333909f",
+  "guest": "26B131",
+  "local_source": "1.0.7 R39",
+  "launchd_records": 911,
+  "inputs_sha256_lf": {
+    "kernel/mac_launch_jobs.h": "9abf58f8f626f01db895c65efae7830351b4df931f9bff64439cd150b44625e1",
+    "kernel/mac_launch_events.inc": "74a88ab1b2e77ba64c923329e377c49430b63107be720f7efb6e63c28257bbbe",
+    "kernel/mac_update_trial.inc": "00be6393cc2d8f9d5772bb205d31116c4c5c8a5440f1ef21b1ddb1216b021c8e",
+    "kernel/mac_local_services.h": "37eb7c253b9ce00b60f1f43f42bedaa2d5ec660507698224e08f074d2b7e5d0e",
+    "tools/macos/generate_launch_events.py": "ccb517e662130680251d654a3d3610a9d2fb6287039ddc7b01a1076e868fa1d0",
+    "tools/fwprep/macos.go": "c2a2c1cfffe0f8e25b34810314a0c94cdb996a9209a63962db62a8deceb7a93e"
+  },
+  "profiles": {
+    "standard": {
+      "visible": 805,
+      "fallback": 805,
+      "hsm_trigger_upstream_passive": {
+        "jobs": 216,
+        "mach_service_declarations": 573,
+        "preserve_labels": 25
+      },
+      "hsm_unavailable_upstream_passive": {
+        "jobs": 54,
+        "mach_service_declarations": 223,
+        "preserve_labels": 0
+      },
+      "hsm_available_upstream_pruned": {
+        "jobs": 78,
+        "mach_service_declarations": 320,
+        "preserve_labels": 1
+      }
+    },
+    "local": {
+      "visible": 759,
+      "fallback": 756,
+      "hsm_trigger_upstream_passive": {
+        "jobs": 74,
+        "mach_service_declarations": 174,
+        "preserve_labels": 25
+      },
+      "hsm_unavailable_upstream_passive": {
+        "jobs": 82,
+        "mach_service_declarations": 251,
+        "preserve_labels": 0
+      },
+      "hsm_available_upstream_pruned": {
+        "jobs": 67,
+        "mach_service_declarations": 283,
+        "preserve_labels": 1
+      }
+    },
+    "local_static": {
+      "visible": 758,
+      "fallback": 755,
+      "hsm_trigger_upstream_passive": {
+        "jobs": 74,
+        "mach_service_declarations": 174,
+        "preserve_labels": 25
+      },
+      "hsm_unavailable_upstream_passive": {
+        "jobs": 82,
+        "mach_service_declarations": 251,
+        "preserve_labels": 0
+      },
+      "hsm_available_upstream_pruned": {
+        "jobs": 67,
+        "mach_service_declarations": 283,
+        "preserve_labels": 1
+      }
+    },
+    "local_push": {
+      "visible": 760,
+      "fallback": 757,
+      "hsm_trigger_upstream_passive": {
+        "jobs": 74,
+        "mach_service_declarations": 174,
+        "preserve_labels": 25
+      },
+      "hsm_unavailable_upstream_passive": {
+        "jobs": 82,
+        "mach_service_declarations": 251,
+        "preserve_labels": 0
+      },
+      "hsm_available_upstream_pruned": {
+        "jobs": 68,
+        "mach_service_declarations": 284,
+        "preserve_labels": 1
+      }
+    },
+    "local_extended": {
+      "visible": 763,
+      "fallback": 760,
+      "hsm_trigger_upstream_passive": {
+        "jobs": 76,
+        "mach_service_declarations": 180,
+        "preserve_labels": 25
+      },
+      "hsm_unavailable_upstream_passive": {
+        "jobs": 80,
+        "mach_service_declarations": 245,
+        "preserve_labels": 0
+      },
+      "hsm_available_upstream_pruned": {
+        "jobs": 68,
+        "mach_service_declarations": 284,
+        "preserve_labels": 1
+      }
+    }
+  },
+  "local_jobs": {
+    "hsm_trigger_upstream_passive": [
+      {
+        "path": "/System/Cryptexes/App/System/Library/LaunchAgents/com.apple.AuthenticationServicesCore.AuthenticationServicesAgent.plist",
+        "label": "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+        "mach_services": 8,
+        "safari_declarations": [
+          "com.apple.AuthenticationServices.AutoFill",
+          "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+          "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent.CredentialExchange"
+        ],
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.ExpansionSlotNotification.plist",
+        "label": "com.apple.ExpansionSlotNotification",
+        "mach_services": 1,
+        "trigger_keys": [
+          "RunAtLoad"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.FolderActionsDispatcher.plist",
+        "label": "com.apple.FolderActionsDispatcher",
+        "mach_services": 1,
+        "trigger_keys": [
+          "RunAtLoad",
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.MemorySlotNotification.plist",
+        "label": "com.apple.MemorySlotNotification",
+        "mach_services": 1,
+        "trigger_keys": [
+          "RunAtLoad"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.RemoteDesktop.plist",
+        "label": "com.apple.RemoteDesktop.agent",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Cryptexes/App/System/Library/LaunchAgents/com.apple.Safari.PasswordBreachAgent.plist",
+        "label": "com.apple.Safari.PasswordBreachAgent",
+        "mach_services": 1,
+        "safari_declarations": [
+          "com.apple.Safari.PasswordBreachHelper"
+        ],
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Cryptexes/App/System/Library/LaunchAgents/com.apple.SafariBookmarksSyncAgent.plist",
+        "label": "com.apple.SafariBookmarksSyncAgent",
+        "mach_services": 2,
+        "safari_declarations": [
+          "com.apple.SafariBookmarksSyncAgent"
+        ],
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Cryptexes/App/System/Library/LaunchAgents/com.apple.SafariNotificationAgent.plist",
+        "label": "com.apple.SafariNotificationAgent",
+        "mach_services": 1,
+        "safari_declarations": [
+          "com.apple.SafariNotificationAgent"
+        ],
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.Spotlight.plist",
+        "label": "com.apple.Spotlight",
+        "mach_services": 3,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.UserEventAgent-CryptexContainer.plist",
+        "label": "com.apple.UserEventAgent-CryptexContainer",
+        "mach_services": 2,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.UserNotificationCenterAgent-LoginWindow.plist",
+        "label": "com.apple.UserNotificationCenterAgent-LoginWindow",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.accountsd.plist",
+        "label": "com.apple.accountsd",
+        "mach_services": 2,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.akd.plist",
+        "label": "com.apple.akd",
+        "mach_services": 12,
+        "preserve_label": true,
+        "safari_declarations": [
+          "com.apple.ak.privateemail.xpc",
+          "com.apple.ak.signinwithapple.xpc"
+        ],
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.ap.adprivacyd.plist",
+        "label": "com.apple.ap.adprivacyd",
+        "mach_services": 4,
+        "trigger_keys": [
+          "LaunchEvents",
+          "StartInterval"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.appleaccounttransparencyd.plist",
+        "label": "com.apple.appleaccounttransparencyd",
+        "mach_services": 2,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.appleidsetupd.plist",
+        "label": "com.apple.appleidsetupd",
+        "mach_services": 4,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.cdpd.plist",
+        "label": "com.apple.cdpd",
+        "mach_services": 1,
+        "preserve_label": true,
+        "safari_declarations": [
+          "com.apple.cdp.daemon"
+        ],
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.ctkbind.plist",
+        "label": "com.apple.ctkbind",
+        "mach_services": 1,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.diagnostics_agent.plist",
+        "label": "com.apple.diagnostics_agent",
+        "mach_services": 1,
+        "trigger_keys": [
+          "RunAtLoad",
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.exchange.exchangesyncd.plist",
+        "label": "com.apple.exchange.exchangesyncd",
+        "mach_services": 2,
+        "trigger_keys": [
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.filevaultd.plist",
+        "label": "com.apple.filevaultd",
+        "mach_services": 1,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.geoanalyticsd.plist",
+        "label": "com.apple.geoanalyticsd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "LaunchEvents",
+          "StartInterval"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.homeeventsd.plist",
+        "label": "com.apple.homeeventsd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.hybridsearchd.plist",
+        "label": "com.apple.hybridsearchd",
+        "mach_services": 2,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.idsremoteurlconnectionagent.plist",
+        "label": "com.apple.idsfoundation.IDSRemoteURLConnectionAgent",
+        "mach_services": 1,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.lockdownmoded.plist",
+        "label": "com.apple.lockdownmoded",
+        "mach_services": 3,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.macos.studentd.plist",
+        "label": "com.apple.studentd",
+        "mach_services": 2,
+        "trigger_keys": [
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.mediastream.mstreamd.plist",
+        "label": "com.apple.mediastream.mstreamd",
+        "mach_services": 3,
+        "trigger_keys": [
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.mobiletimerd.plist",
+        "label": "com.apple.mobiletimerd",
+        "mach_services": 10,
+        "trigger_keys": [
+          "RunAtLoad",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.navd.plist",
+        "label": "com.apple.navd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.networkserviceproxy-osx.plist",
+        "label": "com.apple.networkserviceproxy",
+        "mach_services": 2,
+        "preserve_label": true,
+        "safari_declarations": [
+          "com.apple.networkserviceproxy"
+        ],
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.photolibraryd.plist",
+        "label": "com.apple.photolibraryd",
+        "mach_services": 4,
+        "trigger_keys": [
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.protectedcloudstorage.protectedcloudkeysyncing.plist",
+        "label": "com.apple.protectedcloudstorage.protectedcloudkeysyncing",
+        "mach_services": 3,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.secd.plist",
+        "label": "com.apple.secd",
+        "mach_services": 8,
+        "preserve_label": true,
+        "safari_declarations": [
+          "com.apple.security.kcsharing",
+          "com.apple.security.octagon"
+        ],
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.security.cloudkeychainproxy3.plist",
+        "label": "com.apple.security.cloudkeychainproxy3",
+        "mach_services": 1,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.securityuploadd.plist",
+        "label": "com.apple.securityuploadd",
+        "mach_services": 1,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.speech.speechdatainstallerd.plist",
+        "label": "com.apple.speech.speechdatainstallerd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "StartCalendarInterval"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.usernoted.plist",
+        "label": "com.apple.usernoted",
+        "mach_services": 12,
+        "trigger_keys": [
+          "RunAtLoad",
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.Kerberos.kdc.plist",
+        "label": "com.apple.Kerberos.kdc",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.ManagedClient.startup.plist",
+        "label": "com.apple.ManagedClient.startup",
+        "mach_services": 1,
+        "trigger_keys": [
+          "RunAtLoad"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.MobileFileIntegrity.plist",
+        "label": "com.apple.MobileFileIntegrity",
+        "mach_services": 4,
+        "trigger_keys": [
+          "RunAtLoad",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.ValidUpdater.plist",
+        "label": "com.apple.ValidUpdater",
+        "mach_services": 1,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.adid.plist",
+        "label": "com.apple.adid",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.alwaysonexclavesd.plist",
+        "label": "com.apple.alwaysonexclavesd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.applekeystored.plist",
+        "label": "com.apple.applekeystored",
+        "mach_services": 2,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.appstored.plist",
+        "label": "com.apple.appstored",
+        "mach_services": 1,
+        "trigger_keys": [
+          "RunAtLoad"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.auditd.plist",
+        "label": "com.apple.auditd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.avbdeviced.plist",
+        "label": "com.apple.avbdeviced",
+        "mach_services": 5,
+        "trigger_keys": [
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.centaurid.plist",
+        "label": "com.apple.centaurid",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.coreservices.launchservicesd.plist",
+        "label": "com.apple.coreservices.launchservicesd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "RunAtLoad"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.corestorage.corestoragehelperd.plist",
+        "label": "com.apple.corestorage.corestoragehelperd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.eligibilityd.plist",
+        "label": "com.apple.eligibilityd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.endpointsecurity.endpointsecurityd.plist",
+        "label": "com.apple.endpointsecurity.endpointsecurityd",
+        "mach_services": 3,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.fseventsd.plist",
+        "label": "com.apple.fseventsd",
+        "mach_services": 1,
+        "preserve_label": true,
+        "trigger_keys": [
+          "RunAtLoad",
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.inboxupdaterd.plist",
+        "label": "com.apple.inboxupdaterd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.installcoordinationd.plist",
+        "label": "com.apple.installcoordinationd",
+        "mach_services": 2,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.kernelmanagerd.plist",
+        "label": "com.apple.kernelmanagerd",
+        "mach_services": 3,
+        "trigger_keys": [
+          "RunAtLoad"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.lightsoutmanagementd.plist",
+        "label": "com.apple.lightsoutmanagementd",
+        "mach_services": 2,
+        "trigger_keys": [
+          "RunAtLoad",
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.lockd.plist",
+        "label": "com.apple.lockd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.mobile.keybagd.plist",
+        "label": "com.apple.mobile.keybagd",
+        "mach_services": 2,
+        "trigger_keys": [
+          "RunAtLoad",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.mobile.usermanagerd.plist",
+        "label": "com.apple.mobile.usermanagerd",
+        "mach_services": 3,
+        "trigger_keys": [
+          "RunAtLoad"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.nehelper.plist",
+        "label": "com.apple.nehelper",
+        "mach_services": 2,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.nesessionmanager.plist",
+        "label": "com.apple.nesessionmanager",
+        "mach_services": 4,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.online-authd.xpc.plist",
+        "label": "com.apple.online-auth-agent.xpc",
+        "mach_services": 1,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.powerd.plist",
+        "label": "com.apple.powerd",
+        "mach_services": 3,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.sandboxd.plist",
+        "label": "com.apple.sandboxd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "RunAtLoad",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.security.cryptexd.plist",
+        "label": "com.apple.security.cryptexd",
+        "mach_services": 2,
+        "trigger_keys": [
+          "KeepAlive"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.security.syspolicy.plist",
+        "label": "com.apple.security.syspolicy",
+        "mach_services": 4,
+        "preserve_label": true,
+        "safari_declarations": [
+          "com.apple.security.syspolicy"
+        ],
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.storage.spinandd.plist",
+        "label": "com.apple.storage.spinandd",
+        "mach_services": 1,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.storagekitd.plist",
+        "label": "com.apple.storagekitd",
+        "mach_services": 2,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.tccd.system.plist",
+        "label": "com.apple.tccd.system",
+        "mach_services": 1,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.timezoneupdates.tzd.plist",
+        "label": "com.apple.timezoneupdates.tzd",
+        "mach_services": 3,
+        "trigger_keys": [
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.tracd.plist",
+        "label": "com.apple.tracd",
+        "mach_services": 1,
+        "trigger_keys": [
+          "KeepAlive",
+          "LaunchEvents"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.xpc.smd.plist",
+        "label": "com.apple.xpc.smd",
+        "mach_services": 1,
+        "preserve_label": true,
+        "trigger_keys": [
+          "LaunchEvents"
+        ]
+      }
+    ],
+    "hsm_unavailable_upstream_passive": [
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.BTServerAgent.le.plist",
+        "label": "com.apple.BTServer.le.agent",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.CallHistorySyncHelper.plist",
+        "label": "com.apple.CallHistorySyncHelper",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.MTLAssetUpgraderD.plist",
+        "label": "com.apple.MTLAssetUpgraderD",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.RapportUIAgent.plist",
+        "label": "com.apple.RapportUIAgent",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.accessibility.heard.plist",
+        "label": "com.apple.accessibility.heard",
+        "mach_services": 4
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.amp.mediasharingd.plist",
+        "label": "com.apple.amp.mediasharingd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.amsondevicestoraged.plist",
+        "label": "com.apple.amsondevicestoraged",
+        "mach_services": 3
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.apfsuseragent.plist",
+        "label": "com.apple.apfsuseragent",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.appplaceholdersyncd.plist",
+        "label": "com.apple.appplaceholdersyncd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.assessmentagent.plist",
+        "label": "com.apple.assessmentagent",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.assistant_service.plist",
+        "label": "com.apple.assistant_service",
+        "mach_services": 5
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.cloudpaird.plist",
+        "label": "com.apple.BTServer.cloudpairing",
+        "mach_services": 13
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.cmfsyncagent.plist",
+        "label": "com.apple.cmfsyncagent",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.contacts.donation-agent.plist",
+        "label": "com.apple.contacts.donation-agent",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.corespeechd.plist",
+        "label": "com.apple.corespeechd",
+        "mach_services": 15
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.duetexpertd.plist",
+        "label": "com.apple.duetexpertd",
+        "mach_services": 28
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.generativeexperiencesd.plist",
+        "label": "com.apple.generativeexperiencesd",
+        "mach_services": 15,
+        "safari_declarations": [
+          "com.apple.generativeexperiences.availabilityService",
+          "com.apple.generativeexperiences.summarization"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.icdd.plist",
+        "label": "com.apple.icdd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.inputanalyticsd.plist",
+        "label": "com.apple.inputanalyticsd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.intelligencecontextd.plist",
+        "label": "com.apple.intelligencecontextd",
+        "mach_services": 6
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.intelligencetasksd.plist",
+        "label": "com.apple.intelligencetasksd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.liveactivitiesd.plist",
+        "label": "com.apple.liveactivitiesd",
+        "mach_services": 4
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.mdmclient.agent.plist",
+        "label": "com.apple.mdmclient.agent",
+        "mach_services": 5
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.metadata.mdbulkimport.plist",
+        "label": "com.apple.metadata.mdbulkimport",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.milod.plist",
+        "label": "com.apple.milod",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.mobilerepaird.plist",
+        "label": "com.apple.mobilerepaird",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.parsec-fbf.plist",
+        "label": "com.apple.parsec-fbf",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.ptpcamerad.plist",
+        "label": "com.apple.ptpcamerad",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.replicatord.plist",
+        "label": "com.apple.replicatord",
+        "mach_services": 3
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.screensharing.MessagesAgent.plist",
+        "label": "com.apple.screensharing.MessagesAgent",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.screensharing.agent.plist",
+        "label": "com.apple.screensharing.agent",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.screensharing.menuextra.plist",
+        "label": "com.apple.screensharing.menuextra",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.sidecar-relay.plist",
+        "label": "com.apple.sidecar-relay",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.speechmaintenanced.plist",
+        "label": "com.apple.speechmaintenanced",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.triald.plist",
+        "label": "com.apple.triald",
+        "mach_services": 6,
+        "safari_declarations": [
+          "com.apple.trial.status"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.universalaccesscontrol.plist",
+        "label": "com.apple.universalaccesscontrol",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.universalaccessd.plist",
+        "label": "com.apple.universalaccessd",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.AssetCache.builtin.plist",
+        "label": "com.apple.AssetCache.builtin",
+        "mach_services": 3
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.AssetCacheLocatorService.plist",
+        "label": "com.apple.AssetCacheLocatorService",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.AssetCacheManagerService.plist",
+        "label": "com.apple.AssetCacheManagerService",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.AssetCacheTetheratorService.plist",
+        "label": "com.apple.AssetCacheTetheratorService",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.InstallerProgress.plist",
+        "label": "com.apple.InstallerProgress",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.accessoryaccessd.plist",
+        "label": "com.apple.accessoryaccessd",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.accessoryupdaterd.plist",
+        "label": "com.apple.accessoryupdaterd",
+        "mach_services": 7
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.alf.agent.plist",
+        "label": "com.apple.alf",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.aned.plist",
+        "label": "com.apple.aned",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.aneuserd.plist",
+        "label": "com.apple.aneuserd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.appleh13camerad.plist",
+        "label": "com.apple.appleh13camerad",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.appleh16camerad.plist",
+        "label": "com.apple.appleh16camerad",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.aslmanager.plist",
+        "label": "com.apple.aslmanager",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.automountd.plist",
+        "label": "com.apple.automountd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.backupd-helper.plist",
+        "label": "com.apple.backupd-helper",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.bootinstalld.plist",
+        "label": "com.apple.bootinstalld",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.cameracaptured.plist",
+        "label": "com.apple.cameracaptured",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.cloudtelemetryd.plist",
+        "label": "com.apple.cloudtelemetryd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.corespeechd.system.plist",
+        "label": "com.apple.corespeechd_system",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.deviceconfigurationd.plist",
+        "label": "com.apple.deviceconfigurationd",
+        "mach_services": 9
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.devicemanagementclient.managedappsd.plist",
+        "label": "com.apple.devicemanagementclient.managedappsd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.devicemanagementclient.managedeventsd.plist",
+        "label": "com.apple.devicemanagementclient.managedeventsd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.diagnosticextensions.osx.spotlight.helper.plist",
+        "label": "com.apple.diagnosticextensions.osx.spotlight.helper",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.findmy.findmybeaconingd.plist",
+        "label": "com.apple.findmy.findmybeaconingd",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.findmymacmessenger.plist",
+        "label": "com.apple.findmymacmessenger",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.icloud.findmydeviced.plist",
+        "label": "com.apple.icloud.findmydeviced",
+        "mach_services": 5
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.icloud.searchpartyd.plist",
+        "label": "com.apple.icloud.searchpartyd",
+        "mach_services": 21
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.iomfb_bics_daemon.plist",
+        "label": "com.apple.iomfb_bics_daemon",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.managedappdistributiond.plist",
+        "label": "com.apple.managedappdistributiond",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.mediaremoted.plist",
+        "label": "com.apple.mediaremoted",
+        "mach_services": 4
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.mobile.softwareupdated.plist",
+        "label": "com.apple.mobile.softwareupdated",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.modelcatalogd.plist",
+        "label": "com.apple.modelcatalogd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.modelmanagerd.plist",
+        "label": "com.apple.modelmanagerd",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.nearbyd.plist",
+        "label": "com.apple.nearbyd",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.nfcd.plist",
+        "label": "com.apple.nfcd",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.revisiond.plist",
+        "label": "com.apple.revisiond",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.screensharing.plist",
+        "label": "com.apple.screensharing",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.seld.plist",
+        "label": "com.apple.seld",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.softwareupdated.plist",
+        "label": "com.apple.softwareupdated",
+        "mach_services": 3,
+        "safari_declarations": [
+          "com.apple.softwareupdated",
+          "com.apple.softwareupdated.OSUpdate"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.suhelperd.plist",
+        "label": "com.apple.suhelperd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.triald.system.plist",
+        "label": "com.apple.triald.system",
+        "mach_services": 7
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.uarpassetmanagerd.plist",
+        "label": "com.apple.uarpassetmanagerd",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.uarpd.plist",
+        "label": "com.apple.uarpd",
+        "mach_services": 3
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.wallpaper.export.plist",
+        "label": "com.apple.wallpaper.export",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.warmd.plist",
+        "label": "com.apple.warmd",
+        "mach_services": 1
+      }
+    ],
+    "hsm_available_upstream_pruned": [
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.AppSSOAgent.plist",
+        "label": "com.apple.AppSSOAgent",
+        "mach_services": 6,
+        "safari_declarations": [
+          "com.apple.AppSSO.service-xpc"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.AskPermissionUI.plist",
+        "label": "com.apple.AskPermissionUI",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.CryptoTokenKit.ahp.agent.plist",
+        "label": "com.apple.CryptoTokenKit.ahp.agent",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.GameController.gamecontrolleragentd.plist",
+        "label": "com.apple.GameController.gamecontrolleragentd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.ScreenTimeAgent.plist",
+        "label": "com.apple.ScreenTimeAgent",
+        "mach_services": 22
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.ScreenTimeSettingsAgent.plist",
+        "label": "com.apple.ScreenTimeSettingsAgent",
+        "mach_services": 6,
+        "safari_declarations": [
+          "com.apple.ScreenTimeSettingsAgent.private"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.SecureBackupDaemon.plist",
+        "label": "com.apple.SecureBackupDaemon",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.SoftwareUpdateNotificationManager.plist",
+        "label": "com.apple.SoftwareUpdateNotificationManager",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.StatusKitAgent.plist",
+        "label": "com.apple.StatusKitAgent",
+        "mach_services": 8
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.UsageTrackingAgent.plist",
+        "label": "com.apple.UsageTrackingAgent",
+        "mach_services": 4,
+        "safari_declarations": [
+          "com.apple.UsageTrackingAgent",
+          "com.apple.UsageTrackingAgent.private"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.amsaccountsd.plist",
+        "label": "com.apple.amsaccountsd",
+        "mach_services": 6
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.amsengagementd.plist",
+        "label": "com.apple.amsengagementd",
+        "mach_services": 5
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.ap.promotedcontentd.plist",
+        "label": "com.apple.ap.promotedcontentd",
+        "mach_services": 8
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.appleaccountd.plist",
+        "label": "com.apple.appleaccountd",
+        "mach_services": 11,
+        "safari_declarations": [
+          "com.apple.aa.identity.xpc"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.askpermissiond.plist",
+        "label": "com.apple.askpermissiond",
+        "mach_services": 3
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.bird.plist",
+        "label": "com.apple.bird",
+        "mach_services": 4
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.callintelligenced.plist",
+        "label": "com.apple.callintelligenced",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.campo.plist",
+        "label": "com.apple.campo",
+        "mach_services": 1,
+        "safari_declarations": [
+          "com.apple.campo"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.cloudd.plist",
+        "label": "com.apple.cloudd",
+        "mach_services": 3
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.commerce.plist",
+        "label": "com.apple.commerce",
+        "mach_services": 1,
+        "safari_declarations": [
+          "com.apple.commerce"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.coreservices.UASharedPasteboardProgressUI.plist",
+        "label": "com.apple.coreservices.UASharedPasteboardProgressUI",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.coreservices.useractivityd.plist",
+        "label": "com.apple.coreservices.useractivityd",
+        "mach_services": 7,
+        "safari_declarations": [
+          "com.apple.coreservices.lsbestappsuggestionmanager.xpc"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.corespotlightd.plist",
+        "label": "com.apple.corespotlightd",
+        "mach_services": 5,
+        "safari_declarations": [
+          "com.apple.spotlight.SearchAgent"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.corespotlightservice.plist",
+        "label": "com.apple.corespotlightservice",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.ctkd.plist",
+        "label": "com.apple.ctkd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.dmd.agent.plist",
+        "label": "com.apple.dmd",
+        "mach_services": 3,
+        "safari_declarations": [
+          "com.apple.dmd.policy"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.findmymacmessenger.plist",
+        "label": "com.apple.findmymacmessenger",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.icloud.findmydeviced.findmydevice-user-agent.plist",
+        "label": "com.apple.icloud.findmydeviced.findmydevice-user-agent",
+        "mach_services": 5
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.icloud.searchpartyuseragent.plist",
+        "label": "com.apple.icloud.searchpartyuseragent",
+        "mach_services": 14
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.identityservicesd.plist",
+        "label": "com.apple.identityservicesd",
+        "mach_services": 10,
+        "preserve_label": true
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.imagent.plist",
+        "label": "com.apple.imagent",
+        "mach_services": 9,
+        "safari_declarations": [
+          "com.apple.imagent.desktop.auth"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.managedcorespotlightd.plist",
+        "label": "com.apple.managedcorespotlightd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.mediaanalysisd.plist",
+        "label": "com.apple.mediaanalysisd",
+        "mach_services": 10
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.remindd.plist",
+        "label": "com.apple.remindd",
+        "mach_services": 7
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.siriappintentsd.plist",
+        "label": "com.apple.siriappintentsd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.spindump_agent.plist",
+        "label": "com.apple.spindump_agent",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.spotlightknowledged.importer.plist",
+        "label": "com.apple.spotlightknowledged.importer",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.spotlightknowledged.updater.plist",
+        "label": "com.apple.spotlightknowledged.updater",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.symptomsd-diag.plist",
+        "label": "com.apple.symptomsd-diag.agent",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.synapse.contentlinkingd.plist",
+        "label": "com.apple.synapse.contentlinkingd",
+        "mach_services": 6,
+        "safari_declarations": [
+          "com.apple.synapse.link-context-service"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.syncdefaultsd.plist",
+        "label": "com.apple.syncdefaultsd",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchAgents/com.apple.transparencyd.plist",
+        "label": "com.apple.transparencyd",
+        "mach_services": 7
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.AirPlayXPCHelper.plist",
+        "label": "com.apple.AirPlayXPCHelper",
+        "mach_services": 14
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.AppSSOAgent.login.plist",
+        "label": "com.apple.AppSSOAgent.login",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.AppSSODaemon.plist",
+        "label": "com.apple.AppSSODaemon",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.CryptoTokenKit.ahp.plist",
+        "label": "com.apple.CryptoTokenKit.ahp",
+        "mach_services": 3
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.GameController.gamecontrollerd.plist",
+        "label": "com.apple.GameController.gamecontrollerd",
+        "mach_services": 7
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.SubmitDiagInfo.plist",
+        "label": "com.apple.SubmitDiagInfo",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.bluetoothd.plist",
+        "label": "com.apple.bluetoothd",
+        "mach_services": 15
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.cloudd.plist",
+        "label": "com.apple.cloudd",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.cmio.VDCAssistant.plist",
+        "label": "com.apple.cmio.VDCAssistant",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.cmio.iOSScreenCaptureAssistant.plist",
+        "label": "com.apple.cmio.iOSScreenCaptureAssistant",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.colorsyncd.plist",
+        "label": "com.apple.colorsyncd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.ctkd.plist",
+        "label": "com.apple.ctkd",
+        "mach_services": 3
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.fairplayd.plist",
+        "label": "com.apple.fairplayd",
+        "mach_services": 6
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.fairplaydeviceidentityd.plist",
+        "label": "com.apple.fairplaydeviceidentityd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.gamepolicyd.plist",
+        "label": "com.apple.gamepolicyd",
+        "mach_services": 5
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.metadata.mds.index.plist",
+        "label": "com.apple.metadata.mds.index",
+        "mach_services": 2
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.metadata.mds.plist",
+        "label": "com.apple.metadata.mds",
+        "mach_services": 4
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.metadata.mds.scan.plist",
+        "label": "com.apple.metadata.mds.scan",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.metadata.mds.spindump.plist",
+        "label": "com.apple.metadata.mds.spindump",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.mobileassetd.plist",
+        "label": "com.apple.mobileassetd",
+        "mach_services": 6,
+        "safari_declarations": [
+          "com.apple.mobileasset.autoasset",
+          "com.apple.mobileassetd.v2"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.osanalytics.osanalyticshelper.plist",
+        "label": "com.apple.osanalytics.osanalyticshelper",
+        "mach_services": 3
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.peakpowermanagerd.plist",
+        "label": "com.apple.peakpowermanagerd",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.spindump.plist",
+        "label": "com.apple.spindump",
+        "mach_services": 3,
+        "safari_declarations": [
+          "com.apple.libquitd"
+        ]
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.timed.plist",
+        "label": "com.apple.timed",
+        "mach_services": 1
+      },
+      {
+        "path": "/System/Library/LaunchDaemons/com.apple.watchdogd.plist",
+        "label": "com.apple.watchdogd",
+        "mach_services": 2
+      }
+    ]
+  }
+}

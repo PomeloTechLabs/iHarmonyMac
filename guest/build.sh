@@ -31,7 +31,7 @@ clang -target arm64-apple-macos11 -Oz -ffreestanding -fno-stack-protector \
 flags=(--target=arm64e-apple-macos15 -isysroot "$sdk" -O2 -fobjc-arc -Wall -Wextra -fuse-ld=lld --ld-path="$linker")
 clang "${flags[@]}" -DMINE_BUNDLE_FILES "$dir/bundle_probe.m" \
   -framework Foundation -framework CoreServices -o "$out/mine-tlv/bundlefiles"
-clang "${flags[@]}" "$dir/desktop_network.m" -framework Foundation -framework SystemConfiguration \
+clang "${flags[@]}" -fblocks "$dir/desktop_network.m" -framework Foundation -framework SystemConfiguration \
   -framework CoreFoundation -framework Network -o "$out/mine-tlv/mine-desktop-network"
 for check in check_icon_rep check_dock_window; do
   clang -std=c11 -Wall -Wextra -Werror "$dir/$check.c" -o "$work/$check"

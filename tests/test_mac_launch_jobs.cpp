@@ -88,6 +88,9 @@ int main() {
           };
           assert(!omitted("com.apple.CoreLocationAgent.plist"));
           assert(!omitted("com.apple.Maps.mapssyncd.plist"));
+          assert(!omitted("com.apple.replayd.plist"));
+          assert(omitted("com.apple.screensharing.agent.plist"));
+          assert(omitted("com.apple.screensharing.plist", true));
           assert(!omitted("com.apple.locationd.plist", true));
           assert(!omitted("com.apple.CoreAuthentication.agent.plist"));
           assert(!omitted("com.apple.CoreAuthentication.daemon.plist", true));
@@ -114,6 +117,61 @@ int main() {
         assert(extended("com.apple.sharingd.plist", false));
         assert(extended("com.apple.cameracaptured.plist", true));
         assert(extended("com.apple.wallpaper.plist", false) == (local && backdrop));
+      }
+      // Compact 12 GB profile trims non-essential background services while
+      // preserving core desktop, Safari, Wi-Fi, Audio, and Apple Account jobs.
+      auto compact = [=](std::string_view file, bool daemon = false) {
+        return omit_desktop_job(file, daemon, local, backdrop, false, false, true, true);
+      };
+      for (std::string_view file : {"com.apple.spindump.plist", "com.apple.SubmitDiagInfo.plist",
+                        "com.apple.locationd.plist", "com.apple.mobileassetd.plist",
+                        "com.apple.appstored.plist", "com.apple.installcoordinationd.plist",
+                        "com.apple.wifip2pd.plist", "com.apple.countryd.plist",
+                        "com.apple.eligibilityd.plist", "com.apple.GameController.gamecontrollerd.plist",
+                        "com.apple.gamepolicyd.plist", "com.apple.GSSCred.plist",
+                        "com.apple.systemstatusd.plist", "com.apple.xpc.otherbsd.plist",
+                        "com.apple.contextstored.plist", "com.apple.watchdogd.plist",
+                        "com.apple.endpointsecurity.endpointsecurityd.plist",
+                        "com.apple.cryptexd.plist", "com.apple.security.cryptexd.plist",
+                        "com.apple.metadata.mds.plist", "com.apple.perfpowermetricd.plist",
+                        "com.apple.ctkd.plist", "com.apple.CryptoTokenKit.ahp.plist",
+                        "com.apple.adid.plist", "com.apple.AppSSODaemon.plist"}) {
+        const bool always_omitted = file == "com.apple.contextstored.plist";
+        assert(compact(file, true) == (local || always_omitted));
+      }
+      for (std::string_view file : {"com.apple.spindump_agent.plist", "com.apple.ScreenTimeAgent.plist",
+                        "com.apple.photolibraryd.plist", "com.apple.corespotlightd.plist",
+                        "com.apple.spotlightknowledged.plist", "com.apple.textunderstandingd.plist",
+                        "com.apple.bluetoothuserd.plist", "com.apple.GameController.gamecontrolleragentd.plist",
+                        "com.apple.remindd.plist", "com.apple.donotdisturbd.plist",
+                        "com.apple.usernotificationsd.plist", "com.apple.syncdefaultsd.plist",
+                        "com.apple.bird.plist", "com.apple.linkd.plist",
+                        "com.apple.assistantd.plist", "com.apple.intelligenceplatformd.plist",
+                        "com.apple.xpc.otherbsd.plist", "com.apple.diagnostics_agent.plist",
+                        "com.apple.SoftwareUpdateNotificationManager.plist",
+                        "com.apple.familycircled.plist", "com.apple.askpermissiond.plist",
+                        "com.apple.CoreLocationAgent.plist", "com.apple.helpd.plist"}) {
+        const bool always_omitted = file == "com.apple.remindd.plist" ||
+                                    file == "com.apple.assistantd.plist" ||
+                                    file == "com.apple.intelligenceplatformd.plist";
+        assert(compact(file, false) == (local || always_omitted));
+      }
+      for (auto file : {"com.apple.WindowServer.plist", "com.apple.loginwindow.plist",
+                        "com.apple.airportd.plist", "com.apple.mDNSResponder.plist",
+                        "com.apple.biometrickitd.plist", "com.apple.akd.plist",
+                        "com.apple.cloudd.plist", "com.apple.AirPlayXPCHelper.plist",
+                        "com.apple.diskarbitrationd.plist", "com.apple.storagekitd.plist"}) {
+        assert(!compact(file, true));
+      }
+      for (auto file : {"com.apple.Finder.plist", "com.apple.dock.plist",
+                        "com.apple.FileProvider.plist", "com.apple.AppSSOAgent.plist",
+                        "com.apple.accountsd.plist", "com.apple.akd.plist",
+                        "com.apple.appleaccountd.plist", "com.apple.appleidsetupd.plist",
+                        "com.apple.cloudd.plist", "com.apple.identityservicesd.plist",
+                        "com.apple.dmd.agent.plist", "com.apple.swcd.plist",
+                        "com.apple.webprivacyd.plist", "com.apple.Safari.SafeBrowsing.Service.plist",
+                        "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent.plist"}) {
+        assert(!compact(file, false));
       }
     }
   }

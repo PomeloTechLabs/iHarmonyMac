@@ -13,8 +13,13 @@ namespace idroid::pane_dependency {
 // original endpoints, credentials and launch conditions. No synthetic replies.
 inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
                              bool static_backdrop = false, bool apple_push = false,
-                             bool extended = false, bool demand_ready = false) {
+                             bool extended = false, bool demand_ready = false,
+                             bool compact_12g = false) {
   if (file.size() <= 16 || !file.starts_with("com.apple.") || !file.ends_with(".plist")) return false;
+  if (local && compact_12g && omit_compact_12g_job(file, daemon)) return true;
+  // The verified projection is the sole source for these providers, including
+  // their fallback visibility. Never maintain a second copy in the omit lists.
+  if (launch_demand::provider(file, daemon)) return !(local && demand_ready);
   // Opt in to four jobs with startup or restart conditions on 26B131.
   // Keep APNs and remote sharing independent of these local clients.
   if (extended && (daemon ? (file == "com.apple.dasd-OSX.plist" ||
@@ -22,8 +27,6 @@ inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
                              file == "com.apple.mediaremoted.plist")
                           : file == "com.apple.notificationcenterui.plist")) return false;
   if (local) {
-    // Unhide only with matching on-demand snapshots for both launchd views.
-    if (demand_ready && launch_demand::provider(file, daemon)) return false;
     // Keep the stock identity agent available independently of apsd.
     // Its per-process mds cache reference is handled in mac_cache_dir.h.
     if ((daemon && firmware_updater(file)) || omit_container_idle_job(file, daemon)) return true;
@@ -47,12 +50,14 @@ inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
     "suggestd", "triald", "replicatord", "Siri.agent",
     "amp.mediasharingd", "appplaceholdersyncd",
     "contacts.donation-agent", "corespeechd", "appleseed.seedusaged", "icdd", "mobiletimerd",
-    "AMPDeviceDiscoveryAgent", "replayd",
+    // replayd is the stock ScreenCaptureKit service. It waits for a Mach
+    // request on 26B131 and remains subject to the guest's TCC decisions.
+    "AMPDeviceDiscoveryAgent",
     "liveactivitiesd", "milod", "inputanalyticsd", "duetexpertd",
     "notificationcenterui",
-    "assistantd", "assistant_cdmd", "assistant_service", "speechmaintenanced",
+    "assistant_cdmd", "assistant_service", "speechmaintenanced",
     "siriknowledged", "siriinferenced", "sirittsd", "SiriTTSTrainingAgent",
-    "intelligencecontextd", "intelligenceflowd", "intelligenceplatformd",
+    "intelligencecontextd", "intelligenceflowd",
     "intelligencetasksd", "generativeexperiencesd", "visualintelligenced",
     "parsecd", "parsec-fbf", "analyticsagent", "itunescloudd", "amsondevicestoraged",
     "MTLAssetUpgraderD", "remindd",
@@ -73,7 +78,7 @@ inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
     "cmio.videodriverkithostextension", "cmio.uvcassistantextension", "cameracaptured",
     "appleh13camerad", "modelmanagerd", "nfcd", "uarpd", "uarpassetmanagerd",
     "accessoryupdaterd", "wallpaper.export", "modelcatalogd",
-    "triald.system", "contextstored", "biomed", "ospredictiond", "coreduetd",
+    "triald.system", "biomed", "ospredictiond", "coreduetd",
     "postfix.master", "postfix.newaliases", "nfsconf", "nfsd", "screensharing",
     "backupd", "backupd-helper", "corecaptured",
     "PerfPowerServices", "PerfPowerServicesExtended", "powerexperienced",
@@ -123,3 +128,36 @@ inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
          std::binary_search(agents.begin(), agents.end(), name);
 }
 }  // namespace idroid::pane_dependency
+
+namespace idroid::system_jobs {
+// Select once at boot, before PID 1. Directory reads and the verified cache
+// must stay on that same decision even if the launcher later changes flags.
+struct LaunchProfile {
+  bool desktop{}, local{}, backdrop{}, push{}, extended{}, demand{}, compact_12g{};
+#if defined(MINE_UPDATE_LOOKUP_TRIAL)
+  bool update_lookup{};
+#endif
+  template<class Present, class Prepare>
+  static LaunchProfile prepare(Present present, Prepare stage) {
+    LaunchProfile p{};
+    if (!present("MINE_TEST_VIRTUAL_DISPLAY")) return p;
+    p.desktop = true;
+    p.local = present("MINE_TEST_LOCAL_SERVICES");
+    p.backdrop = p.local && present("MINE_TEST_STATIC_BACKDROP");
+    p.push = present("MINE_MAC_APPLE_PUSH");
+    p.extended = present("MINE_MAC_APP_SERVICES");
+    p.demand = p.local && stage();
+    p.compact_12g = p.local && present("MINE_TEST_COMPACT_12G");
+    return p;
+  }
+  bool omit(std::string_view file, bool daemon) const {
+#if defined(MINE_UPDATE_LOOKUP_TRIAL)
+    if (desktop && local && demand && update_lookup && daemon &&
+        file == "com.apple.softwareupdated.plist") return false;
+#endif
+    return desktop && pane_dependency::omit_desktop_job(file, daemon, local, backdrop,
+                                                        push, extended, demand, compact_12g);
+  }
+};
+const LaunchProfile& launch_profile();
+}  // namespace idroid::system_jobs

@@ -11,7 +11,7 @@
 
 namespace idroid::mig {
 
-enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kAuditSession, kTaskIdentityToken, kTaskNameOnly, kTaskStats, kIoInterest };
+enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kAuditSession, kTaskIdentityToken, kTaskNameOnly, kTaskStats, kIoInterest, kEventlink, kProcessorSet };
 
 // Identifies a port name as a kernel object of this process (0: not one).
 Kobj kobject(uint32_t name);
@@ -25,10 +25,12 @@ struct Request {
   const uint8_t* data = nullptr;
   uint32_t nports = 0;
   uint32_t ports[8] = {};
+  // VM requests and thread policy arrays, excluding the message header.
+  uint8_t vm_body[80] = {};
 };
 
 // Locates the inline data and the port descriptors of a request.
-void parse(Request& rq);
+bool parse(Request& rq);
 
 // A reply other modules describe: simple (ret + payload) when ret != 0 or there are no
 // descriptors; otherwise complex (port descriptors, then an OOL descriptor, then NDR +
@@ -54,9 +56,10 @@ struct ReplySpec {
   void inband(const void* p, uint32_t n) { u32(n); append(p, n); pad(); }
 };
 
+class ReadBuffer;
 // Builds the reply for a kernel-object request into out (capacity cap). Returns
 // the MACH_MSG return code for the receive side (0 on success) and the reply size.
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
-               uint32_t* out_size, uint64_t& interest);
+               uint32_t* out_size, uint64_t& interest, ReadBuffer& storage);
 
 }  // namespace idroid::mig

@@ -106,6 +106,51 @@ function sampleDevices(netId: number, unit: number): number[] {
         result.push(Number.isInteger(info.rssi) && info.rssi >= -126 && info.rssi < 0 ? info.rssi : 0);
         result.push(Number.isInteger(info.frequency) && info.frequency >= 2400 && info.frequency <= 7125 ?
           info.frequency : 0);
+        const speed = Number.isInteger(info.linkSpeed) && info.linkSpeed > 0 && info.linkSpeed <= 10000 ?
+          info.linkSpeed : 0;
+        result.push(speed);
+        let security = 0;
+        const bssidBytes: number[] = [0, 0, 0, 0, 0, 0];
+        if (typeof info.bssid === 'string' && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(info.bssid)) {
+          const parts = info.bssid.split(':');
+          let any = false;
+          for (let i = 0; i < 6; i++) {
+            const v = parseInt(parts[i], 16);
+            bssidBytes[i] = v;
+            if (v !== 0) { any = true; }
+          }
+          if (!any || (bssidBytes[0] & 1) !== 0) {
+            for (let i = 0; i < 6; i++) { bssidBytes[i] = 0; }
+          }
+        }
+        try {
+          if (typeof wifiManager.getScanInfoList === 'function') {
+            const scans = wifiManager.getScanInfoList();
+            const wantBssid = typeof info.bssid === 'string' ? info.bssid.toLowerCase() : '';
+            let matched = wantBssid.length === 17 ?
+              scans.find((item: wifiManager.WifiScanInfo) =>
+                typeof item.bssid === 'string' && item.bssid.toLowerCase() === wantBssid) : undefined;
+            if (!matched && info.ssid) {
+              const sameSsid = scans.filter((item: wifiManager.WifiScanInfo) => item.ssid === info.ssid);
+              if (sameSsid.length === 1) { matched = sameSsid[0]; }
+            }
+            if (matched) {
+              const secType: number = matched.securityType as number;
+              switch (secType) {
+                case 1: security = 1; break; // OPEN
+                case 2: security = 2; break; // WEP
+                case 3: security = 3; break; // PSK (WPA/WPA2)
+                case 4:
+                case 8: security = 5; break; // EAP / EAP_SUITE_B
+                case 5:
+                case 10: security = 4; break; // SAE / PSK_SAE (WPA3)
+                default: break;
+              }
+            }
+          }
+        } catch (_) {}
+        result.push(security);
+        for (let i = 0; i < 6; i++) { result.push(bssidBytes[i]); }
         const name = info.ssid;
         if (name && name.length <= 32 && name.trim().length &&
           !/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ufffd]/.test(name) &&
@@ -131,9 +176,7 @@ export class MacHostDevices {
   private static lastStatus: number[] = [];
 
   static setWifiSharing(enabled: boolean): void {
-    const ready = (AppStorage.get<number>('macHostWifiNetId') ?? 0) > 0 &&
-      AppStorage.get<number>('macHostBearer') === 1 && (AppStorage.get<number>('macHostWifiUnit') ?? 0) > 0;
-    AppStorage.setOrCreate('macShareWifiName', enabled && ready);
+    AppStorage.setOrCreate('macShareWifiName', enabled);
     MacHostDevices.clearLinkDetails(true);
     void MacHostDevices.refresh(true);
   }
@@ -169,7 +212,6 @@ export class MacHostDevices {
       ++MacHostDevices.revision;
       MacHostDevices.started = -1;
       MacHostDevices.nextCheck = 0;
-      AppStorage.setOrCreate('macShareWifiName', false);
       MacHostDevices.publish([-1, 0, -1, -1, 0], 0, 0);
     }
     if (MacHostDevices.outstanding >= 2 || (!force && now < MacHostDevices.nextCheck &&
@@ -179,7 +221,7 @@ export class MacHostDevices {
     const revision = ++MacHostDevices.revision;
     MacHostDevices.started = now;
     ++MacHostDevices.outstanding;
-    const share = netId > 0 && bearer === 1 && unit > 0 && AppStorage.get<boolean>('macShareWifiName') === true;
+    const share = netId > 0 && bearer === 1 && unit > 0 && AppStorage.get<boolean>('macShareWifiName') !== false;
     let data: number[] = [-1, 0, -1, -1, 0];
     try {
       data = await taskpool.execute(sampleDevices, share ? netId : 0, unit) as number[];
@@ -195,13 +237,11 @@ export class MacHostDevices {
         (AppStorage.get<number>('macHostLinkEpoch') ?? 0) !== epoch ||
         Date.now() < now || Date.now() - now >= 10000) {
       if (share) {
-        AppStorage.setOrCreate('macShareWifiName', false);
         MacHostDevices.clearLinkDetails();
       }
       MacHostDevices.nextCheck = 0;
       return;
     }
-    if (share && data.length < 8) { AppStorage.setOrCreate('macShareWifiName', false); }
     MacHostDevices.nextCheck = Date.now() + 5000;
     MacHostDevices.lastBearer = bearer;
     MacHostDevices.lastUnit = unit;
@@ -215,13 +255,22 @@ export class MacHostDevices {
     // Only the host UI needs the specific type of the remaining outputs.
     const sink = Math.min(data[4], 7);
     MacHostDevices.lastStatus = [data[0], data[1], data[2], data[3], bearer, sink, unit];
-    if (share && AppStorage.get<boolean>('macShareWifiName') === true &&
-        data.length >= 8 && data[2] === 1 && bearer === 1 && unit > 0) {
+    if (share && AppStorage.get<boolean>('macShareWifiName') !== false &&
+        data.length >= 16 && data[2] === 1 && bearer === 1 && unit > 0) {
       let name = '';
-      if (data.length <= 40) {
-        for (let i = 8; i < data.length; i++) { name += String.fromCharCode(data[i]); }
+      if (data.length <= 48) {
+        for (let i = 16; i < data.length; i++) { name += String.fromCharCode(data[i]); }
       }
-      reportHostDevices(data[0], data[1], data[2], data[3], bearer, sink, unit, data[6], data[7], name);
+      let hasBssid = false;
+      const hexParts: string[] = [];
+      for (let i = 10; i < 16; i++) {
+        const b = data[i] & 0xff;
+        if (b !== 0) { hasBssid = true; }
+        hexParts.push(b.toString(16).padStart(2, '0'));
+      }
+      const bssid = hasBssid ? hexParts.join(':') : '';
+      reportHostDevices(data[0], data[1], data[2], data[3], bearer, sink, unit, data[6], data[7],
+        name, data[8], data[9], bssid);
     } else {
       reportHostDevices(data[0], data[1], data[2], data[3], bearer, sink, unit);
     }

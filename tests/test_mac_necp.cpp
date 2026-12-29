@@ -98,6 +98,64 @@ static void test_interface_copy() {
   for (size_t i = sizeof prefix; i < sizeof data; ++i) assert(data[i] == 0);
 }
 
+static void test_destinations(PathClients& state) {
+  const Link wifi{"wlan0", 13, 3, 1420};
+  uint8_t key[16]{}, data[128]{};
+  size_t length = 0;
+  auto call = [&](int op, size_t n) {
+    return state.action(op, key, sizeof key, data, n, length,
+        [](void* to, const void* from, size_t count) { memcpy(to, from, count); return true; },
+        [](uint8_t* bytes, size_t count) { memset(bytes, 17, count); return true; });
+  };
+  auto check = [&](const uint8_t* params, size_t size, bool local, bool listener = false) {
+    memcpy(data, params, size);
+    assert(!call(1, size));
+    for (int step : {0,1,2,3}) {
+      const bool up = step == 1 || step == 2;
+      const bool internet = step == 1;
+      state.refresh(up ? wifi : Link{}, up ? 42 : 0, internet ? PathInfo{9,true} : PathInfo{});
+      assert(!call(4, sizeof data) && data[0] == 7 && !memcmp(key, data + 14, 16));
+      const auto flags = read32(data+5);
+      if (local) {
+        assert(flags == 0x23 && length == 61);
+        assert(data[39] == 5 && read32(data+44) == 1);
+        assert(data[48] == 8 && read32(data+53) == 1 && read32(data+57) == 1);
+      } else if (up) {
+        assert(flags == (internet ? 0x100024u : 0x24u) && read32(data+44) == 13);
+        assert(length == (internet ? 95 : 70) && read32(data+53) == 1420);
+        if (internet) assert(data[57] == 6 && read32(data+62) == 9);
+      } else assert(flags == (listener ? 0x20u : 0u) && length == 39);
+    }
+    assert(!call(3, sizeof data) && length == size && !memcmp(params, data, size));
+    assert(!call(2, 0) && !state.count && !state.unread);
+  };
+  uint8_t address[34] = {13,29,0,0,0,0,16,2,0,80,127,1,2,3};
+  check(address,sizeof address,true);
+  address[0]=12;
+  check(address,sizeof address,true);
+  address[10]=10;
+  check(address,sizeof address,false);
+  address[0]=13;
+  memset(address+10,0,24);
+  check(address,sizeof address,false);
+  address[6]=28; address[7]=30; address[29]=1;
+  check(address,sizeof address,true);
+  address[24]=address[25]=255; address[26]=127;
+  check(address,sizeof address,true);
+  address[26]=192;
+  check(address,sizeof address,false);
+  uint8_t options[] = {250,4,0,0,0,8,0,0,0,9,4,0,0,0,'l','o','0',0};
+  check(options,9,false,true);
+  check(options+9,9,true);
+  check(options,sizeof options,true,true);
+  options[17]='x';
+  check(options,sizeof options,false,true);
+  options[10]=255;
+  check(options,sizeof options,false);
+  for (size_t i=1;i<sizeof address;++i) check(address,i,false);
+  puts("PASS NECP loopback, local listeners, external routes, link loss, stale DNS and truncated TLVs");
+}
+
 int main() {
   test_inheritance();
   test_interface_copy();
@@ -105,6 +163,7 @@ int main() {
                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   assert(mem != MAP_FAILED);
   auto& state = *new (mem) PathClients;
+  test_destinations(state);
   const int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
   assert(fd >= 0);
   auto ready = [&](int ms = 0) {
@@ -173,21 +232,34 @@ int main() {
 
   Resolver resolver{};
   PathState snapshot{link.index, source, 1, {1, 2, 3}};
-  resolver.update(snapshot, 3, 1);
+  assert(resolver.update(snapshot, 3, 1));
   state.refresh(link, source, resolver.for_route(link.index, source, 2));
   assert(!call(16, first) && length == 95 && read32(out + 5) == 0x100024);
   assert(out[57] == 6 && read32(out + 58) == 20 && read32(out + 62) == resolver.generation);
   assert(!memcmp(out + 66, dns_agent.uuid, 16) && out[82] == 8 && read32(out + 91) == 13);
+  assert(read32(out + 87) == resolver.generation && resolver.generation > 1);
+  uint8_t legacy[95]{};
+  assert(path_result(legacy, sizeof legacy, link, true, state.path) == 74);
+  assert(read32(legacy + 41) == resolver.generation && read32(legacy + 54) == resolver.generation);
   assert(call(26, wildcard, 8) == EINVAL && !ready());
-  resolver.update(snapshot, 3, 3);
+  assert(!resolver.update(snapshot, 3, 3));
   state.refresh(link, source, resolver.for_route(link.index, source, 4));
   assert(call(16, nullptr) == ENOENT);  // duplicate heartbeat
   ++snapshot.data[0];
-  resolver.update(snapshot, 3, 5);
+  assert(resolver.update(snapshot, 3, 5));
   state.refresh(link, source, resolver.for_route(link.index, source, 6));
   assert(state.unread == 2 && !call(16, nullptr) && read32(out + 62) == resolver.generation);
   state.refresh(link, source, resolver.for_route(link.index, source, 15000000005ull));
   assert(!call(16, first) && length == 70 && read32(out + 5) == 0x24);
+  assert(read32(out + 62) == 1);
+  const auto previous = resolver.generation;
+  assert(resolver.update(snapshot, 3, 15000000005ull) && resolver.generation != previous);
+  assert(resolver.update({}, 0, 15000000006ull) && !resolver.update({}, 0, 15000000007ull));
+  resolver.generation = UINT32_MAX;
+  assert(resolver.update(snapshot, 0, 15000000008ull));
+  const auto no_dns = resolver.for_route(link.index, source, 15000000009ull);
+  assert(no_dns.internet && !no_dns.generation && no_dns.interface_generation == 2);
+  assert(resolver.for_route(link.index, source + 1, 15000000009ull).interface_generation == 1);
   state.refresh(link, source + 1, {});
   assert(state.unread == 2);
   state.refresh({}, 0, {});

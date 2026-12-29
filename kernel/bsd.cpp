@@ -37,13 +37,25 @@
 #include "memobj.h"
 #include "path.h"
 #include "mac_pipe.h"
+#include "mac_route.h"
+#include "mac_iovec.h"
+#include "mac_sendfile.h"
+#include "mac_aio.h"
+#include "sysv_sem.h"
+#include "sysv_shm.h"
+#include "mac_filesec.h"
 #include "mac_stat.h"
 #include "mac_volume_flags.h"
 #include "host_memory.h"
 #include "image_cdhash.h"
 #include "system_jobs.h"
 #include "signals.h"
+#include "mac_cancel.h"
+#include "mac_signal.h"
+#include "mac_async_signal.h"
+#include "mac_eventlink.h"
 #include "threads.h"
+#include "mac_qos.h"
 #include "ipc.h"
 #include "kevent.h"
 #include "proc.h"
@@ -191,6 +203,23 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out, struct stat*
   return path::resolve(gpth, follow, host_out, nullptr, base, final_stat);
 }
 
+// Read the open link itself, including a Harmony marker that survived
+// removal or replacement of its old directory entry.
+[[gnu::noinline]] static Sys descriptor_readlink(int fd, uint64_t output, size_t capacity) {
+  if (!capacity) return Sys::fail(d::EINVAL_);
+  if (fd < 0 || reserved_endpoint(fd)) return Sys::fail(d::EBADF_);
+  char value[path::kMax];
+  const auto bytes = path::readlink_fd(fd, value);
+  if (bytes < 0) return Sys::fail(d::err(errno));
+  const auto size = std::min(capacity, static_cast<size_t>(bytes));
+  if (!vm::range_in_guest(output, size)) return Sys::fail(d::EFAULT_);
+  auto n = copy_local(gp<void>(output), value, size);
+  if (n < 0 && errno == EFAULT && memobj::prepare_write(output, size))
+    n = copy_local(gp<void>(output), value, size);
+  if (n != static_cast<ssize_t>(size)) return Sys::fail(d::EFAULT_);
+  return Sys::ok(size);
+}
+
 // Keep the bounded path buffers out of the dispatcher stack on all other syscalls.
 [[gnu::noinline]] static Sys open_by_id(const uint64_t* a) {
   // Darwin #479 passes two independent pointers. iDroid #985/#3239:
@@ -245,19 +274,19 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out, struct stat*
   return fd < 0 ? Sys::fail(d::err(-fd)) : Sys::ok(fd);
 }
 
-Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
+Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode, const uint32_t* owner = nullptr) {
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
   if (!follow && !(dflags & d::O_SYMLINK_) && path::virtual_link(host_path))
     return Sys::fail(d::ELOOP_);
   int lflags = d::open_flags_to_linux(dflags);
-  // iDroid f227a0b. O_SYMLINK also opens ordinary files. O_PATH would
-  // reject fgetxattr and reads. Keep O_NOFOLLOW across a concurrent rename,
-  // and do not expose the regular file used to store a virtual link.
+  // O_SYMLINK still permits reads of regular files and directory listings.
+  // O_PATH rejects both. Keep O_NOFOLLOW across a concurrent rename, and
+  // never read the ordinary backing file of a Harmony virtual link.
   if ((dflags & d::O_SYMLINK_) && !path::virtual_link(host_path)) {
     struct stat st{};
-    if (!lstat(host_path, &st) && S_ISREG(st.st_mode)) lflags &= ~O_PATH;
+    if (!lstat(host_path, &st) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) lflags &= ~O_PATH;
   }
   if ((lflags & O_TRUNC) && is_log_file(-1, host_path)) {
     logf("ikernel: pid %d (%s) opens the kernel log with O_TRUNC (%s): not truncated", proc::self_pid(),
@@ -334,8 +363,10 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   int fd = system_jobs::open_file(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && (lflags & O_CLOEXEC) && loader::macos_profile()) macpipe::remember(fd);
-  if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
-  if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
+  if (fd >= 0 && narrow && creating) d::set_guest_mode(nullptr, fd, want);
+  if (fd >= 0 && creating)
+    d::set_owner(host_path, fd, owner ? owner[0] : proc::cred().euid,
+                 owner ? owner[1] : proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
 }
@@ -391,7 +422,7 @@ Sys do_mmap(const uint64_t* a) {
   bool shared = (flags & d::MAP_SHARED_) || (anon && (flags & d::MAP_JIT_));
   int lflags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE);
   if (anon) lflags |= MAP_ANONYMOUS;
-  if ((flags & d::MAP_NORESERVE_) || (anon && !shared && prot == PROT_NONE)) lflags |= MAP_NORESERVE;
+  if ((flags & d::MAP_NORESERVE_) || anon || !shared) lflags |= MAP_NORESERVE;
   if (prot & PROT_EXEC) vm::note_may_execute(addr, len);
   vm::retire_purgable(addr, len);
   memobj::on_unmap(addr, len);
@@ -499,13 +530,16 @@ int fcntl_flags_from_linux(int l) {
 
 Sys do_fcntl(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
+  if (sysv_shm::reserved(fd)) return Sys::fail(d::EBADF_);
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
     case 0: return host(kevent::duplicate_fd(fd, static_cast<int>(arg), F_DUPFD));
-    case 67: return host(macpipe::remember(kevent::duplicate_fd(fd, static_cast<int>(arg), F_DUPFD_CLOEXEC)));
-    case 1: return host(fcntl(fd, F_GETFD));
-    case 2: return host(macpipe::set_flags(fd, static_cast<int>(arg)));
+    case 67: return host(kevent::duplicate_fd(fd, static_cast<int>(arg), F_DUPFD_CLOEXEC));
+    case 1: return host(guest_get_fd_flags(fd));
+    case 2:
+      if (reserved_endpoint(fd)) return Sys::fail(d::EBADF_);
+      return host(guest_set_fd_flags(fd, static_cast<int>(arg)));
     case 3: {
       int r = fcntl(fd, F_GETFL);
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
@@ -624,10 +658,11 @@ Sys do_getdirentries64(const uint64_t* a) {
     off_t pos = lseek(fd, 0, SEEK_CUR);
     // Darwin devname_r walks /dev and stats its character devices. Advertise
     // the controlling endpoint only in this session's devfs directory.
-    if (!pos && macpty::controlling >= 0 && cap >= 128) {
+    const int terminal = macpty::controlling.load();
+    if (!pos && terminal >= 0 && cap >= 128) {
       char dir[path::kMax];
       if (fd_guest_path(fd, dir) && !strcmp(dir, "/dev")) {
-        auto& e = macpty::slots[macpty::controlling];
+        auto& e = macpty::slots[terminal];
         if (e.state) {
           uint64_t ino = e.slave;
           uint16_t rec = 32, len = 7;
@@ -1066,8 +1101,13 @@ std::atomic<int> g_ulock_waiters_lock{0};
 }  // namespace
 
 bool has_terminal() { return macpty::controlling >= 0; }
+Sys spawn_open(const char* name, int flags, int mode, uint32_t uid, uint32_t gid) {
+  const uint32_t owner[]{uid, gid};
+  return do_open(darwin::AT_FDCWD_, uintptr_t(name), flags, mode, owner);
+}
+Sys create_session() { return macpty::create_session(); }
 bool reserved_endpoint(int fd) {
-  return fd==kLogFd || loader::cache_descriptor(fd) || system_jobs::is_backing_fd(fd) ||
+  return fd==kLogFd || sysv_shm::reserved(fd) || loader::cache_descriptor(fd) || system_jobs::is_backing_fd(fd) ||
          setup_disk::reserved(fd) || macpty::reserved(fd);
 }
 bool terminal_input(int fd) { return macpty::input_for(fd) != nullptr; }
@@ -1085,10 +1125,13 @@ bool launching_terminal() {
   }
   return false;
 }
-void reset_sync_after_fork() {
+void reset_sync_after_image(bool forked) {
+  mac_aio::reset(forked);
   macpty::after_fork();
   macdns::after_fork();
-  reclaim::lock.clear(std::memory_order_release);
+  // The local IPC watcher survives exec and can still own this lock.
+  if (forked) reclaim::lock.clear(std::memory_order_release);
+  else reclaim::reset(); // finish any pending drain before resetting VM locks
   memobj::reset_lock_after_fork();
   vm::reset_protection_lock();
   // No other guest thread can see these process-local tables after fork/exec.
@@ -1630,9 +1673,135 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
   return r;
 }
 
+static void trace_writev(int fd, const iovec* v, int count) {
+#if defined(__OHOS__) && !defined(NDEBUG)
+  // Classify only known storage lifecycle events, never the log payload.
+  if (fd == 2 && log_on(Log::kFrames) && loader::macos_profile() &&
+      (strstr(g_exe_path, "/Resources/mbsystemadministration") ||
+       strstr(g_exe_path, "/MacOS/diskimagescontroller") ||
+       strstr(g_exe_path, "/libexec/diskimagesiod") ||
+       strstr(g_exe_path, "/SharedSupport/SetupAssistantSpringboard"))) {
+    constexpr const char* events[] = {
+        "MBSetupUser: createHomeDirectory failed", "MBSetupUser: createHomeDirectory succeeded",
+        "MBSetupUser: failed to write setup user dictionary", "MBSetupUser: Wrote setup user dictionary",
+        "MBSetupUser is already logged in", "Error creating domain for role account",
+        "Failed to attach ram://", "Failed to attach disk image", "Failed to create SetupUserSession",
+        "Disk image operation failed", "Cannot find IO object", "Failed to switch",
+        "Exiting successfully", "Exiting with error", "Failed to find DiskImages2 controller",
+        "Failed to mount", "Unable to create", "Failed to create home directory",
+        "Cannot find registry entry ID", "Registry entry ID mismatch", "Failed to get registry entry ID",
+        "Failed to find IOMedia entry", "Failed to find IO media entry", "Failed to open device",
+        "Failed to find dormant device", "Failed to get instance ID", "Cannot find BSD name",
+        "BSD name:", "Failed to connect to IO daemon"};
+    for (int k = 0; k < count && k < 8; ++k) {
+      const iovec& vec = v[k];
+      char text[512];
+      const auto len = vec.iov_len < sizeof text ? vec.iov_len : sizeof text;
+      if (!len || copy_local(text, vec.iov_base, len) != static_cast<ssize_t>(len)) continue;
+      for (const char* event : events)
+        if (memmem(text, len, event, strlen(event))) {
+          logf("macOS setup storage pid %d event %s", proc::self_pid(), event);
+          // Inspect only the error domain/code on a failed attachment.
+          // Other parts of the formatted error can contain private paths.
+          if (strncmp(event, "Failed to attach", 16)) continue;
+          constexpr const char* domains[] = {"NSPOSIXErrorDomain", "NSCocoaErrorDomain",
+              "NSOSStatusErrorDomain", "NSMachErrorDomain", "com.apple.DiskImages",
+              "DIErrorDomain", "DiskImages2", "NSXPCConnection"};
+          for (const char* domain : domains)
+            if (memmem(text, len, domain, strlen(domain)))
+              logf("macOS setup storage error domain %s", domain);
+          const char* end = text + len;
+          const char* source = text;
+          while (source < end) {
+            const auto* marker = static_cast<const char*>(memmem(source, end - source, "Code=", 5));
+            if (!marker) break;
+            source = marker + 5;
+            bool negative = source < end && *source == '-';
+            if (negative) ++source;
+            const char* digits = source;
+            int64_t number = 0;
+            while (source < end && *source >= '0' && *source <= '9' && source - digits < 10)
+              number = number * 10 + (*source++ - '0');
+            if (source > digits && number <= 0x7fffffff &&
+                (source == end || *source < '0' || *source > '9'))
+              logf("macOS setup storage error code %d", static_cast<int>(negative ? -number : number));
+          }
+        }
+    }
+  }
+#endif
+  if (log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
+    for (int k = 0; k < count && k < 8; ++k) {
+      char t[600];
+      size_t m = v[k].iov_len < sizeof t - 1 ? v[k].iov_len : sizeof t - 1;
+      if (m && copy_local(t, v[k].iov_base, m) != ssize_t(m)) continue;
+      for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
+      t[m] = 0;
+      logf("  writev fd %d: %s", fd, t);
+    }
+  }
+}
+
+// The setup image has a fixed capacity, even when the host backing
+// file is sparse. Linux honors O_APPEND even for positioned writes.
+static bool exceeds_image(int fd, uint64_t bytes, bool positioned, uint64_t offset) {
+  if (!setup_disk::enabled()) return false;
+  struct stat info{};
+  if (fstat(fd, &info) || !setup_disk::is_image(info)) return false;
+  const int flags = fcntl(fd, F_GETFL);
+  if (flags >= 0 && (flags & O_APPEND)) offset = uint64_t(info.st_size);
+  else if (!positioned) offset = uint64_t(lseek(fd, 0, SEEK_CUR));
+  return offset > setup_disk::capacity || bytes > setup_disk::capacity - offset;
+}
+
+static Sys vector_io(int n, const uint64_t* a) {
+  const int fd = int(a[0]);
+  const bool guarded = n == B_guarded_writev_np;
+  const int count = int(a[guarded ? 3 : 2]);
+  GuestVectors vectors;
+  if (int error = vectors.capture(a[guarded ? 2 : 1], count)) return Sys::fail(error);
+  iovec* v = vectors.data();
+  if (n == B_preadv || n == B_preadv_nocancel || n == B_readv || n == B_readv_nocancel) {
+    const auto receive = [&] {
+      if (n == B_preadv || n == B_preadv_nocancel) return preadv(fd, v, count, off_t(a[3]));
+      return macpty::read_vectors(fd, v, count);
+    };
+    ssize_t r = receive();
+    if (r < 0 && errno == EFAULT && vectors.prepare_write()) r = receive();
+    return host(r);
+  }
+  const bool positioned = n == B_pwritev || n == B_pwritev_nocancel;
+  if (exceeds_image(fd, vectors.length(), positioned, positioned ? a[3] : 0))
+    return Sys::fail(d::ENOSPC_);
+  if (positioned) {
+    ssize_t r = pwritev(fd, v, count, off_t(a[3]));
+    if (r < 0 && errno == EFAULT && loader::prepare_cache_iov(v, count))
+      r = pwritev(fd, v, count, off_t(a[3]));
+    return host(r);
+  }
+  if (auto id=mac_route::identity(fd))
+    return mac_route::acknowledge(fd,id,v,count,vectors.length());
+  if (!guarded) trace_writev(fd, v, count);
+  ssize_t r = writev(fd, v, count);
+  if (r < 0 && errno == EFAULT && loader::prepare_cache_iov(v, count))
+    r = writev(fd, v, count);
+  return host(r);
+}
+
+[[gnu::noinline]] static Sys open_extended(const uint64_t* a) {
+  char name[path::kMax];
+  if (int e=mac_filesec::validate(a[5])) return Sys::fail(e);
+  if (int e=mac_filesec::read_path(a[0],name)) return Sys::fail(e);
+  // uid and gid are audit arguments. Keep the creating task's guest identity.
+  return do_open(d::AT_FDCWD_,uintptr_t(name),int(a[1]),int(a[4]));
+}
+
 static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
+    case B_mach_eventlink_signal: return eventlink_result(ipc::eventlink_signal(uint32_t(a[0])), 0);
+    case B_mach_eventlink_wait_until: return eventlink_wait_until(c.th, a, false);
+    case B_mach_eventlink_signal_wait_until: return eventlink_wait_until(c.th, a, true);
     case B_read: case B_read_nocancel: {
       ssize_t r = macpty::read_bytes(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
@@ -1640,15 +1809,9 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_write: case B_write_nocancel: {
-      if (setup_disk::active()) {
-        struct stat info{};
-        const int fd = static_cast<int>(a[0]);
-        if (!fstat(fd, &info) && setup_disk::is_image(info)) {
-          const auto offset = static_cast<uint64_t>(lseek(fd, 0, SEEK_CUR));
-          if (offset > setup_disk::capacity || a[2] > setup_disk::capacity - offset)
-            return Sys::fail(d::ENOSPC_);
-        }
-      }
+      if (auto id=mac_route::identity(int(a[0])))
+        return mac_route::acknowledge(int(a[0]),id,a[1],a[2]);
+      if (setup_disk::active() && exceeds_image(int(a[0]), a[2], false, 0)) return Sys::fail(d::ENOSPC_);
       if (log_on(Log::kTrap) && a[2] < 1024) {
         char t[200];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
@@ -1658,6 +1821,8 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
         logf("  write fd %d: %s", static_cast<int>(a[0]), t);
       }
       long r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+      if (r < 0 && errno == EFAULT && loader::prepare_cache_read(a[1], a[2]))
+        r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EBADF && (a[0] == 1 || a[0] == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
         logf("[pid %d fd %d] %.*s", proc::self_pid(), static_cast<int>(a[0]),
@@ -1673,99 +1838,50 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
     }
     case B_pwrite: case B_pwrite_nocancel: {
       const int fd = static_cast<int>(a[0]);
-      if (setup_disk::enabled() && (a[3] > setup_disk::capacity || a[2] > setup_disk::capacity - a[3])) {
-        struct stat info{};
-        if (!fstat(fd, &info) && setup_disk::is_image(info)) return Sys::fail(d::ENOSPC_);
-      }
-      return host(pwrite(fd, gp<void>(a[1]), a[2], static_cast<off_t>(a[3])));
-    }
-    // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
-    case B_guarded_write_np: return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
-    case B_guarded_pwrite_np: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4])));
-    case B_guarded_writev_np: return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
-    case B_readv: case B_readv_nocancel: {
-      auto* iov = gp<iovec>(a[1]);
-      int cnt = static_cast<int>(a[2]);
-      ssize_t r = macpty::read_vectors(static_cast<int>(a[0]), iov, cnt);
-      if (r < 0 && errno == EFAULT && cnt > 0 && cnt <= 1024) {
-        bool hit = false;
-        for (int i = 0; i < cnt; ++i)
-          hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len);
-        if (hit) r = macpty::read_vectors(static_cast<int>(a[0]), iov, cnt);
-      }
+      if (exceeds_image(fd, a[2], true, a[3])) return Sys::fail(d::ENOSPC_);
+      ssize_t r = pwrite(fd, gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
+      if (r < 0 && errno == EFAULT && loader::prepare_cache_read(a[1], a[2]))
+        r = pwrite(fd, gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
       return host(r);
     }
-    case B_writev: case B_writev_nocancel: {
-#if defined(__OHOS__) && !defined(NDEBUG)
-      // Classify only known storage lifecycle events, never the log payload.
-      if (a[0] == 2 && log_on(Log::kFrames) && loader::macos_profile() &&
-          (strstr(g_exe_path, "/Resources/mbsystemadministration") ||
-           strstr(g_exe_path, "/MacOS/diskimagescontroller") ||
-           strstr(g_exe_path, "/libexec/diskimagesiod") ||
-           strstr(g_exe_path, "/SharedSupport/SetupAssistantSpringboard"))) {
-        constexpr const char* events[] = {
-            "MBSetupUser: createHomeDirectory failed", "MBSetupUser: createHomeDirectory succeeded",
-            "MBSetupUser: failed to write setup user dictionary", "MBSetupUser: Wrote setup user dictionary",
-            "MBSetupUser is already logged in", "Error creating domain for role account",
-            "Failed to attach ram://", "Failed to attach disk image", "Failed to create SetupUserSession",
-            "Disk image operation failed", "Cannot find IO object", "Failed to switch",
-            "Exiting successfully", "Exiting with error", "Failed to find DiskImages2 controller",
-            "Failed to mount", "Unable to create", "Failed to create home directory",
-            "Cannot find registry entry ID", "Registry entry ID mismatch", "Failed to get registry entry ID",
-            "Failed to find IOMedia entry", "Failed to find IO media entry", "Failed to open device",
-            "Failed to find dormant device", "Failed to get instance ID", "Cannot find BSD name",
-            "BSD name:", "Failed to connect to IO daemon"};
-        for (uint64_t k = 0; k < a[2] && k < 8; ++k) {
-          iovec vec{};
-          char text[512];
-          if (copy_local(&vec, gp<iovec>(a[1]) + k, sizeof vec) != sizeof vec) break;
-          const auto len = vec.iov_len < sizeof text ? vec.iov_len : sizeof text;
-          if (!len || copy_local(text, vec.iov_base, len) != static_cast<ssize_t>(len)) continue;
-          for (const char* event : events)
-            if (memmem(text, len, event, strlen(event))) {
-              logf("macOS setup storage pid %d event %s", proc::self_pid(), event);
-              // Inspect only the error domain/code on a failed attachment.
-              // Other parts of the formatted error can contain private paths.
-              if (strncmp(event, "Failed to attach", 16)) continue;
-              constexpr const char* domains[] = {"NSPOSIXErrorDomain", "NSCocoaErrorDomain",
-                  "NSOSStatusErrorDomain", "NSMachErrorDomain", "com.apple.DiskImages",
-                  "DIErrorDomain", "DiskImages2", "NSXPCConnection"};
-              for (const char* domain : domains)
-                if (memmem(text, len, domain, strlen(domain)))
-                  logf("macOS setup storage error domain %s", domain);
-              const char* end = text + len;
-              const char* source = text;
-              while (source < end) {
-                const auto* marker = static_cast<const char*>(memmem(source, end - source, "Code=", 5));
-                if (!marker) break;
-                source = marker + 5;
-                bool negative = source < end && *source == '-';
-                if (negative) ++source;
-                const char* digits = source;
-                int64_t number = 0;
-                while (source < end && *source >= '0' && *source <= '9' && source - digits < 10)
-                  number = number * 10 + (*source++ - '0');
-                if (source > digits && number <= 0x7fffffff &&
-                    (source == end || *source < '0' || *source > '9'))
-                  logf("macOS setup storage error code %d", static_cast<int>(negative ? -number : number));
-              }
-            }
-        }
-      }
-#endif
-      if (log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2)) {
-        const iovec* v = gp<iovec>(a[1]);
-        for (int k = 0; k < static_cast<int>(a[2]) && k < 8; ++k) {
-          char t[600];
-          size_t m = v[k].iov_len < sizeof t - 1 ? v[k].iov_len : sizeof t - 1;
-          memcpy(t, v[k].iov_base, m);
-          for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
-          t[m] = 0;
-          logf("  writev fd %d: %s", static_cast<int>(a[0]), t);
-        }
-      }
-      return host(writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2])));
+    // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
+    case B_guarded_write_np: {
+      if (auto id=mac_route::identity(int(a[0])))
+        return mac_route::acknowledge(int(a[0]),id,a[2],a[3]);
+      if (exceeds_image(int(a[0]), a[3], false, 0)) return Sys::fail(d::ENOSPC_);
+      ssize_t r = write(int(a[0]), gp<void>(a[2]), a[3]);
+      if (r < 0 && errno == EFAULT && loader::prepare_cache_read(a[2], a[3]))
+        r = write(int(a[0]), gp<void>(a[2]), a[3]);
+      return host(r);
     }
+    case B_guarded_pwrite_np: {
+      if (exceeds_image(int(a[0]), a[3], true, a[4])) return Sys::fail(d::ENOSPC_);
+      ssize_t r = pwrite(int(a[0]), gp<void>(a[2]), a[3], off_t(a[4]));
+      if (r < 0 && errno == EFAULT && loader::prepare_cache_read(a[2], a[3]))
+        r = pwrite(int(a[0]), gp<void>(a[2]), a[3], off_t(a[4]));
+      return host(r);
+    }
+    case B_preadv: case B_preadv_nocancel:
+    case B_pwritev: case B_pwritev_nocancel:
+    case B_readv: case B_readv_nocancel:
+    case B_writev: case B_writev_nocancel:
+    case B_guarded_writev_np: return vector_io(n, a);
+    case B_sendfile: return mac_sendfile::transfer(c.th,a);
+    case B_shmget: case B_shmctl: case B_shmat: case B_shmdt:
+      if (!loader::macos_profile()) return Sys::fail(d::ENOSYS_);
+      if (n==B_shmget) return sysv_shm::get(int32_t(a[0]),a[1],int(a[2]));
+      if (n==B_shmat) return sysv_shm::attach(int(a[0]),a[1],int(a[2]));
+      if (n==B_shmdt) return sysv_shm::detach(a[0]);
+      return sysv_shm::control(int(a[0]),int(a[1]),a[2]);
+    case B_semget: case B_semctl: case B_semop:
+      if (!loader::macos_profile()) return Sys::fail(d::ENOSYS_);
+      if (n==B_semget) return sysv_sem::get(int32_t(a[0]),int(a[1]),int(a[2]));
+      if (n==B_semctl) return sysv_sem::control(int(a[0]),int(a[1]),int(a[2]),a[3]);
+      return sysv_sem::operate(int(a[0]),a[1],int(a[2]));
+    case B_aio_read: case B_aio_write: case B_aio_fsync:
+    case B_aio_cancel: case B_aio_error: case B_aio_return:
+    case B_aio_suspend: case B_aio_suspend_nocancel: case B_lio_listio:
+      return mac_aio::call(c.th,n,a);
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
@@ -1795,14 +1911,24 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_open_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[4]));
     case B_guarded_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[6]));
     case B_open: case B_open_nocancel: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[2]));
+    case B_open_extended: return open_extended(a);
     // (path, flags, class, dpflags, mode) / (fd, path, flags, class, dpflags, mode): data
     // protection classes do not exist here; the file is opened as usual.
     case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return host(kevent::duplicate_fd(static_cast<int>(a[0]), 0, F_DUPFD));
+    case B_dup:
+      if (sysv_shm::reserved(int(a[0]))) return Sys::fail(d::EBADF_);
+      return host(kevent::duplicate_fd(static_cast<int>(a[0]), 0, F_DUPFD));
+    case B_dup3: {
+      const int from = int(a[0]), to = int(a[1]), flags = int(a[2]);
+      if (from == to || (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_))) return Sys::fail(d::EINVAL_);
+      if (from < 0 || to < 0 || reserved_endpoint(from) || reserved_endpoint(to)) return Sys::fail(d::EBADF_);
+      return host(kevent::duplicate_fd(from, to, -1, flags));
+    }
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]);
+      if (sysv_shm::reserved(from) || sysv_shm::reserved(to)) return Sys::fail(d::EBADF_);
       if (to == kLogFd || macpty::reserved(to) || loader::cache_descriptor(to) || loader::cache_descriptor(from) || system_jobs::is_backing_fd(to)) return Sys::fail(d::EBADF_);
       return host(kevent::duplicate_fd(from, to, -1));
     }
@@ -1913,6 +2039,7 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       }
       return Sys::ok();
     }
+    case B_freadlink: return descriptor_readlink(static_cast<int>(a[0]), a[1], a[2]);
     case B_readlink: case B_readlinkat: {
       char hp[path::kMax];
       int e = n == B_readlink ? path::resolve(gstr(a[0]), false, hp)
@@ -1931,8 +2058,19 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       if (macpty::control(int(a[0]), uint32_t(a[1]), a[2], &result)) return result;
       if (loader::macos_profile() && uint32_t(a[1]) == 0xc0407398u)
         return net_connection_info(int(a[0]), a[2]);
-      if (loader::macos_profile() && uint32_t(a[1]) == mac_wifi::set)
-        return Sys::fail(d::ENOTSUP_);
+      if (loader::macos_profile() && uint32_t(a[1]) == mac_wifi::set) {
+        mac_wifi::Request req;
+        if (!a[2] || !vm::range_in_guest(a[2], sizeof req) ||
+            copy_local(&req, gp<const void>(a[2]), sizeof req) != sizeof req)
+          return Sys::fail(d::EFAULT_);
+        unsigned scan_unit = 0;
+        const int error = mac_wifi::set_query(req, mac_hardware::read(),
+            [&](const char* name, unsigned& flags) { return mac_wifi::interface_flags(int(a[0]), name, flags); },
+            scan_unit);
+        if (error) return Sys::fail(d::err(error));
+        if (scan_unit) net_wifi_scan_done(scan_unit);
+        return Sys::ok();
+      }
       if (loader::macos_profile() && uint32_t(a[1]) == mac_wifi::get) {
         mac_wifi::Request req;
         if (!a[2] || !vm::range_in_guest(a[2], sizeof req) ||
@@ -1972,12 +2110,43 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
         if (!a[2] || !vm::range_in_guest(a[2], sizeof req) ||
             copy_local(&req, gp<const void>(a[2]), sizeof req) != sizeof req)
           return Sys::fail(d::EFAULT_);
-        const int error = maclink::read_interface(int(a[0]), uint32_t(a[1]), req);
+        const int error = maclink::read_interface(int(a[0]), uint32_t(a[1]), req, mac_hardware::read());
         if (uint32_t(a[1]) == maclink::kType || uint32_t(a[1]) == maclink::kFunctionalType)
           wifi_query_log(uint32_t(a[1]), req.name, error, error ? -1 :
                          req.data[uint32_t(a[1]) == maclink::kType ? 8 : 0]);
         if (error) return Sys::fail(d::err(error));
         if (copy_local(gp<void>(a[2]), &req, sizeof req) != sizeof req) return Sys::fail(d::EFAULT_);
+        return Sys::ok();
+      }
+      if (loader::macos_profile() && maclink::interface_in6_query(uint32_t(a[1]))) {
+        const uint32_t op = uint32_t(a[1]);
+        const size_t req_len = (op >> 16) & 0x1fff;
+        if (!a[2] || req_len < 16 || !vm::range_in_guest(a[2], req_len))
+          return Sys::fail(d::EFAULT_);
+        char name[16]{};
+        if (copy_local(name, gp<const void>(a[2]), sizeof name) != sizeof name)
+          return Sys::fail(d::EFAULT_);
+        if (!name[0] || !memchr(name, 0, sizeof name)) return Sys::fail(d::EINVAL_);
+        struct ifreq native{};
+        const char* host_name = !strcmp(name, "lo0") ? "lo" : name;
+        memcpy(native.ifr_name, host_name, strlen(host_name) + 1);
+        if (ioctl(int(a[0]), SIOCGIFMTU, &native) < 0) return Sys::fail(d::err(errno));
+        if (op == maclink::kAFlagIn6) {
+          const int32_t zero = 0;
+          if (copy_local(gp<void>(a[2] + 16), &zero, sizeof zero) != sizeof zero)
+            return Sys::fail(d::EFAULT_);
+        } else if (op == maclink::kInfoIn6) {
+          struct NdInfo {
+            uint32_t link_mtu, max_mtu, base_reachable, reachable, retrans, flags;
+            int32_t recalc;
+            uint8_t hop_limit, received_ra, collisions, pad;
+          };
+          static_assert(sizeof(NdInfo) == 32);
+          const uint32_t mtu = native.ifr_mtu > 0 ? uint32_t(native.ifr_mtu) : 1500u;
+          const NdInfo info{mtu, mtu, 30000, 30000, 1000, 1, 0, 64, 0, 0, 0};
+          if (copy_local(gp<void>(a[2] + 16), &info, sizeof info) != sizeof info)
+            return Sys::fail(d::EFAULT_);
+        }
         return Sys::ok();
       }
       // Darwin FIODTYPE is a device class enum, not st_mode. dd asks
@@ -2103,6 +2272,10 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
 #if defined(__OHOS__)
       if ((prot & PROT_WRITE) && loader::shared_cache_text(addr, len))
         return Sys::fail(d::EACCES_);
+      if (prot & (PROT_READ | PROT_WRITE)) {
+        if (!loader::prepare_lazy_ro_protect(addr, len, (prot & PROT_WRITE) != 0))
+          return Sys::fail(d::EACCES_);
+      }
 #endif
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       if (prot == PROT_READ && loader::arm64_application()) loader::bind_cfstrings(addr, len);
@@ -2221,6 +2394,8 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
     case B_execve: return proc::execve(c, a);
     case B_fork: return proc::fork();
     case B_wait4: case B_wait4_nocancel: return proc::wait4(c, a);
+    case B_waitid: case B_waitid_nocancel:
+      return loader::macos_profile() ? proc::wait_id(a) : Sys::fail(d::ENOSYS_);
     case B_pid_suspend: return proc::suspend_resume(static_cast<int32_t>(a[0]), true);
     case B_pid_resume: return proc::suspend_resume(static_cast<int32_t>(a[0]), false);
     case B_getuid: return Sys::ok(proc::cred().ruid);
@@ -2274,26 +2449,57 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       memcpy(gp<uint8_t>(a[1]), &rl, 16);
       return Sys::ok();
     }
+    case B_getitimer: case B_setitimer: {
+      if (!loader::macos_profile() || !c.th) return Sys::fail(d::ENOSYS_);
+      const bool set=n==B_setitimer;
+      if (uint32_t(a[0])>=3) return Sys::fail(d::EINVAL_);
+      if (!set && !a[1]) return Sys::fail(d::EFAULT_);
+      const int e=mac_signal::interval_timer(*c.th,uint32_t(a[0]),set ? a[1] : 0,set ? a[2] : a[1]);
+      return e ? Sys::fail(e) : Sys::ok();
+    }
     case B_sigsuspend: case B_sigsuspend_nocancel: {
-      // No guest signals are delivered yet: the thread waits for good (dispatch_main).
+      if (loader::macos_profile() && c.th)
+        return Sys::fail(mac_signal::suspend(*c.th,uint32_t(a[0]),n==B_sigsuspend));
+      // Other profiles keep the parked dispatch_main path.
       static uint32_t never = 0;
       while (true) syscall(SYS_futex, &never, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
     }
     case B_sigaction: case B_sigprocmask: case B_sigaltstack: case B___pthread_sigmask:
-    case B___sigwait:
-      // Guest signal delivery is not there yet; record nothing, succeed.
+      if (loader::macos_profile() && c.th) {
+        auto& state=c.th->signals;
+        const int error=n==B_sigaction ? mac_signal::action(a[0],a[1],a[2],discard_directed_signals) :
+                        n==B_sigaltstack ? mac_signal::altstack(state,a[0],a[1]) :
+                        mac_signal::mask(state,a[0],a[1],a[2]);
+        return error ? Sys::fail(error) : Sys::ok();
+      }
       if (n == B_sigaction && a[2]) memset(gp<uint8_t>(a[2]), 0, 16);
       if ((n == B_sigprocmask || n == B___pthread_sigmask) && a[2]) memset(gp<uint8_t>(a[2]), 0, 4);
       return Sys::ok();
+    case B___sigwait: case B___sigwait_nocancel: {
+      if (!loader::macos_profile() || !c.th) return Sys::ok();
+      const int e=mac_signal::sigwait(*c.th,a[0],a[1],n==B___sigwait);
+      return e ? Sys::fail(e) : Sys::ok();
+    }
     case B_ptrace:
       if (loader::macos_profile() && a[0] == 31 /* Darwin PT_DENY_ATTACH */)
         return proc::deny_debug_attach();
       return Sys::fail(d::ENOSYS_);
     case B_kill: return proc::kill(c, a);
+    case B___pthread_markcancel:
+      return thread_mark_cancel(static_cast<uint32_t>(a[0])) ? Sys::ok() : Sys::fail(d::ESRCH_);
+    case B___disable_threadsignal:
+      mac_cancel::action(c.th, 2); // never cancel the cleanup handlers a second time
+      return Sys::ok();
+    case B___pthread_canceled:
+      return mac_cancel::action(c.th, static_cast<int32_t>(a[0])) ? Sys::ok() : Sys::fail(d::EINVAL_);
     case B___pthread_kill:
       // A joinable pthread can outlive the kernel thread it represents.
       if (static_cast<int>(a[1]) == 0)
         return thread_port_live(static_cast<uint32_t>(a[0])) ? Sys::ok() : Sys::fail(d::ESRCH_);
+      if (loader::macos_profile()) {
+        const int e=thread_post_signal(uint32_t(a[0]),uint32_t(a[1]));
+        return e ? Sys::fail(e) : Sys::ok();
+      }
       ILOG(kMissing, "%s(%llu, %llu)", bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1]);
       return Sys::ok();
 
@@ -2406,6 +2612,29 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
             }
           }
         }
+        if (args[2]) {
+          // sandbox_query_approval_policy_for_path sets bit 28 in args[5], with output
+          // buffer in args[8] and in/out length pointer in args[9]. Report no approval
+          // category (*len = 0) so libsystem_sandbox returns NULL instead of strdup("")
+          // (which makes QuickLookSupport deny Finder thumbnails/previews).
+          constexpr uint64_t kSandboxCheckApprovalPolicyFlag = 1ull << 28;
+          constexpr uint64_t kMaxApprovalBuf = 64ull << 10;
+          uint64_t ext[5] = {};  // args[5..9]: {flags, ..., approval_buf, &approval_len}
+          if (vm::range_in_guest(a[2] + 5 * sizeof(uint64_t), sizeof ext) &&
+              copy_local(ext, gp<const void>(a[2] + 5 * sizeof(uint64_t)), sizeof ext) == sizeof ext &&
+              (ext[0] & kSandboxCheckApprovalPolicyFlag) != 0 && ext[3] && ext[4] &&
+              vm::range_in_guest(ext[4], sizeof(uint64_t))) {
+            uint64_t cap = 0;
+            if (copy_local(&cap, gp<const void>(ext[4]), sizeof cap) == sizeof cap &&
+                cap >= 1 && cap <= kMaxApprovalBuf && vm::range_in_guest(ext[3], cap)) {
+              uint8_t nul = 0;
+              uint64_t zero = 0;
+              if (copy_local(gp<void>(ext[3]), &nul, sizeof nul) != sizeof nul ||
+                  copy_local(gp<void>(ext[4]), &zero, sizeof zero) != sizeof zero)
+                return Sys::fail(d::EFAULT_);
+            }
+          }
+        }
         memcpy(gp<uint8_t>(args[0]), &result, 8);
         return Sys::ok();
       }
@@ -2436,16 +2665,15 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
         uint8_t* data = gp<uint8_t>(a[3]);
         memcpy(&threads::g_reg.tsd_offset, data + 24, 4);
         memcpy(&threads::g_reg.mach_thread_self_offset, data + 32, 4);
-        // main_qos: the main thread's QoS as a pthread priority. A thread without one is
-        // given the legacy class when it registers (qos_class_main() is then
-        // QOS_CLASS_DEFAULT, never unspecified). XNU starts an app's main thread at
-        // user-interactive instead; spawn's process type is not kept here to tell.
-        uint64_t main_qos = 1u << (8 + 4 - 1) | 0xff, hint = 0x16f000000ull;
+        // exec derives the main class from the actual GUI spawn request.
+        const bool app=c.th && (mac_qos::read(*c.th)&qos_nice::kStateQosMask)==qos_nice::kQosUserInteractive;
+        uint64_t main_qos = qos_nice::main_priority(app), hint = 0x16f000000ull;
         memcpy(data + 16, &main_qos, 8);
         memcpy(data + 40, &hint, 8);   // stack_addr_hint
         uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit
         memcpy(data + 48, &policy, 4);
       }
+      threads::registered();
       // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
       // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)
       return Sys::ok(0x400000DF);  // + WORKLOOP
@@ -2461,7 +2689,8 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
     case B_bsdthread_terminate: return threads::bsdthread_terminate(c, a);
     case B_workq_open: return Sys::ok();
     case B_workq_kernreturn: return threads::workq_kernreturn(c, a);
-    case B_bsdthread_ctl: return Sys::ok();
+    case B_bsdthread_ctl:
+      return loader::macos_profile() ? mac_qos::control(c.th,a,ipc::set_self_voucher) : Sys::ok();
     case B___semwait_signal: case B___semwait_signal_nocancel: {
       // (cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec): nanosleep and the
       // legacy condition variables.
@@ -2482,13 +2711,17 @@ static Sys bsd_call(Ctx& c, int n, const uint64_t* a) {
       if (ns>=1000000000ll) ipc::watch_service_sleep();
 #endif
       if (cond) {
-        uint64_t kr = ipc::semaphore_wait(cond, ns);
+        mac_cancel::Point point(n == B___semwait_signal ? c.th : nullptr, mac_cancel::condition);
+        uint64_t kr = ipc::semaphore_wait(cond, ns, c.th);
+        if (kr == 14) return Sys::fail(d::EINTR_);
         if (kr == 49) return Sys::fail(d::ETIMEDOUT_);
-        if (kr == 0) return Sys::ok();
+        return kr ? Sys::fail(d::EINVAL_) : Sys::ok();
       }
       if (ns > 0) {
+        if (n == B___semwait_signal && c.th)
+          return Sys::fail(mac_cancel::interrupted_sleep(*c.th, ns) ? d::EINTR_ : d::ETIMEDOUT_);
         struct timespec ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
-        nanosleep(&ts, nullptr);
+        if (nanosleep(&ts, nullptr) < 0 && errno == EINTR) return Sys::fail(d::EINTR_);
       }
       return Sys::fail(d::ETIMEDOUT_);
     }

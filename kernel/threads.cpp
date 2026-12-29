@@ -2,6 +2,8 @@
 
 #include "threads.h"
 #include "mac_thread_exit.h"
+#include "mac_qos.h"
+#include "path.h"
 #include "loader.h"
 #include "proc.h"
 
@@ -39,14 +41,20 @@ long futex(void* addr, int op, int val, const struct timespec* ts = nullptr) {
 }
 
 struct Worker;
+thread_local Worker* owned_worker = nullptr;
+bool exec_detached(const Worker* w);
 struct Start {
   GuestRegs regs;
   uint32_t port;
+  uint64_t thread_key;
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
   bool suspended = false;
   bool publish_port = false;
+  uint32_t signal_mask = 0;
+  uint32_t initial_qos = 0;
 };
+void reset_worker_policy(ThreadHost& th,const Worker& w);
 bool park_until_request(Worker* w);
 void exit_worker(Worker* w, bool reuse, GuestRegs* r);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -92,16 +100,27 @@ void* host_thread_main(void* arg) {
 #else
   ThreadHost* th = thread_prepare();
 #endif
+  th->signals.mask=s.signal_mask;
+  if (loader::macos_profile()) {
+    th->qos_applied=UINT32_MAX;
+    if (!s.worker) {
+      mac_qos::reset(*th,s.initial_qos);
+      mac_qos::sync_host(*th);
+    }
+  }
   if (s.suspended) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   // An immediate thread_info must see both the port and its guest TSD.
   if (s.publish_port) th->tsd = s.regs.x18;
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
+  __atomic_store_n(&th->thread_key, s.thread_key, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
   // XNU writes the thread's port into its TSD slot along with the TSD base.
   auto set_port_slot = [&](const GuestRegs& r) {
     *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = s.port;
   };
   if (s.worker) {
+    owned_worker = s.worker;
+    if (exec_detached(s.worker)) finish_host_thread();
     // A new workqueue thread: build its upcall here, where waiting is allowed.
     while (!wq_start_regs(s.worker, s.kevent_flags, &s.regs)) {
       if (!park_until_request(s.worker)) {
@@ -110,6 +129,8 @@ void* host_thread_main(void* arg) {
       }
       s.kevent_flags = 0;
     }
+    if (exec_detached(owned_worker)) finish_host_thread();
+    if (owned_worker) reset_worker_policy(*th,*owned_worker);
   }
   if (!s.publish_port) th->tsd = s.regs.x18;
   set_port_slot(s.regs);
@@ -155,6 +176,7 @@ constexpr uint64_t kPthreadTOffset = 12 * 1024;
 struct Request {
   uint32_t upcall_flags;  // priority and overcommit bits; KEVENT for event delivery
   uint64_t wl_id = 0;     // WORKLOOP: the workloop to serve
+  uint32_t sched_qos = 0; // effective priority, including a transient override
 };
 constexpr uint32_t kFlagWorkloop = 0x00400000;  // WQ_FLAG_THREAD_WORKLOOP
 constexpr uint32_t kFlagKevent = 0x00080000;
@@ -165,16 +187,31 @@ std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
 
 struct Worker {
   uint64_t stack_base;  // guard page at stack_base
+  uint64_t thread_key;
   uint32_t port;
   std::atomic<int> wake{0};
   Request req{};
   Worker* next_idle = nullptr;
   uint64_t serving_wl = 0;
+  bool manager = false;      // Independent of every legal workloop ID.
   bool constrained = false;  // counted in g_constrained while it runs its request
   bool active = false;       // serving an assigned request, under g_wq_lock
 };
 
+void reset_worker_policy(ThreadHost& th,const Worker& w) {
+  if (!loader::macos_profile()) return;
+  const auto flags=w.req.upcall_flags;
+  const uint32_t qos=!(flags&0x4000) ? 0 : w.req.sched_qos ? w.req.sched_qos : flags&0xfff;
+  mac_qos::reset(th,qos_nice::pack_state(qos,false,false));
+  mac_qos::sync_host(th);
+}
+
 Lock g_wq_lock;
+bool g_exec_draining = false;  // protected by g_wq_lock
+constexpr int kExecWake = -1;
+bool exec_detached(const Worker* w) {
+  return w && w->wake.load(std::memory_order_acquire) == kExecWake;
+}
 Worker* g_idle = nullptr;
 constexpr int kMaxWorkers = 4096;
 Worker* g_workers[kMaxWorkers];
@@ -332,7 +369,7 @@ uint32_t upcall_from_priority(uint64_t pp, bool cooperative) {
 // events go below the pthread_t, their message data below them (xnu's layout), and
 // `changes` (from THREAD_KEVENT_RETURN) are applied first. Returns false when a KEVENT
 // upcall finds nothing to deliver.
-bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64_t changes = 0,
+bool wq_regs(Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64_t changes = 0,
              int nchanges = 0) {
   g_serving_coop = (flags & 0x01000000) != 0;
   uint64_t self = w.stack_base + kWqStackSize + vm::kPage + kPthreadTOffset;
@@ -350,12 +387,12 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
     uint64_t left = 0;
     uint64_t id = w.serving_wl ? w.serving_wl : w.req.wl_id;
     int n = kevent::workloop_collect(id, changes, nchanges, list, data, kKeventDataSize, &left,
-                                     reuse && w.serving_wl == id, w.port);
+                                     reuse && w.serving_wl == id, w.port, w.thread_key);
     if (n <= 0) {
-      const_cast<Worker&>(w).serving_wl = 0;
+      w.serving_wl = 0;
       return false;
     }
-    const_cast<Worker&>(w).serving_wl = id;
+    w.serving_wl = id;
     r.x[3] = list;
     r.x[5] = static_cast<uint64_t>(n);
     r.sp = (data + left) & ~15ull;
@@ -366,9 +403,9 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
     uint64_t left = 0;
     int n;
     if (manager) {
-      // The event manager is exclusive: the thread that holds it (serving_wl == ~0)
+      // The event manager is exclusive: the thread that holds it
       // keeps it until a collection finds nothing; others deliver nothing.
-      if (w.serving_wl != ~0ull) {
+      if (!w.manager) {
         bool expected = false;
         if (!g_manager_busy.compare_exchange_strong(expected, true)) {
           // The busy manager rescans when it finishes; this request is spent (left set,
@@ -377,11 +414,11 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
           return false;
         }
       }
-      const_cast<Worker&>(w).serving_wl = ~0ull;  // marks the manager thread
+      w.manager = true;
       g_kevent_requested[1].store(false);
       n = kevent::workq_collect(changes, nchanges, list, data, kKeventDataSize, &left, true);
       if (n <= 0) {
-        const_cast<Worker&>(w).serving_wl = 0;
+        w.manager = false;
         g_manager_busy.store(false);
         if (kevent::workq_pending(true)) kevent_request(true);
         return false;
@@ -412,67 +449,146 @@ Worker* new_worker() {
   vm::protect(base, vm::kPage, 0);  // guard
   auto* w = new Worker;
   w->stack_base = base;
-  w->port = ipc::kobject_port(mig::Kobj::kThread, 0);
+  w->port = ipc::thread_port_create(w->thread_key);
+  if (!w->port) {
+    vm::deallocate(base, size);
+    delete w;
+    return nullptr;
+  }
   g_workers[g_nworkers++] = w;
   return w;
 }
 
 // Called with g_wq_lock held: hands the request to an idle worker or starts one.
-void start_worker(const Request& rq) {
+bool start_worker(const Request& rq) {
+  if (g_exec_draining) return false;
   bool constrained = is_constrained(rq);
   if (constrained && g_constrained >= kMaxConstrained) {
     if (g_npending < kMaxPending) g_pending[g_npending++] = rq;
     else logf("ikernel: workqueue: constrained request dropped (queue full)");
-    return;
+    return false;
   }
-  if (!g_idle && g_nworkers - (g_idle ? 1 : 0) >= kWorkqueueMaxThreads) {
+  if (!g_idle && g_nworkers >= kWorkqueueMaxThreads) {
     if (g_npending < kMaxPending) g_pending[g_npending++] = rq;
-    return;
+    return false;
   }
   if (constrained) ++g_constrained;
   if (Worker* w = g_idle) {
     g_idle = w->next_idle;
+    w->next_idle = nullptr;
     w->constrained = constrained;
     w->active = true;
     w->req = rq;
     w->wake.store(1, std::memory_order_release);
     futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
-    return;
+    return true;
   }
   Worker* w = new_worker();
   if (!w) {
     if (constrained) --g_constrained;
     logf("ikernel: workqueue: no worker available");
-    return;
+    return false;
   }
   w->constrained = constrained;
   w->active = true;
   w->req = rq;
-  if (int err = launch_thread(Start{{}, w->port, rq.upcall_flags, w})) {
+  if (int err = launch_thread(Start{{}, w->port, w->thread_key, rq.upcall_flags, w})) {
     // new_worker appended the last entry under g_wq_lock.
     g_workers[--g_nworkers] = nullptr;
     if (constrained) --g_constrained;
-    ipc::kobject_destroy(w->port);
-    ipc::port_deallocate(w->port);
+    ipc::thread_port_destroy(w->thread_key, w->port);
     vm::deallocate(w->stack_base, kWqStackSize + vm::kPage + kPthreadTOffset + g_reg.pthread_size);
     delete w;
     logf("ikernel: workqueue: thread failed %d", err);
-    return;
+    return false;
   }
   if (loader::macos_profile()) proc::publish_workqueue_count(g_nworkers);
   ILOG(kTrap, "  workq: new worker port %#x flags %#x", w->port, rq.upcall_flags);
+  return true;
 }
 
-Worker* worker_of(uint32_t port) {
+// All worker handoffs (including futex wakes) finish under g_wq_lock.
+// A retiring worker must leave both lists before releasing this lock.
+void remove_worker_locked(int index) {
+  Worker* w = g_workers[index];
+  if (!w->active) {
+    Worker** link = &g_idle;
+    while (*link && *link != w) link = &(*link)->next_idle;
+    if (!*link) fatal("workqueue: missing idle worker");
+    *link = w->next_idle;
+  }
+  if (w->constrained) --g_constrained;
+  g_workers[index] = g_workers[--g_nworkers];
+  g_workers[g_nworkers] = nullptr;
+  if (loader::macos_profile()) proc::publish_workqueue_count(g_nworkers);
+}
+
+int runnable_pending_locked() {
+  for (int i = 0; i < g_npending; ++i)
+    if (g_constrained < kMaxConstrained || !is_constrained(g_pending[i])) return i;
+  return -1;
+}
+
+void remove_pending_locked(int index) {
+  for (int i = index + 1; i < g_npending; ++i) g_pending[i - 1] = g_pending[i];
+  --g_npending;
+}
+
+// Never take the kevent lock under g_wq_lock. A manager may have
+// suppressed new notifications while it was running, so rescan on release.
+void release_delivery(Worker& w) {
+  if (w.manager) {
+    w.manager = false;
+    g_manager_busy.store(false, std::memory_order_release);
+    if (kevent::workq_pending(true)) kevent_request(true);
+  }
+  if (w.serving_wl) {
+    kevent::workloop_retire(w.serving_wl, w.thread_key);
+    w.serving_wl = 0;
+  }
+}
+
+void retire_worker(uint64_t key) {
+  if (!key) return;
+  Worker* leaving = nullptr;
+  {
+    Hold h(g_wq_lock);
+    for (int i = 0; i < g_nworkers; ++i) {
+      if (g_workers[i]->thread_key != key) continue;
+      leaving = g_workers[i];
+      remove_worker_locked(i);
+      // A direct termination bypasses park_until_request. Use this one
+      // free slot for the oldest eligible request. Leave it queued if
+      // the host cannot allocate a replacement yet.
+      int index = runnable_pending_locked();
+      if (index >= 0 && start_worker(g_pending[index])) remove_pending_locked(index);
+      break;
+    }
+  }
+  if (!leaving) return;  // ordinary pthread or already retired on idle timeout
+  if (owned_worker == leaving) owned_worker = nullptr;
+  release_delivery(*leaving);
+  delete leaving;
+}
+
+Worker* worker_of(const ThreadHost& th) {
   Hold h(g_wq_lock);
-  for (int i = 0; i < g_nworkers; ++i)
-    if (g_workers[i]->port == port) return g_workers[i];
+  for (int i = 0; i < g_nworkers; ++i) {
+    auto* w = g_workers[i];
+    if (w->thread_key != th.thread_key) continue;
+    w->port = th.thread_port;
+    return w;
+  }
   return nullptr;
 }
 
 // Hand cleanup back to libpthread, including TSD destructors and
 // bsdthread_terminate. Even a worker with no first delivery needs setup.
 void exit_worker(Worker* w, bool reuse, GuestRegs* r) {
+  // The old pthread entry, TSD and stack no longer belong to this image.
+  // The host exit path releases the detached record after the last wake.
+  if (exec_detached(w)) finish_host_thread();
+  if (owned_worker == w) owned_worker = nullptr;
   wq_regs(*w, 0x00040000 | 0x00004000 | 4, reuse, r);
   r->x[5] = UINT32_MAX;  // WORKQ_EXIT_THREAD_NKEVENT (-1)
   delete w;
@@ -480,19 +596,20 @@ void exit_worker(Worker* w, bool reuse, GuestRegs* r) {
 
 // Return false only after removing the idle worker from both lists.
 bool park_until_request(Worker* w) {
+  if (exec_detached(w)) return false;
+  release_delivery(*w);
   {
     Hold h(g_wq_lock);
+    if (exec_detached(w)) return false;
     if (w->constrained) {
       --g_constrained;
       w->constrained = false;
     }
     // A waiting request this thread may run: take it instead of parking.
-    for (int i = 0; i < g_npending; ++i) {
+    if (int i = runnable_pending_locked(); i >= 0) {
       bool c = is_constrained(g_pending[i]);
-      if (c && g_constrained >= kMaxConstrained) continue;
       w->req = g_pending[i];
-      for (int k = i + 1; k < g_npending; ++k) g_pending[k - 1] = g_pending[k];
-      --g_npending;
+      remove_pending_locked(i);
       if (c) ++g_constrained;
       w->constrained = c;
       return true;
@@ -515,7 +632,7 @@ bool park_until_request(Worker* w) {
     if (futex(&w->wake, FUTEX_WAIT_PRIVATE, 0, timeout) != -1 || errno != ETIMEDOUT) continue;
     Hold h(g_wq_lock);
     // A concurrent handoff owns the worker even when the wait timed out.
-    if (w->wake.load(std::memory_order_acquire)) return true;
+    if (w->wake.load(std::memory_order_acquire)) return !exec_detached(w);
     // Never leave a pending handoff without a worker. A new request after
     // removal takes the same lock and creates a worker through start_worker.
     if (!g_idle || (!g_idle->next_idle && (g_npending || ++lone_timeouts < 3))) continue;
@@ -524,19 +641,13 @@ bool park_until_request(Worker* w) {
       if (!clock_gettime(CLOCK_MONOTONIC, &now) &&
           g_coop.keep_warm(g_nworkers, uint64_t(now.tv_sec) * 1000000000 + now.tv_nsec)) continue;
     }
-    Worker** link = &g_idle;
-    while (*link && *link != w) link = &(*link)->next_idle;
-    if (!*link) fatal("workqueue: missing idle worker");
     int i = 0;
     while (i < g_nworkers && g_workers[i] != w) ++i;
     if (i == g_nworkers) fatal("workqueue: unregistered idle worker");
-    *link = w->next_idle;
-    g_workers[i] = g_workers[--g_nworkers];
-    g_workers[g_nworkers] = nullptr;
-    if (loader::macos_profile()) proc::publish_workqueue_count(g_nworkers);
+    remove_worker_locked(i);
     return false;
   }
-  return true;
+  return !exec_detached(w);
 }
 
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
@@ -545,6 +656,8 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
 }
 
 void restart(trap::Ctx& c, const GuestRegs& r) {
+  if (exec_detached(owned_worker)) finish_host_thread();
+  if (owned_worker) reset_worker_policy(*c.th,*owned_worker);
   auto& m = c.uc->uc_mcontext;
   for (int i = 0; i < 31; ++i) m.regs[i] = 0;
   for (int i = 0; i < 8; ++i) m.regs[i] = r.x[i];
@@ -559,7 +672,12 @@ void restart(trap::Ctx& c, const GuestRegs& r) {
 // events at once if there are some, else park until a request arrives and restart
 // _pthread_wqthread with REUSE by rewriting the saved context.
 void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_thread, bool workloop = false) {
-  Worker* w = worker_of(c.th->thread_port);
+  // A reused host worker must not give its next dispatch item a private cwd.
+  path::clear_thread_cwd();
+  ipc::clear_worker_voucher(__atomic_load_n(&c.th->thread_key,__ATOMIC_ACQUIRE));
+  if (loader::macos_profile()) mac_qos::reset(*c.th,0);
+  Worker* w = worker_of(*c.th);
+  if (exec_detached(owned_worker)) finish_host_thread();
   if (!w) fatal("workqueue: unknown worker %#x", c.th->thread_port);
   GuestRegs r;
   if (workloop) {
@@ -601,17 +719,15 @@ uint64_t cooperative_service_activity() {
 void workloop_request(uint64_t id, int32_t qos) {
   // Called with the kevent lock held; one request per idle workloop (it is marked as
   // being served when a thread collects it).
-  uint32_t q = 4;
-  uint32_t qos_bits = static_cast<uint32_t>((static_cast<uint32_t>(qos) >> 8) & 0x3fff);
-  if (qos_bits) q = static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1;
+  const auto priority=qos_nice::decode_workq_request_qos(uint32_t(qos));
+  const auto q=priority.upcall_qos;
   ILOG(kTrap, "  workq: workloop %#llx request qos %u", (unsigned long long)id, q);
   Hold h(g_wq_lock);
-  Request rq{0x00040000 | 0x00004000 | q | kFlagKevent | kFlagWorkloop, id};
+  Request rq{0x00040000 | 0x00004000 | q | kFlagKevent | kFlagWorkloop,id,priority.sched_qos};
   start_worker(rq);
 }
 
-void reset_after_fork() {
-  new (&g_wq_lock) Lock();
+static void reset_workers() {
   g_idle = nullptr;
   g_coop = {};
   g_peer_activity.store(0, std::memory_order_relaxed);
@@ -626,27 +742,76 @@ void reset_after_fork() {
   // The parent's event manager is absent from this new workqueue.
   // A stale busy flag would suppress every subsequent manager request.
   g_manager_busy.store(false);
+}
+
+void reset_after_fork() {
+  new (&g_wq_lock) Lock();
+  owned_worker = nullptr;
+  g_exec_draining = false;
+  reset_workers();
   threads_retired_reset();
 }
 
+void registered() {
+  Hold h(g_wq_lock);
+  g_exec_draining = false;
+}
+
+void discard_exec_worker() {
+  if (!owned_worker) return;
+  {
+    // Never free the futex address while the exec thread can still use it.
+    Hold h(g_wq_lock);
+    if (!exec_detached(owned_worker)) return;
+  }
+  delete owned_worker;
+  owned_worker = nullptr;
+}
+
 void kill_others() {
-  if (loader::macos_profile()) retire_previous_image_threads();
-  else ILOG(kMissing, "execve: other threads of the old image are not stopped");
+  if (loader::macos_profile()) {
+    {
+      Hold h(g_wq_lock);
+      g_exec_draining = true;
+      // The worker may still be starting, in a trap, or asleep in its
+      // own futex. Hand its record back to that host thread. A real
+      // fork has no peers and must never signal inherited workers.
+      for (int i = 0; i < g_nworkers; ++i) {
+        Worker* w = g_workers[i];
+        g_workers[i] = nullptr;
+        w->wake.store(kExecWake, std::memory_order_release);
+        if (!w->active) futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
+      }
+      reset_workers();
+    }
+    discard_exec_worker();  // exec may itself be called from a worker
+    retire_previous_image_threads();
+    ipc::thread_ports_exec();
+  }
+  else {
+    ILOG(kMissing, "execve: other threads of the old image are not stopped");
+    reset_after_fork();
+  }
 }
 
 void kevent_request(bool manager) {
   if (manager && g_manager_busy.load()) return;  // the busy manager collects on return
-  bool expected = false;
-  if (!g_kevent_requested[manager].compare_exchange_strong(expected, true)) return;
-  ILOG(kTrap, "  workq: kevent request%s", manager ? " (manager)" : "");
+  if (g_kevent_requested[manager].load()) return;
   Hold h(g_wq_lock);
+  if (g_exec_draining || g_kevent_requested[manager].exchange(true)) return;
+  ILOG(kTrap, "  workq: kevent request%s", manager ? " (manager)" : "");
   // The manager thread carries no QoS; a kevent thread runs at default QoS (4).
-  start_worker(Request{manager ? (0x00040000 | kFlagKevent | kFlagManager)
-                               : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
+  const int pending = g_npending;
+  if (!start_worker(Request{manager ? (0x00040000 | kFlagKevent | kFlagManager)
+                                     : (0x00040000 | 0x00004000 | 4 | kFlagKevent)}) &&
+      pending == g_npending)
+    g_kevent_requested[manager].store(false);
 }
 
 int spawn(const GuestRegs& r, uint32_t port) {
-  return launch_thread(Start{r, port});
+  uint64_t key = 0;
+  if (ipc::kobject_of(port, &key, true) != mig::Kobj::kThread) return EINVAL;
+  return launch_thread(Start{r, port, key});
 }
 
 // bsdthread_create(func, func_arg, stack, pthread, flags)
@@ -657,7 +822,9 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   if (!(flags & 0x01000000)) return trap::Sys::fail(darwin::EINVAL_);  // PTHREAD_START_CUSTOM
   flags &= ~0x20000000u;                                               // SUSPENDED
   flags |= 0x10000000;                                                 // TSD_BASE_SET
-  uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
+  uint64_t key = 0;
+  uint32_t port = ipc::thread_port_create(key);
+  if (!port) return trap::Sys::fail(darwin::EAGAIN_);
   GuestRegs r{};
   r.pc = g_reg.thread_start;
   r.x[0] = a[3];  // pthread_t
@@ -692,10 +859,10 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   // to tell a running thread from an exited one.
   auto* port_slot = reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset);
   *port_slot = port;
-  if (launch_thread(Start{r, port, 0, nullptr, suspended, publish_port})) {
+  const uint32_t mask=c.th ? c.th->signals.mask : 0;
+  if (launch_thread(Start{r,port,key,0,nullptr,suspended,publish_port,mask,mac_qos::initial(flags)})) {
     *port_slot = 0;
-    ipc::kobject_destroy(port);
-    ipc::port_deallocate(port);
+    ipc::thread_port_destroy(key, port);
     return trap::Sys::fail(darwin::EAGAIN_);
   }
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
@@ -709,9 +876,10 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   if (a[3]) ipc::semaphore_signal(static_cast<uint32_t>(a[3]), false);
   // The thread is gone: so is its port, and the right libpthread kept for it (a[2]) is
   // released, as XNU does here.
-  if (a[2]) {
-    ipc::kobject_destroy(static_cast<uint32_t>(a[2]));
-    ipc::port_deallocate(static_cast<uint32_t>(a[2]));
+  if (c.th) {
+    const auto key = __atomic_exchange_n(&c.th->thread_key, 0, __ATOMIC_ACQ_REL);
+    retire_worker(key);
+    ipc::thread_port_destroy(key, static_cast<uint32_t>(a[2]));
   }
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into
@@ -733,7 +901,7 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
       const bool cooperative = op == 0x030;
       if (cooperative && n > 1) return trap::Sys::fail(darwin::ENOTSUP_);
       if (cooperative && (a[3] & 0x80000000ull)) return trap::Sys::fail(darwin::EINVAL_);
-      Request rq{upcall_from_priority(a[3],cooperative)};
+      Request rq{upcall_from_priority(a[3],cooperative),0,qos_nice::decode_workq_request_qos(a[3]).sched_qos};
 #if defined(__OHOS__)
       if (cooperative && loader::macos_profile()) {
         const bool service = !strncmp(g_exe_path, "/usr/libexec/", 13) && !trap::has_terminal();

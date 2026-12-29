@@ -8,12 +8,16 @@
 #include "mac_pane_dependency.h"
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #if defined(MINE_ACCOUNT_WAITS)
 #include <string_view>
 #endif
 
 #include "mig.h"
+#include "memobj.h"
 #include "trap.h"
+
+namespace idroid::mac_exception { struct State; struct Fault; }
 
 namespace idroid::ipc {
 
@@ -28,9 +32,16 @@ inline constexpr int kMaxTasks = 512;
 // Creates the shared IPC tables (in the shared arena) and the first task.
 void init(int32_t pid);
 #if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
-uint32_t fileport_create(int fd);
+#define MINE_MAC_FILEPORTS 1
+#endif
+#if defined(MINE_MAC_FILEPORTS)
+// Returns a host errno, or zero after publishing the new send right.
+int fileport_create(int fd, uint64_t name_out);
 int fileport_take(uint32_t name);
 #endif
+// Spawn captures only a queue generation. Return Darwin errno, not a host fd.
+int fileport_for_spawn(uint32_t name,uint64_t& token);
+int install_spawn_fileport(uint64_t token,int target,bool setexec);
 using PressureHook = void (*)(const pressure::Pending&);
 void bind_pressure_input(int fd);
 bool report_login_stall(bool window=false);
@@ -39,8 +50,15 @@ bool host_memory_normal();
 bool pace_new_window(uint64_t now);
 bool trimming_caches();
 bool launch_headroom_low(uint64_t now);
+int memory_available_percent();
+uint64_t memory_available_bytes(uint64_t resident);
+uint64_t self_memory_available_bytes();
 uint32_t memory_pressure_level();
+uint8_t pte_pressure_level();
+void request_pte_trim();
 bool watch_pressure(PressureHook hook);
+void watch_network();
+void network_changed();
 #if defined(MINE_ACCOUNT_WAITS)
 void account_wait_image(std::string_view image);
 #endif
@@ -48,6 +66,7 @@ void account_wait_image(std::string_view image);
 void watch_service_sleep();
 #endif
 int current_task();
+void publish_reclaim_buffer(int32_t expected_pid);
 bool is_current_task_port(uint32_t name);
 
 // Processes: a new task for a spawned child (inherits the parent's special ports), the
@@ -85,6 +104,12 @@ WaitPort inspect_wait(uint32_t name);
 uint32_t task_port_name(int task);
 int task_create_identity_token(int task, uint32_t* name);
 int task_identity_token_get_task_port(uint64_t identity, uint32_t flavor, uint32_t* name);
+enum class MemoryOwner { Invalid, None, Self, Other };
+struct MemoryRights {
+  MemoryOwner owner = MemoryOwner::Invalid;
+  memobj::Ledger ledger = memobj::Ledger::None;
+};
+MemoryRights memory_ownership_rights(uint32_t destination, uint64_t handle, uint32_t owner);
 int task_map_memory_entry(uint32_t task, uint32_t entry, uint64_t* addr, uint64_t size,
                           uint64_t mask, uint64_t offset, bool copy, int prot, int max_prot);
 // Task special ports (TASK_BOOTSTRAP_PORT 4, ...): get inserts a send right into this
@@ -101,16 +126,20 @@ void coalition_empty(uint64_t id);
 int registered_lookup(int task, uint32_t remote, uint32_t names[3]);
 int registered_replace(int task, uint32_t remote, const uint32_t* names, uint32_t count);
 int registered_set(int task, int which, uint32_t name);
-// For lookup/swap supply zeroed names[32] and result[1+3*32], or null for set.
-int task_exception_ports(int task, uint32_t remote, uint32_t mask, bool update,
-                         uint32_t name, uint32_t behavior, uint32_t flavor,
-                         uint32_t* names, uint32_t* result);
+bool exception_has_handler(uint64_t thread_key, uint32_t type);
+bool exception_raise(uint64_t thread_key, uint64_t thread_id, const mac_exception::Fault& fault,
+                     mac_exception::State& state);
 
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
-// timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
-uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
+uint64_t eventlink_signal(uint32_t name);
+uint64_t eventlink_wait(uint32_t name, uint64_t& count, bool signal, int64_t timeout_ns, ThreadHost* th);
+// timeout_ns < 0: forever. A retiring image returns KERN_ABORTED.
+uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, ThreadHost* th = nullptr,
+                        std::optional<uint32_t> signal = std::nullopt);
+// Called with the host thread registry pinned. Never takes the IPC lock.
+void retire_mach_wait(ThreadHost& th);
 
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
@@ -126,8 +155,14 @@ bool io_iterator_valid(uint64_t token);
 // send right can disappear in a different task, including during exit.
 uint32_t io_client_port(uint64_t* token, bool* sweep);
 bool io_client_alive(uint64_t token);
-// Ends the kernel object of this task that `name` stands for (a thread, a semaphore).
-void kobject_destroy(uint32_t name);
+// Thread identity survives dropping and reacquiring the last local send
+// right. Only consume the supplied pthread right if it still names this key.
+uint32_t thread_port_create(uint64_t& key);
+uint32_t thread_port_copyout(uint64_t key);
+void thread_port_destroy(uint64_t key, uint32_t name);
+void clear_worker_voucher(uint64_t key);
+bool set_self_voucher(ThreadHost* caller,uint32_t name);
+void thread_ports_exec();
 // The kernel object behind a name (kNone if it is not one).
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr, bool require_send = false);
 
@@ -137,13 +172,20 @@ enum : uint32_t {
   MACH_SEND_INVALID_DATA = 0x10000002,
   MACH_SEND_INVALID_DEST = 0x10000003,
   MACH_SEND_TIMED_OUT = 0x10000004,
-  MACH_SEND_INVALID_RIGHT = 0x10000007,
+  MACH_SEND_INVALID_VOUCHER = 0x10000005,
+  MACH_SEND_INTERRUPTED = 0x10000007,
+  MACH_SEND_MSG_TOO_SMALL = 0x10000008,
+  MACH_SEND_INVALID_REPLY = 0x10000009,
+  MACH_SEND_INVALID_RIGHT = 0x1000000a,
+  MACH_SEND_TOO_LARGE = 0x1000000e,
   MACH_SEND_INVALID_HEADER = 0x10000010,
   MACH_RCV_INVALID_NAME = 0x10004002,
   MACH_RCV_TIMED_OUT = 0x10004003,
   MACH_RCV_TOO_LARGE = 0x10004004,
   MACH_RCV_INTERRUPTED = 0x10004005,
   MACH_RCV_PORT_DIED = 0x10004009,
+  MACH_RCV_BODY_ERROR = 0x1000400c,
+  MACH_MSG_VM_SPACE = 0x00001000,
 };
 
 // Port rights (mach_port_type_t bits).
@@ -158,9 +200,9 @@ enum : uint32_t {
 // --- name space -------------------------------------------------------------------
 uint32_t port_allocate(uint32_t right, int* kr_out = nullptr);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
 uint32_t port_construct(uint64_t options_ptr, uint64_t context, int* kr_out = nullptr);
-int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
-int port_deallocate(uint32_t name);
-int port_mod_refs(uint32_t name, uint32_t right, int32_t delta);
+int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard, uint32_t task=kTaskName);
+int port_deallocate(uint32_t name, uint32_t task=kTaskName);
+int port_mod_refs(uint32_t name, uint32_t right, int32_t delta, uint32_t task=kTaskName);
 // Mach port metadata. No descriptor transfer, copyout, or dequeue.
 struct PeekInfo {
   uint32_t seqno, size, id, count;
@@ -174,8 +216,9 @@ int port_insert_member(uint32_t name, uint32_t pset);
 int port_extract_member(uint32_t name, uint32_t pset);
 int port_type(uint32_t name, uint32_t* type);
 int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint32_t notify,
-                              uint32_t disposition, uint32_t* previous);
-int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr);
+                              uint32_t disposition, uint32_t* previous, uint32_t task=kTaskName);
+int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr,
+                        uint32_t task=kTaskName);
 int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count);
 int port_get_context(uint32_t name, uint64_t* context);
 int port_set_context(uint32_t name, uint64_t context);

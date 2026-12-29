@@ -47,24 +47,28 @@ constexpr bool provider(std::string_view file, bool daemon) {
   return false;
 }
 
-// The binary plist uses four-byte references. A small dictionary stores
+// The binary cache uses four-byte references. Standalone plists can use
+// smaller references. A small dictionary stores
 // keys followed by values. Drop the matching pair without moving any other
 // object or changing its number, including shared strings and event values.
-inline bool remove_events(std::string& bytes, const Manifest& item) {
-  const size_t n = item.pairs;
-  if (!n || n >= 15 || item.slot >= n || item.dict >= bytes.size() ||
-      bytes.size() - item.dict < 1 + 8 * n ||
-      static_cast<unsigned char>(bytes[item.dict]) != 0xd0 + n) return false;
-  char* refs = bytes.data() + item.dict + 1;
+inline bool drop_pair(std::string& bytes, size_t dict, size_t slot, size_t n, size_t width) {
+  if ((width != 1 && width != 2 && width != 4) || !n || n >= 15 || slot >= n ||
+      dict >= bytes.size() || bytes.size() - dict < 1 + 2 * width * n ||
+      static_cast<unsigned char>(bytes[dict]) != 0xd0 + n) return false;
+  char* refs = bytes.data() + dict + 1;
   size_t used = 0;
   for (size_t i = 0; i < 2 * n; ++i) {
-    if (i == item.slot || i == n + item.slot) continue;
-    if (used != i) memcpy(refs + used * 4, refs + i * 4, 4);
+    if (i == slot || i == n + slot) continue;
+    if (used != i) memcpy(refs + used * width, refs + i * width, width);
     ++used;
   }
-  memset(refs + used * 4, 0, 8);
-  bytes[item.dict] = static_cast<char>(0xd0 + n - 1);
+  memset(refs + used * width, 0, 2 * width);
+  bytes[dict] = static_cast<char>(0xd0 + n - 1);
   return true;
+}
+
+inline bool remove_events(std::string& bytes, const Manifest& item) {
+  return drop_pair(bytes, item.dict, item.slot, item.pairs, 4);
 }
 
 // Caller discards the scratch buffer on failure. Never edit the user's

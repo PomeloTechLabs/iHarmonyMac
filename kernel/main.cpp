@@ -31,6 +31,7 @@
 #include "shm.h"
 #include "proc.h"
 #include "iosurface.h"
+#include "iokit.h"
 #include "memobj.h"
 #include "vm.h"
 
@@ -192,6 +193,9 @@ int main(int argc, char** argv) {
   vm::reserve_all();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  // Persist aks.key beside the guest rootfs on live macOS launchd boots so
+  // session cleanup in --scratch never discards the Keychain master key.
+  iokit::init_aks(root, (macos && !strcmp(program, "/sbin/launchd")) ? nullptr : scratch);
   if (macos) {
     loader::configure_macos_cache();
     vm::enable_macos_heap();
@@ -237,6 +241,7 @@ int main(int argc, char** argv) {
   proc::init_first(first_pid);
   memobj::init();
   iosurface::init();
+  iokit::init();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.
   if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
   install_signal_handlers();
@@ -254,7 +259,7 @@ int main(int argc, char** argv) {
     if (error || !image.entry) fatal("cannot map bare Mach-O: errno %d, entry %#llx", error,
                                     static_cast<unsigned long long>(image.entry));
     ThreadHost* thread = thread_prepare(false);
-    thread->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
+    thread->thread_port = ipc::thread_port_create(thread->thread_key);
     uint64_t lo, hi;
     threads::GuestRegs regs{};
     regs.sp = loader::build_stack(image, program, gargc, gargv, envs, &lo, &hi, thread->thread_port);

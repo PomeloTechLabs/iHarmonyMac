@@ -13,6 +13,8 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "cpu_topo.h"
+#include "mac_host_memory.h"
 #include "log.h"
 #include "vm.h"
 #include "mac_reuse.h"
@@ -107,11 +109,23 @@ void install() {
   }
   auto* rw = reinterpret_cast<uint8_t*>(vm::kCommpage);
   auto* ro = reinterpret_cast<uint8_t*>(vm::kCommpageRo);
-  int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+  int ncpu = cpu_topo::count();
   uint64_t caps = capabilities(ncpu);
-  struct sysinfo si;
-  sysinfo(&si);
-  uint64_t mem = static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  const auto ram = host_memory_stats::capacity();
+  const uint64_t mem = ram.visible();
+  // Report the actual inherited snapshot when publishing the commpage.
+  // Earlier boot output can roll off before the desktop becomes visible.
+  static bool cpu_reported = false;
+  if (!cpu_reported) {
+    cpu_topo::report();
+    cpu_reported = true;
+  }
+  if (ram.physical != mem) {
+    static bool reported=false;
+    if (!reported) ILOG(kLoad,"macOS desktop guest RAM visibleMiB=%llu hostMiB=%llu",
+                        (unsigned long long)(mem>>20),(unsigned long long)(ram.physical>>20));
+    reported=true;
+  }
 
   for (uint8_t* p : {rw, ro}) {
     memcpy(p + 0x000, "commpage 64-bit\0", 16);
@@ -122,7 +136,7 @@ void install() {
     put<uint8_t>(p, 0x024, 14);                        // user page shift 32
     put<uint8_t>(p, 0x025, 14);                        // user page shift 64
     put<uint16_t>(p, 0x026, 64);                       // cache line
-    put<uint8_t>(p, 0x02F, 1);                         // clusters
+    cpu_topo::publish(cpu_topo::info(),p);
     put<uint8_t>(p, 0x034, static_cast<uint8_t>(ncpu));
     put<uint8_t>(p, 0x035, static_cast<uint8_t>(ncpu));
     put<uint8_t>(p, 0x036, static_cast<uint8_t>(ncpu));

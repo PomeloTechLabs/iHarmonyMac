@@ -86,6 +86,24 @@ void* copy_executable(uint64_t addr, size_t rounded, int fd, uint64_t offset, si
                       bool shared = false);
 extern bool g_share_cache_text;
 bool shared_cache_text(uint64_t address, uint64_t length);
+bool fault_lazy_cache(uint64_t addr, uint64_t pc);
+bool prepare_cache_read(uint64_t addr, size_t len);
+bool prepare_cache_iov(const void* iov, int count);
+bool prepare_lazy_ro_protect(uint64_t addr, size_t len, bool pin_writable);
+uint32_t trim_idle_ptes();
+uint32_t lazy_mapped_chunks();
+void before_fork_lazy_cache();
+void after_fork_lazy_cache(bool is_child);
+void log_lazy_cache_stats();
+#else
+inline bool fault_lazy_cache(uint64_t, uint64_t) { return false; }
+inline bool prepare_cache_read(uint64_t, size_t) { return false; }
+inline bool prepare_cache_iov(const void*, int) { return false; }
+inline uint32_t trim_idle_ptes() { return 0; }
+inline uint32_t lazy_mapped_chunks() { return 0; }
+inline void before_fork_lazy_cache() {}
+inline void after_fork_lazy_cache(bool) {}
+inline void log_lazy_cache_stats() {}
 #endif
 // Maps a thin or universal arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out, mac_abi::Policy policy = {},

@@ -24,13 +24,14 @@ def main():
         "idle_flag": section(entry, "constexpr char kIdlePageoutFlag[]", "\n"),
         "idle_reset": section(entry, '  unsetenv("MINE_TEST_IDLE_PAGEOUT");', "\n"),
         "idle_policy": section(entry, "static void configure_idle_pageout(", "#endif"),
-        "activity": section(proc, "struct ServiceActivity {", "  static bool system_helper("),
         "pageout": section(proc, "void pageout_idle_service(", "// Caller holds no IPC lock. Fetch the batch"),
         "limits": "\n".join(re.findall(
             r"^constexpr int k(?:MaxProcs|DesktopBudget|DesktopApps|DesktopWeb|DesktopServices|"
             r"DesktopContent|DesktopSupport|ExtraServices|ExtraWeb) = [^;]+;", proc, re.M)),
         "capacity": section(proc, "static bool service_capacity(", "// Use only the dedicated command positions"),
         "request": section(proc, "static bool service_request(", "// The address field"),
+        "web_queue": section(proc, "  int32_t proxy{};\n  uint64_t queued{}, release_after{};",
+                             "  // Only retain the original overlap request."),
         "spawn_sample": section(proc, "    const bool user_child=pressure::DesktopUsage::sample_child("
                                       "self().pid,self().cred.euid);\n    const uint64_t capacity_time", "#endif"),
         "room": section(proc, "    const bool room = capacity && sample_time", "#endif"),
@@ -41,6 +42,7 @@ def main():
         "fork": section(proc, "    if (pslot<0 && pressure::DesktopUsage::extra_slots() && capacity &&", "#endif"),
         "window": section(proc, "  if (self().gui_client && self().launch_reserve.waiting_window() &&",
                           "#endif"),
+        "watch_state": section(ipc, "  uint64_t report_at=0, reclaim_due=0;", "#endif"),
         "watch": section(ipc, "    int64_t timeout=observe ? 5000000000LL : -1;",
                          "  }\n  return nullptr;"),
     }
@@ -60,6 +62,7 @@ TEST = r'''
 #include <string>
 #include <unistd.h>
 #include "mac_idle_pageout.h"
+#include "mac_memory_priority.h"
 #include "mac_pane_dependency.h"
 using namespace idroid;
 using Usage=pressure::DesktopUsage;
@@ -122,6 +125,64 @@ int claim(bool forked,bool queue_proxy=false,bool socket_child=false) {
 }
 // Run the actual parked xpcproxy loop. There is no timer or parent /proc
 // scanner publishing the child until it enters the guest.
+namespace web_queue_test {
+struct Guard {
+  static constexpr auto second=pressure::SessionTrim::second;
+  uint64_t admitted_at{},admitted_owner{};
+  bool waiting(uint64_t,uint64_t) const {return false;}
+  bool recovering(uint64_t,uint64_t,unsigned,unsigned,uint64_t) const {return false;}
+  static bool local_overlap(unsigned,unsigned,unsigned,uint64_t) {return false;}
+  static uint64_t page_watermark(unsigned) {return 3968ull<<10;}
+  @web_queue@
+};
+void verify() {
+  struct Proc {
+    int pid{};
+    bool used=true,exited=false,gui_client=false,content_worker=false;
+    uint64_t coalition[2]{},content_owner{},content_birth{};
+  } tasks[3]{};
+  constexpr auto s=Guard::second;
+  Usage::configure_for_ram(24449264);
+  Usage usage{3103ull<<10,164,164,292ull<<10,4*s};
+  tasks[0].gui_client=true;
+  tasks[0].coalition[0]=71;
+  tasks[1].content_worker=true;
+  tasks[1].content_owner=71;
+  tasks[1].content_birth=s;
+  const auto after=pressure::SessionTrim::second_page_after(tasks,71,4*s,usage,640);
+  assert(after==7*s);
+  Guard guard{};
+  guard.park(4*s,42,false,after);
+  tasks[2]=tasks[1]; tasks[2].pid=42; tasks[2].content_birth=0;
+  // Pro S navigation: another request 133 ms after parking the second
+  // proxy. The existing pair timer alone does not detect this case.
+  constexpr auto next=4*s+133000000;
+  assert(!pressure::SessionTrim::second_page_after(tasks,71,next,usage,640));
+  assert(guard.queued_pair_for(&tasks[2],71,next));
+  assert(!guard.queued_pair_for(&tasks[2],72,next));
+  assert(!guard.queued_pair_for(&tasks[1],71,next));
+  assert(!guard.queued_pair_for<Proc>(nullptr,71,next));
+  assert(!guard.queued_pair_for(&tasks[2],71,4*s-1));
+  assert(!guard.queued_pair_for(&tasks[2],71,14*s));
+  tasks[2].content_birth=next;
+  assert(!guard.queued_pair_for(&tasks[2],71,next));
+  tasks[2].content_birth=0;
+  tasks[2].exited=true; assert(!guard.queued_pair_for(&tasks[2],71,next));
+  tasks[2].exited=false;
+  auto ready=[&](uint64_t now,unsigned measured=165,bool room=true) {
+    return guard.can_release(tasks,now,71,165,measured,usage.kib,room);
+  };
+  assert(!ready(7*s-1) && ready(7*s) && !ready(14*s));
+  assert(!ready(7*s,164) && !ready(7*s,165,false));
+  tasks[1].exited=true; assert(ready(5*s));
+  tasks[0].exited=true; assert(!ready(7*s));
+  guard.forget_proxy(41); assert(guard.proxy==42);
+  guard.forget_proxy(42); assert(!guard.proxy && !guard.release_after);
+  assert(!guard.queued_pair_for(&tasks[2],71,next));
+  guard.park(4*s,42,false);
+  assert(!guard.queued_pair_for(&tasks[2],71,next));
+}
+}
 namespace queue_test {
 constexpr uint64_t second=1000000000ull, start=40*second, mib=1<<20;
 struct Proc {
@@ -245,8 +306,7 @@ namespace paging_test {
 using DesktopBudget=task_memory::ServiceBudget<1>;
 using idle_pageout::second;
 using idle_pageout::chunk;
-@activity@
-};
+using proc::ServiceActivity;
 struct Proc {
   bool used=true,exited=false,task_gone=false,gui_client=false,content_worker=false;
   bool tty_inode=false,suspend_count=false,desktop_shell=false;
@@ -254,6 +314,7 @@ struct Proc {
   uint64_t start_ticks=23;
   std::atomic<unsigned> execs{};
   ServiceActivity activity{};
+  proc::MemoryPriority memory{};
   const char* path="/System/Library/CoreServices/iconservicesagent";
 } task;
 Proc& self() { return task; }
@@ -263,7 +324,7 @@ struct Desktop {
   struct { DesktopBudget::Key key; uint64_t stamp; task_memory::Sample memory; } report[1]{};
   std::atomic<uint64_t> action_ns{};
 } desktop, *g=&desktop;
-bool wake, replace;
+bool wake, replace, claim;
 std::atomic<uint32_t> events{};
 namespace shm { using queue_test::shm::Hold; }
 namespace ipc {
@@ -274,6 +335,10 @@ Queue service_queues(int t,int pid,unsigned max_names) {
   assert(!queue_test::locked && t==7 && pid==13 && max_names==1024);
   if (wake) ++events;
   if (replace) ++task.execs;
+  if (claim) {
+    task.memory.manage(true,task.activity,tick);
+    assert(!task.memory.set({90,0,0},true,task.activity,tick));
+  }
   return q;
 }
 }
@@ -348,6 +413,15 @@ void verify() {
   assert(calls==1 && gate.resident==3);
   for (unsigned i=0;i<17;++i) step();
   assert(calls==2 && gate.attempts==2);
+  // A priority assertion arriving during the unlocked queue inspection
+  // must veto the final pageout submission. Restart aging on release.
+  ++task.execs;
+  for (unsigned i=0;i<16;++i) step();
+  claim=true;step();claim=false;
+  assert(task.memory.assertion==90 && calls==2 && gate.attempts==2);
+  assert(!task.memory.set({0,0,0},true,task.activity,tick));
+  for (unsigned i=0;i<15;++i) step();
+  assert(calls==2);
   assert(!reuse::unmap(raw,4*chunk));
   reuse::reset();
   reuse::enabled=false;
@@ -359,18 +433,53 @@ namespace watch_test {
 struct State {
   unsigned idle_gate{};
   std::atomic<bool> trim_active{};
+  std::atomic<uint8_t> pte_pressure{0};
+  std::atomic<uint32_t> pte_trim_gen{0};
+  std::atomic<uint32_t> host_pressure{pressure::normal};
   std::atomic<uint64_t> volatile_advised{};
+  std::atomic<unsigned> reclaim_errors{},reclaim_slots{};
+  std::atomic<uint64_t> reclaim_bytes{},reclaim_unknown{},reclaim_resident{};
   std::atomic<unsigned> events{}, waiters{};
 } t, *g=&t;
+bool trimming_caches() { return g->trim_active.load(); }
+namespace reclaim {
+unsigned drains;
+int result;
+bool enabled=true;
+bool adaptive() { return enabled; }
+uint64_t image=1;
+uint64_t generation() { return image; }
+struct Batch { unsigned slots; uint64_t bytes,unmeasured,before,after; };
+int drain(Batch& b,bool pressure_only,uint64_t expected) {
+  assert(pressure_only && expected);
+  if (expected!=generation()) return 0;
+  ++drains;
+  if (!result) b={3,65536,16384,32768,4096};
+  return result;
+}
+}
 struct Pending { bool latest(unsigned) const { return warned; } bool warned=false; } pending;
 namespace inherited_text {
 struct { std::atomic<uint64_t> deadline{}; void expire(uint64_t) {} } slot;
 uint64_t now() { return tick; }
 }
 unsigned reports, polls, sleeps;
-uint64_t report_at;
+@watch_state@
+uint64_t cpu_ns=1;
+int read_cpu_clock(clockid_t id,timespec* ts) {
+  assert(id==CLOCK_PROCESS_CPUTIME_ID);
+  ts->tv_sec=cpu_ns/1000000000;
+  ts->tv_nsec=cpu_ns%1000000000;
+  return 0;
+}
+namespace loader {
+uint32_t chunks, trims;
+uint32_t lazy_mapped_chunks() { return chunks; }
+uint32_t trim_idle_ptes() { ++trims; return chunks; }
+}
 namespace vm { unsigned purge_volatile() { return 1; } }
 namespace proc {
+int self_pid() { return caller.pid; }
 void publish_service_memory() { ++reports; }
 void pageout_idle_service(unsigned& gate,const std::atomic<uint32_t>& events,uint32_t seq) {
   assert(events.load()==seq);
@@ -392,7 +501,9 @@ void step(bool sleep_now,bool report=true,bool paging=true) {
 #define __OHOS__ 1
 #define MINE_TECH_PREVIEW 1
 #define NDEBUG 1
+#define clock_gettime read_cpu_clock
 @watch@
+#undef clock_gettime
 #undef NDEBUG
 #undef MINE_TECH_PREVIEW
 #undef __OHOS__
@@ -413,6 +524,7 @@ void verify() {
     ++tick;
   }
   assert(t.volatile_advised==4);
+  assert(reclaim_due==reclaim::generation() && !reclaim::drains);
   t.trim_active=false;
   step(true);
   assert(reports==6 && polls==6 && sleeps==1 && !t.waiters && t.volatile_advised==4);
@@ -423,6 +535,177 @@ void verify() {
   tick+=period;
   step(true);
   assert(t.idle_gate==1 && reports==8 && sleeps==3);
+  assert(!reclaim_due && !reclaim::drains);
+  t.trim_active=true;
+  tick+=period;
+  step(true);
+  assert(!reclaim::drains && reclaim_due==reclaim::generation());
+  // An event won the idle check. Do not wait a whole reporting period
+  // once the watcher is free, or submit more than once in that period.
+  const auto deadline=report_at;
+  ++tick;
+  step(false);
+  assert(!reclaim::drains && reclaim_due==reclaim::generation());
+  t.events=0;
+  ++tick;
+  step(true);
+  assert(reclaim::drains==1 && t.reclaim_bytes==65536 && t.reclaim_slots==3 &&
+         t.reclaim_unknown==16384 && t.reclaim_resident==28672);
+  ++tick;
+  step(true);
+  assert(!reclaim_due && reclaim::drains==1 && report_at==deadline &&
+         reports==9 && polls==reports && !t.waiters);
+  t.trim_active=false;
+  t.host_pressure=pressure::warning;
+  reclaim::result=14;
+  tick=report_at;
+  step(true);
+  assert(reclaim::drains==2 && !t.reclaim_errors);
+  t.host_pressure=pressure::critical;
+  reclaim::result=2;
+  tick+=period;
+  step(true);
+  assert(reclaim::drains==3 && t.reclaim_errors==1 && t.reclaim_slots==3);
+  reclaim::enabled=false;
+  tick+=period;
+  step(true);
+  assert(reclaim::drains==3);
+  puts("PASS staggered pressure drain, event priority, lock contention and measured resident delta");
+  reclaim::enabled=true;
+  reclaim::result=0;
+  // Several missed periods still buy only one drain at the first
+  // natural idle point. The reporting and network clocks do not move.
+  const auto start_reports=reports;
+  for (unsigned i=0;i<4;++i) {
+    tick=report_at;
+    step(false);
+    assert(reclaim_due==reclaim::generation() && reclaim::drains==3);
+  }
+  const auto next=report_at;
+  ++tick;
+  step(true);
+  ++tick;
+  step(true);
+  assert(!reclaim_due && reclaim::drains==4 && reports==start_reports+4 &&
+         polls==reports && report_at==next && !t.waiters);
+  // Both a return to normal and a disconnected host channel invalidate
+  // pending work. A warning alone cannot revive it before the next tick.
+  for (uint32_t level : {uint32_t(pressure::normal),0u}) {
+    tick=report_at;
+    step(false);
+    assert(reclaim_due==reclaim::generation());
+    t.host_pressure=level;
+    ++tick;
+    step(true);
+    assert(!reclaim_due && reclaim::drains==4);
+    t.host_pressure=pressure::warning;
+    ++tick;
+    step(true);
+    assert(!reclaim_due && reclaim::drains==4);
+  }
+  t.host_pressure=0;
+  tick=report_at;
+  step(true);
+  assert(!reclaim_due && reclaim::drains==4);
+  // A busy watcher can span exec. The old image's opportunity must
+  // never be spent on the replacement's newly registered ring.
+  t.host_pressure=pressure::normal;
+  t.trim_active=true;
+  tick=report_at;
+  step(false);
+  assert(reclaim_due==reclaim::generation());
+  ++reclaim::image;
+  ++tick;
+  step(true);
+  assert(!reclaim_due && reclaim::drains==4);
+  tick=report_at;
+  step(true);
+  assert(!reclaim_due && reclaim::drains==5 && t.reclaim_slots==9 &&
+         t.reclaim_errors==1 && polls==reports && !t.waiters);
+  puts("PASS deferred pressure drain, one idle catch-up, host disconnect and exec isolation");
+  t.trim_active=false;
+  assert(!loader::trims);
+  for (unsigned ram : {12u,24u}) {
+    Usage::configure_for_ram(uint64_t(ram)<<20);
+    const unsigned before=loader::trims;
+    const unsigned minimum=ram==12 ? 4 : 6;
+    const uint64_t cooldown=(ram==12 ? 15 : 25)*queue_test::second;
+    auto sample=[&](uint64_t cpu_delta=0) {
+      tick=report_at;
+      cpu_ns+=cpu_delta;
+      step(true,true,false);
+    };
+    loader::chunks=minimum;
+    caller.pid=1;
+    pte_trim_eligible=-1;
+    pte_last_cpu_ns=pte_next_trim_ns=pte_quiet_ticks=0;
+    sample();
+    assert(!pte_trim_eligible && !pte_last_cpu_ns);
+    caller.pid=77;
+    pte_trim_eligible=-1;
+    --loader::chunks;
+    sample();
+    assert(pte_trim_eligible==1 && !pte_last_cpu_ns);
+    ++loader::chunks;
+    sample();  // establish a process CPU baseline
+    sample(15000000);
+    assert(!pte_quiet_ticks && loader::trims==before);
+    sample(14999999);
+    if (ram==24) {
+      assert(loader::trims==before && pte_quiet_ticks==1);
+      sample();
+    }
+    assert(loader::trims==before+1 && pte_next_trim_ns==tick+cooldown);
+    while (report_at<pte_next_trim_ns) sample();
+    assert(loader::trims==before+1);
+    ++t.events;
+    sample();
+    assert(loader::trims==before+1);  // an IPC wake takes priority
+    t.events=0;
+    sample();
+    assert(loader::trims==before+2);
+  }
+  // Verify HKIP PageTables pressure escalation (levels 1 & 2):
+  // shorter 1.5-2.0s poll period, launchd (pid 1) trimmed at level >= 1,
+  // and core processes trimmed at level >= 2 with faster cooldown.
+  Usage::configure_for_ram(12ull<<20);
+  {
+    const unsigned base_trims=loader::trims;
+    t.pte_pressure=1;
+    caller.pid=1;
+    pte_trim_eligible=-1;
+    pte_last_cpu_ns=pte_last_sample_ns=pte_next_trim_ns=pte_quiet_ticks=0;
+    pte_trim_seen=0;
+    pte_trim_init=false;
+    loader::chunks=32;
+    auto sample=[&](uint64_t cpu_delta=0) {
+      tick=report_at;
+      cpu_ns+=cpu_delta;
+      step(true,true,false);
+    };
+    sample();  // baseline for pid 1 under pte_pressure=1
+    assert(pte_trim_eligible==0 && pte_last_cpu_ns>0);
+    assert(report_at-tick==1500000000ull+(getpid()%500)*1000000ull);
+    sample(19000000);
+    assert(loader::trims==base_trims+1 && pte_next_trim_ns==tick+12*queue_test::second);
+    t.pte_pressure=2;
+    caller.pid=77;
+    pte_trim_eligible=1;
+    pte_last_cpu_ns=pte_last_sample_ns=pte_next_trim_ns=pte_quiet_ticks=0;
+    loader::chunks=4;
+    sample();
+    sample(35000000);  // under 40 ms urgent threshold
+    assert(loader::trims==base_trims+2 && pte_next_trim_ns==tick+3500000000ull);
+    // Verify broadcast urgent PTE trim fires immediately for idle processes
+    tick=pte_next_trim_ns+300000000ull;
+    t.pte_pressure=3;
+    t.pte_trim_gen.fetch_add(1);
+    step(true,true,false);
+    assert(loader::trims==base_trims+3 && pte_next_trim_ns==tick+2*queue_test::second);
+    t.pte_pressure=0;
+  }
+  Usage::reset_runtime_limits();
+  puts("PASS idle PTE trim eligibility, CPU activity, IPC wake and 12/24 GiB cooldowns");
 }
 }
 int main() {
@@ -511,6 +794,7 @@ int main() {
   watch_test::verify();
   setting_test::verify();
   paging_test::verify();
+  web_queue_test::verify();
   puts("First-run capacity, spawn and fork guards, idle paging, busy watcher, queued GUI and 64 overflow slots passed");
 }
 '''

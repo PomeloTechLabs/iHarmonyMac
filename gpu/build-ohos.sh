@@ -163,6 +163,7 @@ apply_once reims-vgpu reims-ohos-cache
 apply_once reims-vgpu reims-ohos-window
 apply_once reims-vgpu reims-ohos-pacing
 apply_once reims-vgpu reims-ohos-pool
+apply_once reims-vgpu reims-ohos-pretransform
 apply_once reims-vgpu reims-ohos-refresh
 if ! perf_memory_applied; then
   apply_once reims-vgpu reims-ohos-queue
@@ -264,7 +265,7 @@ fi
 apply_stack metal2vulkan metal2vulkan-ohos-vertex-half \
   metal2vulkan-ohos-legacy-fastpath metal2vulkan-ohos-static-opt \
   metal2vulkan-ohos-static-stencil-fix metal2vulkan-ohos-dynamic-dedup
-apply_once reims-vgpu reims-ohos-vertex-half
+apply_stack reims-vgpu reims-ohos-vertex-half reims-ohos-vertex-half-v200
 apply_once reims-vgpu reims-ohos-x90-perf
 # Keep the experimental worker out of the ordinary library, including
 # on incremental builds following an interrupted experiment.

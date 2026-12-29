@@ -7,8 +7,56 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace idroid::task_memory {
+
+// Fork-safe stack-buffered procfs read (no fopen/fgets/malloc).
+// Guest processes inherit host state via fork() without execve(); calling
+// stdio/jemalloc from background watcher threads races with concurrent fork().
+inline bool read_proc_file(const char* path, char* buf, size_t cap, size_t& out_len, int* err = nullptr) {
+  out_len = 0;
+  if (!path || !buf || cap < 2) return false;
+  int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    if (err) *err = errno;
+    return false;
+  }
+  size_t total = 0;
+  while (total < cap - 1) {
+    const ssize_t n = ::read(fd, buf + total, cap - 1 - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (err) *err = errno;
+      ::close(fd);
+      return false;
+    }
+    if (n == 0) break;
+    total += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  buf[total] = '\0';
+  out_len = total;
+  return total > 0;
+}
+
+template <typename Fn>
+inline bool for_each_line(const char* text, Fn&& fn) {
+  const char* p = text;
+  while (*p) {
+    const char* nl = strchr(p, '\n');
+    const size_t len = nl ? static_cast<size_t>(nl - p) : strlen(p);
+    char line[256];
+    const size_t copy = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
+    memcpy(line, p, copy);
+    line[copy] = '\0';
+    if (!fn(line)) return false;
+    if (!nl) break;
+    p = nl + 1;
+  }
+  return true;
+}
 
 struct Sample {
   uint64_t size{}, rss{}, peak{}, anon{}, file{}, swap{}, tables{};
@@ -106,6 +154,17 @@ struct ServiceBudget {
   static constexpr uint64_t unknown=20*1024, lifetime=12000000000ull;
   static constexpr uint64_t revisit_delay=1000000000ull, growth_kib=4*1024;
   static constexpr uint64_t window_kib=128*1024;
+  // Only used for a voluntary early hint with gaps elsewhere in the
+  // ledger. An old pid, proxy, pre-exec or pre-navigation report cannot
+  // identify a member of the current pool.
+  template<class P>
+  bool pool_member(unsigned i,const P& p,uint64_t now,uint64_t birth) const {
+    if (i>=N || !p.used || p.exited || p.task_gone || p.task<0 ||
+        p.host_pid<=0 || !p.start_ticks) return false;
+    const auto& e=data[i];
+    return e.time && e.time>=birth && e.time<=now && now-e.time<lifetime/2 &&
+           e.key==key(p) && e.anon;
+  }
   // The pressure observer needs only the latest unadjusted RssAnon.
   // Its samples must be newer than the ordinary admission ledger, which
   // can survive a full missed poll. Do not include swap, PTEs or credit.
@@ -498,16 +557,37 @@ inline uint64_t shared_anon(FILE* f, uint64_t expected, AnonReview* review=nullp
   if (review) *review=values;
   return values.credit(expected);
 }
+inline uint64_t shared_anon_text(const char* text, uint64_t expected, AnonReview* review=nullptr) {
+  if (review) *review={};
+  uint64_t anon=0, pss=0;
+  unsigned seen=0;
+  bool bad=false;
+  for_each_line(text, [&](const char* line) {
+    if (!strncmp(line,"Anonymous:",10)) {
+      if ((seen&1) || !kib(line+10,anon)) { bad=true; return false; }
+      seen|=1;
+    } else if (!strncmp(line,"Pss_Anon:",9)) {
+      if ((seen&2) || !kib(line+9,pss)) { bad=true; return false; }
+      seen|=2;
+    }
+    return true;
+  });
+  if (bad) return 0;
+  const AnonReview values{anon,pss,seen,0};
+  if (review) *review=values;
+  return values.credit(expected);
+}
 inline bool read_status(int host, Sample& out);
 inline uint64_t self_shared_anon(int host, const Sample& before, AnonReview& review) {
   if (host<=0 || !before.anon || before.anon>before.rss) return 0;
-  FILE* f=fopen("/proc/self/smaps_rollup","re");
-  if (!f) {
-    review={0,0,0,errno};
+  char buf[8192];
+  size_t len=0;
+  int err=0;
+  if (!read_proc_file("/proc/self/smaps_rollup", buf, sizeof buf, len, &err)) {
+    review={0,0,0,err};
     return 0;
   }
-  const auto result=shared_anon(f,before.anon,&review);
-  fclose(f);
+  const auto result=shared_anon_text(buf,before.anon,&review);
   if (result || review.error || review.seen!=3 || review.anon<=before.anon ||
       review.anon-before.anon<=AnonReview::guard || review.anon>before.size) return result;
   Sample after{};
@@ -534,12 +614,49 @@ inline uint64_t shared_swap(FILE* f, uint64_t expected) {
   if (ferror(f) || seen!=3 || swap!=expected || pss>=swap) return 0;
   return (swap-pss)/1024-1;
 }
+inline uint64_t shared_swap_text(const char* text, uint64_t expected) {
+  uint64_t swap=0, pss=0;
+  unsigned seen=0;
+  bool bad=false;
+  for_each_line(text, [&](const char* line) {
+    if (!strncmp(line,"Swap:",5)) {
+      if ((seen&1) || !kib(line+5,swap)) { bad=true; return false; }
+      seen|=1;
+    } else if (!strncmp(line,"SwapPss:",8)) {
+      if ((seen&2) || !kib(line+8,pss)) { bad=true; return false; }
+      seen|=2;
+    }
+    return true;
+  });
+  if (bad || seen!=3 || swap!=expected || pss>=swap) return 0;
+  return (swap-pss)/1024-1;
+}
 inline uint64_t self_shared_swap(uint64_t expected) {
-  FILE* f=fopen("/proc/self/smaps_rollup","re");
-  if (!f) return 0;
-  const auto result=shared_swap(f,expected);
-  fclose(f);
-  return result;
+  char buf[8192];
+  size_t len=0;
+  if (!read_proc_file("/proc/self/smaps_rollup", buf, sizeof buf, len)) return 0;
+  return shared_swap_text(buf, expected);
+}
+
+inline bool parse_line(const char* line, Sample& s, bool& have_rss, bool& have_anon) {
+  if (!strncmp(line, "VmSize:", 7)) {
+    if (!kib(line + 7, s.size)) return false;
+  } else if (!strncmp(line, "VmRSS:", 6)) {
+    if (!kib(line + 6, s.rss)) return false;
+    have_rss = true;
+  } else if (!strncmp(line, "VmHWM:", 6)) {
+    if (!kib(line + 6, s.peak)) return false;
+  } else if (!strncmp(line, "RssAnon:", 8)) {
+    if (!kib(line + 8, s.anon)) return false;
+    have_anon = true;
+  } else if (!strncmp(line, "RssFile:", 8)) {
+    if (!kib(line + 8, s.file)) return false;
+  } else if (!strncmp(line, "VmSwap:", 7)) {
+    if (!kib(line + 7, s.swap)) return false;
+  } else if (!strncmp(line, "VmPTE:", 6)) {
+    if (!kib(line + 6, s.tables)) return false;
+  }
+  return true;
 }
 
 inline bool parse(FILE* stream, Sample& out) {
@@ -547,25 +664,23 @@ inline bool parse(FILE* stream, Sample& out) {
   char line[256];
   bool have_rss = false, have_anon = false;
   while (fgets(line, sizeof line, stream)) {
-    if (!strncmp(line, "VmSize:", 7)) {
-      if (!kib(line + 7, s.size)) return false;
-    } else if (!strncmp(line, "VmRSS:", 6)) {
-      if (!kib(line + 6, s.rss)) return false;
-      have_rss = true;
-    } else if (!strncmp(line, "VmHWM:", 6)) {
-      if (!kib(line + 6, s.peak)) return false;
-    } else if (!strncmp(line, "RssAnon:", 8)) {
-      if (!kib(line + 8, s.anon)) return false;
-      have_anon = true;
-    } else if (!strncmp(line, "RssFile:", 8)) {
-      if (!kib(line + 8, s.file)) return false;
-    } else if (!strncmp(line, "VmSwap:", 7)) {
-      if (!kib(line + 7, s.swap)) return false;
-    } else if (!strncmp(line, "VmPTE:", 6)) {
-      if (!kib(line + 6, s.tables)) return false;
-    }
+    if (!parse_line(line, s, have_rss, have_anon)) return false;
   }
   if (ferror(stream) || !s.size || !have_rss || !have_anon ||
+      s.anon > UINT64_MAX - s.swap || s.anon + s.swap > UINT64_MAX - s.tables) return false;
+  if (s.peak < s.rss) s.peak = s.rss;
+  out = s;
+  return true;
+}
+
+inline bool parse_text(const char* text, Sample& out) {
+  Sample s{};
+  bool have_rss = false, have_anon = false;
+  if (!for_each_line(text, [&](const char* line) {
+        return parse_line(line, s, have_rss, have_anon);
+      }))
+    return false;
+  if (!s.size || !have_rss || !have_anon ||
       s.anon > UINT64_MAX - s.swap || s.anon + s.swap > UINT64_MAX - s.tables) return false;
   if (s.peak < s.rss) s.peak = s.rss;
   out = s;
@@ -576,11 +691,10 @@ inline bool read_status(int host, Sample& out) {
   if (host <= 0) return false;
   char path[64];
   snprintf(path, sizeof path, "/proc/%d/status", host);
-  FILE* stream = fopen(path, "re");
-  if (!stream) return false;
-  bool ok = parse(stream, out);
-  fclose(stream);
-  return ok;
+  char buf[8192];
+  size_t len = 0;
+  if (!read_proc_file(path, buf, sizeof buf, len)) return false;
+  return parse_text(buf, out);
 }
 
 // Counts are in natural_t words, including on arm64e. Return only complete
@@ -611,6 +725,22 @@ inline uint32_t pack(const Sample& s, int flavor, int32_t* out, uint32_t cap) {
     words[18] = s.footprint();
   }
   memcpy(out, words, n * sizeof(*out));
+  return n;
+}
+
+// arm64 task_vm_info is packed to four bytes. Emit whole revisions only.
+// Only the local task has a verified address envelope. A peer's memory
+// report cannot describe its extra guest ranges or the local allocator.
+inline uint32_t pack_local_vm(const Sample& s, int flavor, int32_t* out, uint32_t cap,
+                              uint64_t lo, uint64_t hi, uint64_t remaining) {
+  const auto base = pack(s, flavor, out, cap);
+  if (base != 38 || cap < 42 || hi <= lo) return base;
+  const uint32_t n = cap >= 93 ? 93 : cap >= 89 ? 89 : cap >= 87 ? 87 :
+                     cap >= 86 ? 86 : cap >= 84 ? 84 : 42;
+  memset(out + base, 0, (n - base) * sizeof(*out));
+  memcpy(out + 38, &lo, sizeof lo);
+  memcpy(out + 40, &hi, sizeof hi);
+  if (n >= 86) memcpy(out + 84, &remaining, sizeof remaining);
   return n;
 }
 } // namespace idroid::task_memory

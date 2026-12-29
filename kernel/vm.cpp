@@ -204,6 +204,29 @@ uint64_t first_used_in_range(uint64_t p, uint64_t n) {
   return UINT64_MAX;
 }
 
+// Returns the last used page index in [p, p + n), or UINT64_MAX if all n pages are free.
+uint64_t last_used_in_range(uint64_t p, uint64_t n) {
+  if (!n) return UINT64_MAX;
+  const uint64_t last = p + n - 1;
+  const uint64_t w_lo = p >> 6, w_hi = last >> 6;
+  if (w_lo == w_hi) {
+    const uint64_t mask = (n == 64 ? ~0ull : ((1ull << n) - 1)) << (p & 63);
+    const uint64_t v = g_bits[w_hi] & mask;
+    return v ? (w_hi << 6) + (63u - static_cast<uint64_t>(__builtin_clzll(v))) : UINT64_MAX;
+  }
+  const uint64_t hi_cnt = (last & 63) + 1;
+  const uint64_t hi_mask = hi_cnt == 64 ? ~0ull : ((1ull << hi_cnt) - 1);
+  if (uint64_t v = g_bits[w_hi] & hi_mask)
+    return (w_hi << 6) + (63u - static_cast<uint64_t>(__builtin_clzll(v)));
+  for (uint64_t w = w_hi; w-- > w_lo + 1;) {
+    if (g_bits[w]) return (w << 6) + (63u - static_cast<uint64_t>(__builtin_clzll(g_bits[w])));
+  }
+  const uint64_t lo_mask = ~0ull << (p & 63);
+  if (uint64_t v = g_bits[w_lo] & lo_mask)
+    return (w_lo << 6) + (63u - static_cast<uint64_t>(__builtin_clzll(v)));
+  return UINT64_MAX;
+}
+
 void set_range_bits(uint64_t p, uint64_t n, bool v) {
   if (!n) return;
   uint64_t end = p + n;
@@ -257,35 +280,49 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 // Pick a separate window at startup so the process and its children keep a
 // stable layout. NOREPLACE may act as a hint on old kernels. Never publish
 // such a relocated result. The 4 GiB granularity matches the PC classifier.
+// Prefer 256 GiB starting at 128 GiB (0x2000000000) so V8 CagedHeap (128 GiB)
+// + Chromium PartitionAlloc/Oilpan fit simultaneously while leaving [96 GiB, 128 GiB)
+// free for LazyCache RX shadow aliases.
 void reserve_wide() {
   constexpr uint64_t step = 4ull << 30;
-  static_assert(kGuestHi % step == 0 && kWideSize % step == 0);
-  auto attempt = [](uint64_t addr) {
+  constexpr uint64_t kPreferBase = 128ull << 30;  // 0x2000000000 (128 GiB aligned)
+  static_assert(kGuestHi % step == 0 && kMaxWideSize % step == 0);
+  auto attempt = [](uint64_t addr, uint64_t sz) {
     void* base = reinterpret_cast<void*>(addr);
-    void* p = reuse::map(base, kWideSize, PROT_NONE,
+    void* p = reuse::map(base, sz, PROT_NONE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (p == MAP_FAILED) return false;
     if (p != base) {
-      munmap(p, kWideSize);
+      munmap(p, sz);
       return false;
     }
     wide_start = addr;
+    wide_size = sz;
+    ILOG(kLoad, "macOS wide VA window %#llx+%llu GiB",
+         (unsigned long long)addr, (unsigned long long)(sz >> 30));
     return true;
   };
-  // Prefer a natural alignment for very large Mach allocations.
-  for (uint64_t a = kWideSize; a <= kMacHeapLo - kWideSize; a += kWideSize)
-    if (attempt(a)) return;
-  for (uint64_t a = kGuestHi; a <= kMacHeapLo - kWideSize; a += step)
-    if (a % kWideSize && attempt(a)) return;
+  constexpr uint64_t kSizes[] = {256ull << 30, 192ull << 30, 128ull << 30};
+  for (uint64_t sz : kSizes) {
+    if (kMacHeapLo < kGuestHi + sz) continue;
+    // Prefer 128 GiB-aligned starts >= 128 GiB first (keeps [96 GiB, 128 GiB) open for aliases).
+    for (uint64_t a = kPreferBase; a <= kMacHeapLo - sz; a += kPreferBase)
+      if (attempt(a, sz)) return;
+    // Then any 4 GiB-aligned start >= 128 GiB, then [kGuestHi, 128 GiB).
+    for (uint64_t a = kPreferBase; a <= kMacHeapLo - sz; a += step)
+      if ((a % kPreferBase) && attempt(a, sz)) return;
+    for (uint64_t a = kGuestHi; a < kPreferBase && a <= kMacHeapLo - sz; a += step)
+      if (attempt(a, sz)) return;
+  }
 }
 
 void reset_macos_heap() {
   if (wide_active.exchange(false, std::memory_order_acq_rel)) {
     void* base = reinterpret_cast<void*>(wide_start);
-    if (reuse::map(base, kWideSize, PROT_NONE,
+    if (reuse::map(base, wide_size, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != base)
       fatal("cannot reset large guest reservation");
-    set_range((wide_start - kGuestLo) / kPage, kWideSize / kPage, false);
+    set_range((wide_start - kGuestLo) / kPage, wide_size / kPage, false);
   }
   if (g_heap_start == 0) return;
   const uint64_t size = g_heap_end - g_heap_start;
@@ -395,6 +432,12 @@ void set_ro_cache_ranges(const Range* ranges, int nranges) {
   g_ro_lo = g_nro_ranges ? g_ro_ranges[0].lo : 0;
   g_ro_hi = g_nro_ranges ? g_ro_ranges[g_nro_ranges - 1].hi : 0;
   g_ro_dirty.store(false, std::memory_order_relaxed);
+}
+
+bool reclaimable_range(uint64_t addr, uint64_t len) {
+  return len && range_in_guest(addr, len) &&
+         (addr >= kNestingEnd || addr + len <= kNestingStart) &&
+         !overlaps_ro_cache(addr, len);
 }
 
 void note_ro_cache_write(uint64_t addr, uint64_t len) {
@@ -564,6 +607,7 @@ int zero_range(uint64_t addr, uint64_t len) {
 }
 
 void mark(uint64_t addr, uint64_t len, bool v, int prot) {
+  if (auto changed=sysv_change.load(std::memory_order_acquire)) changed(addr,len);
 #if defined(__OHOS__) && !defined(NDEBUG)
   if (v && len >= (128ull << 20) && addr < kHeapRangeHi && addr + len > kHeapRangeLo &&
       loader::arm64_application() && getenv("MINE_TEST_UI_WAITS")) {
@@ -600,11 +644,27 @@ bool is_free(uint64_t addr, uint64_t len) {
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
 }
 
+bool claim_if_free(uint64_t addr,uint64_t len) {
+  if (!len || ((addr|len)&(kPage-1)) || addr<kGuestLo || addr>=kMacHeapHi ||
+      len>kMacHeapHi-addr || !range_in_guest(addr,len)) return false;
+  Guard guard;
+  const auto p=(addr-kGuestLo)/kPage,n=len/kPage;
+  if (first_used_in_range(p,n)!=UINT64_MAX) return false;
+  set_range(p,n,true);
+  return true;
+}
+
 // The bitmap starts at 4 GiB. For alignments larger than that base,
 // rounding a bitmap index would produce a misaligned guest address.
 constexpr uint64_t aligned_page(uint64_t index, uint64_t step) {
   const uint64_t base = kGuestLo / kPage;
   return ((base + index + step - 1) & ~(step - 1)) - base;
+}
+
+constexpr uint64_t aligned_page_down(uint64_t index, uint64_t step) {
+  const uint64_t base = kGuestLo / kPage;
+  const uint64_t aligned = (base + index) & ~(step - 1);
+  return aligned >= base ? aligned - base : UINT64_MAX;
 }
 
 // Mach VM_FLAGS_ANYWHERE has a preferred address as well as a legal
@@ -614,7 +674,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align,
                   uint64_t floor, uint64_t ceiling) {
   uint64_t n = round_up(len) / kPage;
   if (n == 0) return 0;
-  if (align < kPage || align > kWideSize || (align & (align - 1))) return 0;
+  if (align < kPage || align > kMaxWideSize || (align & (align - 1))) return 0;
   uint64_t step = align / kPage;
   Guard g;
   auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
@@ -644,10 +704,28 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align,
     }
     return UINT64_MAX;
   };
+  auto search_high = [&](uint64_t from, uint64_t to) -> uint64_t {
+    if (to < from || n > to - from) return UINT64_MAX;
+    uint64_t p = aligned_page_down(to - n, step);
+    while (p != UINT64_MAX && p >= from) {
+      uint64_t hit = last_used_in_range(p, n);
+      if (hit == UINT64_MAX) {
+        set_range(p, n, true);
+        return kGuestLo + p * kPage;
+      }
+      if (hit < n || hit - n < from) break;
+      p = aligned_page_down(hit - n, step);
+    }
+    return UINT64_MAX;
+  };
   auto search_wide = [&]() -> uint64_t {
-    if (len > kWideSize || !wide_start) return 0;
+    if (!wide_start || !wide_size || len > wide_size) return 0;
     const uint64_t first = (wide_start - kGuestLo) / kPage;
-    uint64_t found = search(first, first + kWideSize / kPage);
+    const uint64_t last = first + wide_size / kPage;
+    // Pack sub-128 GiB Chromium/PartitionAlloc/Oilpan cages top-down when the wide
+    // window is >= 192 GiB so the naturally 128 GiB-aligned bottom stays free for V8.
+    const bool high_to_low = len < (128ull << 30) && wide_size >= (192ull << 30);
+    uint64_t found = high_to_low ? search_high(first, last) : search(first, last);
     if (found != UINT64_MAX) wide_active.store(true, std::memory_order_release);
     return found == UINT64_MAX ? 0 : found;
   };
@@ -658,7 +736,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align,
   const bool wide_eligible = !bounded && g_macos_heap_enabled && hint != kHeapRangeLo;
   if (wide_eligible &&
       (len >= kGuestHi - kNestingEnd ||
-       (wide_start && hint >= wide_start && hint < wide_start + kWideSize &&
+       (wide_start && wide_size && hint >= wide_start && hint < wide_start + wide_size &&
         (len >= (4ull << 30) || wide_base())))) {
     return search_wide();
   }
@@ -722,6 +800,42 @@ void release(uint64_t addr, uint64_t len) {
   mark(addr, len, false);
 }
 
+// The background consumer has no authority to drop a replacement
+// mapping. Never call release() or enter memobj while holding reuse::busy.
+// Complex mappings remain queued for the application's synchronous flush.
+int reclaim_private(uint64_t addr,uint64_t len,uint64_t ticket,bool unmap) {
+  if (!len || len>(16ull<<20) || ((addr|len)&(kPage-1)) ||
+      !reclaimable_range(addr,len)) return 4;
+  std::unique_lock shared(g_share_lock,std::try_to_lock);
+  if (!shared || g_lock.test_and_set(std::memory_order_acquire)) return 14;
+  struct Unlock { ~Unlock() { g_lock.clear(std::memory_order_release); } } unlock;
+  const auto end=addr+len;
+  auto it=g_purgable.lower_bound(addr);
+  if ((it!=g_purgable.end() && it->first<end) ||
+      (it!=g_purgable.begin() && std::prev(it)->second.end>addr)) return 14;
+  if (unmap && (sysv_change.load(std::memory_order_acquire) ||
+                allowed(addr,end)!=7 || !page_history<PageHistory::Check>(addr,len))) return 14;
+  void* base=reinterpret_cast<void*>(addr);
+  int kr=14;
+  const bool accepted=reuse::discard(addr,len,[&] {
+    if (reuse::writers || ticket!=reuse::serial) return false;
+    kr=1;
+    if (!unmap) return ::madvise(base,len,MADV_DONTNEED)==0;
+    // Replace, retire ownership and clear the allocation bits together.
+    // No bitmap, cursor or accounting change on a refused host mapping.
+    if (::mmap(base,len,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0)!=base)
+      return false;
+    ++reuse::serial;
+    reuse::ranges.retire(addr,end);
+    const uint64_t p=(addr-kGuestLo)/kPage, n=len/kPage;
+    set_range(p,n,false);
+    if (g_alloc_cur==p+n) g_alloc_cur=p;
+    if (g_heap_cur==p+n) g_heap_cur=p;
+    return true;
+  });
+  return accepted ? 0 : kr;
+}
+
 static bool report_reservations;
 void trace_reservations(bool enabled) { report_reservations = enabled; }
 
@@ -773,9 +887,9 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
                        (large_data || (prot == PROT_NONE &&
                         (align > kGuestLo || len > kDefaultRangeEnd - kAllocHint)));
     const uint64_t lo = upper ? kNestingEnd : (heap ? kHeapRangeLo : kGuestLo);
-    const bool wide_upper = upper && wide_start && len >= (4ull << 30);
+    const bool wide_upper = upper && wide_start && wide_size && len >= (4ull << 30);
     const uint64_t hi = upper ? (wide_upper ?
-                                wide_start + kWideSize : kGuestHi)
+                                wide_start + wide_size : kGuestHi)
                               : (heap ? kHeapRangeHi : kDefaultRangeEnd);
     const uint64_t start = upper ? kNestingEnd : (heap ? kHeapRangeLo : kAllocHint);
     uint64_t hint = (addr >= lo && addr < hi && len <= hi - addr) ? addr : start;
@@ -809,7 +923,10 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   if (!(flags & 1)) retire_purgable(addr, len);
   memobj::on_unmap(addr, len);
-  const int mflags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | (prot == PROT_NONE ? MAP_NORESERVE : 0);
+  // Darwin virtual allocations are demand-paged without Linux commit accounting;
+  // omitting MAP_NORESERVE causes multi-GiB reservations (e.g. WebKit Gigacage)
+  // to inflate /proc/meminfo Committed_AS past the host kernel OOM threshold.
+  const int mflags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE;
   if (reuse::map(reinterpret_cast<void*>(addr), len, prot, mflags, -1, 0, true) == MAP_FAILED) {
 #if defined(__OHOS__) && !defined(NDEBUG)
     if (loader::arm64_application() && getenv("MINE_TEST_UI_WAITS"))
@@ -841,6 +958,9 @@ int protect(uint64_t a, uint64_t size, int prot) {
   if (!range_in_guest(addr, len)) return 1;
 #if defined(__OHOS__)
   if ((prot & PROT_WRITE) && loader::shared_cache_text(addr, len)) return 2;
+  if (prot & (PROT_READ | PROT_WRITE)) {
+    if (!loader::prepare_lazy_ro_protect(addr, len, (prot & PROT_WRITE) != 0)) return 2;
+  }
 #endif
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
   if (prot == PROT_READ && loader::arm64_application()) loader::bind_cfstrings(addr, len);
@@ -861,6 +981,9 @@ int deallocate(uint64_t a, uint64_t size) {
 bool write_code(uint64_t addr, const void* bytes, size_t n) {
   uint64_t page = round_down(addr), len = round_up(addr + n) - page;
   note_may_execute(page, len);
+#if defined(__OHOS__)
+  if (!loader::prepare_lazy_ro_protect(page, len, true)) return false;
+#endif
   memobj::prepare_write(page, len);
   note_ro_cache_write(page, len);
   void* at = reinterpret_cast<void*>(page);
@@ -912,6 +1035,9 @@ void reset_protection_lock() {
 bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   retire_purgable(addr, len);
   if (prot & PROT_EXEC) note_may_execute(addr, len);
+#if defined(__OHOS__)
+  if (!loader::prepare_lazy_ro_protect(addr, len, true)) return false;
+#endif
   memobj::prepare_write(addr, len);
   note_ro_cache_write(addr, len);
   int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
@@ -1028,6 +1154,9 @@ int mach_protect(uint64_t a, uint64_t size, bool maximum, int flags) {
 
   int host = 0;
   bool backed = false;
+#if defined(__OHOS__)
+  if (!loader::prepare_lazy_ro_protect(lo, len, (prot & PROT_WRITE) != 0 || copy)) return 2;
+#endif
   if (int kr = memobj::protection_info(lo, len, &host, &backed)) {
     // Reusing a former code address forces a full walk, but should not
     // make a combination of R, RW and NONE pages behave differently.
@@ -1071,8 +1200,15 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
 bool write_held(uint64_t addr) {
   if (addr < g_held_lo.load() || addr >= g_held_hi.load()) return false;
   while (g_holding.load() == 1) shm::wait(&g_holding, 1, 100 * 1000000ll);
-  // One taken while the range was held; a fault there long after it is another matter.
-  return monotonic_ns() - g_released_ns.load() < 2 * 1000000000ll;
+  // A delayed fault may arrive after the mapping was replaced. Each writer
+  // can have at most one such fault per release. A second fault belongs to
+  // the new mapping and must reach CoW or the guest's exception handler.
+  const auto released=g_released_ns.load();
+  static thread_local int64_t retried=0;
+  if (!released || released==retried || addr<g_held_lo.load() || addr>=g_held_hi.load() ||
+      monotonic_ns()-released>=2000000000ll) return false;
+  retried=released;
+  return true;
 }
 
 }  // namespace idroid::vm

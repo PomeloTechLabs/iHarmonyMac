@@ -3,8 +3,11 @@
 // guest memory copies and Unix sockets. Only process identity and unrelated
 // notification/VM hooks are supplied by the test.
 #include <cassert>
+#include <barrier>
 #include <filesystem>
+#include <poll.h>
 #include <sys/wait.h>
+#include <thread>
 #include "guest_context.h"
 #define MINE_DESKTOP_PROBE 1
 #include "bsd_net.cpp"
@@ -20,6 +23,16 @@ int create_host_thread(pthread_t* thread, const pthread_attr_t* attr, void* (*fn
 }
 namespace vm { uint64_t g_heap_start, g_heap_end; }
 namespace loader { bool macos_profile() { return true; } }
+// The cross-process IPC wake and watcher run in mac_resolver_events.
+namespace ipc { void watch_network() {} void network_changed() { std::abort(); } }
+namespace trap {
+bool delegate_allowed = false;
+bool entitlement(const char*, const char* key, char* out, size_t cap) {
+  assert(!strcmp(key, "com.apple.private.network.socket-delegate"));
+  snprintf(out, cap, "%s", delegate_allowed ? "true" : "");
+  return delegate_allowed;
+}
+}
 namespace memobj { bool prepare_write(uint64_t, uint64_t) { return false; } }
 namespace kevent {
 void socket_opened(int) {}
@@ -344,14 +357,58 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   empty(wifi);
   const mac_hardware::Sample online{-1,false,false,false,1,-1,1,0,269};
   host.publish(online, {4, "test", -61, 5180});
+  // IO80211 expects exactly 0x250 bytes after the interface. Assert the
+  // wire format independently of the producer, including every absent field.
+  auto signal_event = [&](int fd, int signal, const char* name = "wifi12", uint32_t tx_rate = 0) {
+    struct { PowerEvent p; uint8_t payload[0x250]; } event{};
+    static_assert(sizeof(event)==632);
+    assert(recv(fd,&event,sizeof event,MSG_TRUNC)==sizeof event);
+    const auto& h=event.p.header;
+    assert(h.size==632 && h.vendor==1 && h.group==6 && h.subclass==1 && h.code==39);
+    assert(!strcmp(event.p.name,name));
+    uint8_t expected[0x250]={1};
+    memcpy(expected+4,&signal,4);
+    const int16_t snr = signal + 95, noise = -95;
+    expected[0x0b] = expected[0x0e] = 1;
+    memcpy(expected+0x0c, &snr, 2);
+    memcpy(expected+0x10, &noise, 2);
+    memcpy(expected+0x90, &tx_rate, 4);
+    assert(!memcmp(expected,event.payload,sizeof expected));
+    return h.id;
+  };
   auto wireless = [&](int fd, bool down, const char* expected = "wifi12", int signal = -61) {
     WirelessEvent e{};
     assert(recv(fd, &e, sizeof e, MSG_TRUNC) == sizeof e);
     auto& h = e.interface.header;
     assert(h.size == 72 && h.vendor == 1 && h.group == 6 && h.subclass == 1 && h.code == 4);
     assert(!strcmp(e.interface.name, expected) && e.data.down == unsigned(down));
-    assert(e.data.rssi == (down ? 0 : signal) && !e.data.reserved[0] && !e.data.reserved[1]);
+    assert(e.data.rssi == (down ? 0 : signal) && e.data.snr == (down ? 0 : signal + 95));
+    assert(e.data.noise == (down ? 0 : -95) && !e.data.reserved);
     assert(!e.data.involuntary && !e.data.reason && !e.data.subreason && !e.data.tail);
+    // Both link directions invalidate airportd's SSID and BSSID. Only
+    // a successful association carries ASSOC_DONE and a signal report.
+    auto last = h.id;
+    auto companion = [&](const PowerEvent& msg, unsigned code, unsigned size) {
+      const auto& header = msg.header;
+      assert(header.size == size && header.vendor == 1 && header.group == 6 &&
+             header.subclass == 1 && header.code == code && header.id > last);
+      assert(!strcmp(msg.name, expected));
+      last = header.id;
+    };
+    for (auto code : {2u, 3u}) {
+      PowerEvent msg{};
+      assert(recv(fd, &msg, sizeof msg, MSG_TRUNC) == sizeof msg);
+      companion(msg, code, 40);
+    }
+    if (!down) {
+      AssocDoneEvent assoc{};
+      assert(recv(fd, &assoc, sizeof assoc, MSG_TRUNC) == sizeof assoc);
+      companion(assoc.interface, 9, 40 + 0x21c);
+      uint8_t payload[0x21c]{};
+      payload[0x214] = payload[0x218] = 1;
+      assert(!memcmp(payload, assoc.data, sizeof payload));
+      assert(signal_event(fd,signal,expected)>last);
+    }
     return h.id;
   };
   poll();
@@ -390,10 +447,15 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   both();
   host.publish(online, {4, "test", -61, 5180});
   both();
-  host.publish(online, {4, "test", -73, 5180});
+  const mac_hardware::WifiInfo slower{4, "test", -73, 5180, 144, {}, 0, {}};
+  host.publish(online, slower);
+  poll();
+  assert(signal_event(wifi,-73,"wifi12",144)==signal_event(later,-73,"wifi12",144));
+  host.publish(online, slower);
   poll();
   empty(wifi);
   empty(later);
+  empty(initial);
 
   // Fill one real datagram queue. Only the blocked subscriber should
   // retry, using the latest authorized signal at the time of retry.
@@ -405,7 +467,26 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   host.publish(online, {4, "next", -64, 5180});
   poll();
   wireless(wifi, false, "wifi12", -64);
+  signal_event(later,-64);
   empty(later);
+  queued = block(wifi);
+  host.publish(online, {4, "next", -69, 5180});
+  poll();
+  signal_event(later,-69);
+  unblock(wifi,queued);
+  host.publish(online, {4, "next", -70, 5180});
+  poll();
+  assert(signal_event(wifi,-70)==signal_event(later,-70));
+  queued=block(wifi);
+  host.publish(online, {4, "next", -71, 5180});
+  poll();
+  signal_event(later,-71);
+  unblock(wifi,queued);
+  host.publish(online); // a blocked signal must not be retried after revocation
+  poll();
+  empty(wifi);
+  empty(later);
+  empty(initial);
   queued = block(wifi);
   host.publish(online, {4, "test", -61, 5180});
   poll();
@@ -465,6 +546,7 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   const unsigned arrival = wireless(later, false, "wifi13");
   assert(arrival > departure && arrival == wireless(reused, false, "wifi13"));
   empty(reused);
+  puts("PASS Wi-Fi RSSI event 39, exact fields, late listeners, backpressure, revocation and handover");
   assert(!net_close_fd(reused) && !net_close_fd(later));
   assert(!net_close_fd(initial) && !link_events.live.load());
   host.publish(online);
@@ -492,6 +574,198 @@ static void configd_events(uint64_t buffer, uint64_t bad) {
   mac_hardware::source = nullptr;
 }
 
+// Exercise the Darwin 64-bit ABI independently of the dispatcher's C++ types.
+// Network.framework can leave more receive slots than there are packets.
+static void batch_datagrams(uint64_t page, uint64_t inaccessible) {
+  using namespace idroid;
+  using namespace idroid::gen;
+  using namespace idroid::trap;
+  struct Message {
+    uint64_t address;
+    uint32_t address_size, pad;
+    uint64_t vectors;
+    int32_t count, pad2;
+    uint64_t control;
+    uint32_t control_size, flags;
+    uint64_t bytes;
+  };
+  static_assert(sizeof(Message) == 56);
+  const auto p = page + 1024;
+  auto msg = gp<Message>(p);
+  auto vec = gp<iovec>(p + 256);
+  auto src = gp<char>(p + 768);
+  auto dst = gp<char>(p + 864);
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  assert(fd >= 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t size = sizeof addr;
+  assert(!bind(fd, reinterpret_cast<sockaddr*>(&addr), size));
+  assert(!getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &size));
+  auto peer = gp<uint8_t>(p + 512);
+  memcpy(peer, &addr, sizeof addr);
+  peer[0] = sizeof addr;
+  peer[1] = 2;
+  auto run = [&](int op, uint64_t ptr, uint64_t count, unsigned flags = 0) {
+    const uint64_t args[8]{uint64_t(fd), ptr, count, flags};
+    Sys result{};
+    assert(net_call(op, args, &result));
+    return result;
+  };
+  assert(run(B_sendmsg_x, p, 0).err == darwin::EINVAL_);
+  assert(run(B_recvmsg_x, vm::kGuestHi - 48, 1).err == darwin::EFAULT_);
+  assert(run(B_sendmsg_x, inaccessible, 1).err == darwin::EFAULT_);
+  memset(msg, 0, 3 * sizeof(*msg));
+  msg[0].vectors = inaccessible;
+  msg[0].count = 1;
+  assert(run(B_sendmsg_x, p, 1).err == darwin::EFAULT_);
+  memcpy(src, "alphabeta", 9);
+  vec[0] = {src, 2};
+  vec[1] = {src + 2, 3};
+  vec[2] = {src + 5, 4};
+  for (unsigned i = 0; i < 2; ++i) {
+    msg[i].address = p + 512;
+    msg[i].address_size = sizeof addr;
+    msg[i].vectors = p + 256 + i * 2 * sizeof(iovec);
+    msg[i].count = 2 - i;
+  }
+  msg[2].count = -1;
+  msg[2].bytes = 999;
+  auto r = run(B_sendmsg_x, p, 3);
+  assert(!r.err && r.v0 == 2 && msg[0].bytes == 5 && msg[1].bytes == 4 && msg[2].bytes == 999);
+  assert(run(B_sendmsg_x, p + 2 * sizeof(*msg), 1).err == darwin::EINVAL_);
+  for (unsigned i = 0; i < 3; ++i) {
+    msg[i].address = p + 576 + i * 32;
+    msg[i].address_size = sizeof addr;
+    msg[i].vectors = p + 256 + i * sizeof(iovec);
+    msg[i].count = 1;
+    vec[i] = {dst + 16 * i, i == 1 ? 2u : 16u};
+  }
+  r = run(B_recvmsg_x, p, 3); // blocking fd, third receive must never block
+  assert(!r.err && r.v0 == 2 && msg[0].bytes == 5 && msg[1].bytes == 2 && msg[2].bytes == 999);
+  assert(!memcmp(dst, "alpha", 5) && !memcmp(dst + 16, "be", 2));
+  assert(!msg[0].flags && msg[1].flags == 0x10 && msg[0].address_size == sizeof addr);
+  assert(!memcmp(peer, gp<void>(p + 576), sizeof addr));
+  assert(run(B_recvmsg_x, p, 1, 0x80).err == darwin::EAGAIN_);
+  // A successful empty packet is one message, even with a zero byte count.
+  assert(sendto(fd, nullptr, 0, 0, reinterpret_cast<sockaddr*>(&addr), size) == 0);
+  r = run(B_recvmsg_x, p, 2);
+  assert(!r.err && r.v0 == 1 && !msg[0].bytes);
+  // The fixed header fits here but the extended length field isn't writable.
+  memcpy(gp<void>(inaccessible - 48), msg, 48);
+  assert(sendto(fd, src, 5, 0, reinterpret_cast<sockaddr*>(&addr), size) == 5);
+  assert(run(B_recvmsg_x, inaccessible - 48, 1).err == darwin::EFAULT_);
+  // Ordinary calls share the marshalling path but return bytes rather
+  // than packets. Exercise the larger vector fallback and MSG_PEEK.
+  for (unsigned i = 0; i < 9; ++i) vec[i] = {src + i, 1};
+  msg[0].count = 9;
+  msg[0].address = p + 512;
+  msg[0].bytes = 987;
+  r = run(B_sendmsg, p, 0);
+  assert(!r.err && r.v0 == 9 && msg[0].bytes == 987);
+  msg[0].count = 1;
+  vec[0] = {dst, 16};
+  r = run(B_recvmsg, p, 2);
+  assert(!r.err && r.v0 == 9 && !memcmp(dst, src, 9) && msg[0].bytes == 987);
+  r = run(B_recvmsg_x, p, 1);
+  assert(!r.err && r.v0 == 1 && msg[0].bytes == 9 && !memcmp(dst, src, 9));
+  msg[0].control = inaccessible;
+  msg[0].control_size = 16;
+  assert(run(B_sendmsg, p, 0).err == darwin::EFAULT_);
+  assert(!close(fd));
+  puts("PASS Darwin UDP batches, partial progress, truncation, zero length, bad guest memory");
+}
+
+static void descriptor_inheritance() {
+  using namespace idroid;
+  using namespace idroid::gen;
+  using namespace idroid::trap;
+  namespace d = idroid::darwin;
+  static_assert(B_pipe2 == 148 && kBsd[148].nargs == 2 && B_dup3 == 149 && kBsd[149].nargs == 3);
+  static_assert(d::O_CLOFORK_ == 0x08000000 && d::FD_CLOFORK_ == 2);
+  assert(guest_pipe(d::O_APPEND_, false).err == d::EINVAL_);
+  auto checked = [](pid_t pid) {
+    int status;
+    assert(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0);
+  };
+  for (unsigned bits = 0; bits < 16; ++bits) {
+    const bool exec = bits & 1, drop = bits & 2, nonblock = bits & 4, terminal = bits & 8;
+    const int flags = (exec ? d::O_CLOEXEC_ : 0) | (drop ? d::O_CLOFORK_ : 0);
+    const auto pair = guest_pipe(flags | (nonblock ? d::O_NONBLOCK_ : 0), terminal);
+    assert(!pair.err);
+    const int r = int(pair.v0), w = int(pair.v1);
+    assert(!terminal || (r >= 64 && w >= 64));
+    for (int fd : {r, w}) {
+      assert(guest_get_fd_flags(fd) == int(bits & 3));
+      assert(fcntl(fd, F_GETFD) == int(exec));
+      assert(bool(fcntl(fd, F_GETFL) & O_NONBLOCK) == nonblock);
+    }
+    const int copied = net_duplicate_fd(w, 0, F_DUPFD);
+    assert(copied >= 0 && !guest_get_fd_flags(copied));
+    int target = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    assert(target >= 0 && net_duplicate_fd(w, target, -1, flags) == target);
+    assert(guest_get_fd_flags(target) == int(bits & 3));
+    errno = 0;
+    assert(net_duplicate_fd(-1, target, -1, flags) < 0 && errno == EBADF);
+    assert(guest_get_fd_flags(target) == int(bits & 3));
+    auto child = fork_with_monitors(fork);
+    if (!child) {
+      assert(macpipe::on_fork() == (drop ? 3 : 0));
+      assert(!guest_get_fd_flags(copied));
+      for (int fd : {r, w, target})
+        assert(drop ? guest_get_fd_flags(fd) < 0 : guest_get_fd_flags(fd) == int(exec));
+      assert(macpipe::on_exec() == (exec && !drop ? 3 : 0));
+      assert(write(copied, "x", 1) == 1);
+      _exit(0);
+    }
+    checked(child);
+    char byte;
+    assert(read(r, &byte, 1) == 1 && byte == 'x');
+    assert(guest_get_fd_flags(w) == int(bits & 3));
+    assert(net_duplicate_fd(w, target, -1) == target && !guest_get_fd_flags(target));
+    assert(!net_close_fd(target) && !net_close_fd(copied));
+    assert(!net_close_fd(w) && !net_close_fd(r));
+  }
+  auto first = open_monitor();
+  assert(!first.err);
+  int fd = int(first.v0);
+  assert(guest_get_fd_flags(fd) == 3);
+  int second = net_duplicate_fd(fd, 0, F_DUPFD);
+  int third = net_duplicate_fd(fd, 0, F_DUPFD_CLOEXEC);
+  assert(second >= 0 && third >= 0 && guest_get_fd_flags(second) == 0 && guest_get_fd_flags(third) == 1);
+  assert(!guest_set_fd_flags(fd, FD_CLOEXEC));
+  assert(net_duplicate_fd(fd, second, -1, d::O_CLOFORK_) == second);
+  assert(net_duplicate_fd(fd, third, -1, d::O_CLOFORK_ | d::O_CLOEXEC_) == third);
+  assert(guest_get_fd_flags(second) == 2 && guest_get_fd_flags(third) == 3);
+  auto child = fork_with_monitors(fork);
+  if (!child) {
+    assert(guest_get_fd_flags(fd) == 1 && monitors.live(fd));
+    assert(guest_get_fd_flags(second) < 0 && guest_get_fd_flags(third) < 0);
+    net_exec();
+    assert(!monitors.get(fd) && guest_get_fd_flags(fd) < 0);
+    _exit(0);
+  }
+  checked(child);
+  assert(guest_get_fd_flags(fd) == 1 && guest_get_fd_flags(second) == 2 && guest_get_fd_flags(third) == 3);
+  net_exec();
+  assert(guest_get_fd_flags(fd) < 0 && guest_get_fd_flags(third) < 0 && monitors.live(second));
+  assert(!net_close_fd(second));
+  const auto p = guest_pipe(d::O_CLOFORK_, false);
+  assert(!p.err && !guest_set_fd_flags(p.v0, 0));
+  assert(!macpipe::set_flags(p.v1, FD_CLOEXEC) && guest_get_fd_flags(p.v1) == 3);
+  assert(!macpipe::inherit(p.v1) && guest_get_fd_flags(p.v1) == 2);
+  assert(!macpipe::on_exec() && guest_get_fd_flags(p.v1) == 2);
+  assert(macpipe::on_fork() == 1 && !guest_get_fd_flags(p.v0));
+  assert(!net_close_fd(p.v0));
+  const auto stale = guest_pipe(d::O_CLOFORK_, false);
+  assert(!stale.err && !close(stale.v0));
+  int replacement = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  assert(replacement == int(stale.v0) && macpipe::on_fork() == 1 && fcntl(replacement, F_GETFD) == FD_CLOEXEC);
+  assert(!close(replacement));
+  puts("PASS pipe2 and dup3, 16 fork combinations, terminal high slots, reused descriptors, NECP flags 3 and child retention");
+}
+
 int main() {
   using namespace idroid;
   using namespace idroid::gen;
@@ -505,8 +779,11 @@ int main() {
   fs::create_directory_symlink("/var/run", root/"private/var/tmp/redirect");
   fs::create_directories(root/"private/var/run");
   path::set_root(tmp);
-  LocalNames registry{};
-  locals = &registry;
+  void* shared = mmap(nullptr, sizeof(LocalNames), PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  assert(shared != MAP_FAILED);
+  locals = new (shared) LocalNames{};
+  descriptor_inheritance();
 
   // A host reopen can reuse the number, device and inode of a guest
   // file. Closing or replacing the guest slot must retire its mark.
@@ -527,9 +804,47 @@ int main() {
 
   auto base = reinterpret_cast<uint64_t>(mmap(reinterpret_cast<void*>(vm::kGuestLo),
       8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  assert(base!=UINT64_MAX);
+  // The x86-64 sanitizer shadow can occupy the guest address hint. Register
+  // just this fixture in the alternate heap, keeping the fault page intact.
+  if (!vm::range_in_guest(base,8192)) {
+    vm::g_heap_start=base;
+    vm::g_heap_end=base+8192;
+  }
   assert(vm::range_in_guest(base, 8192));
   const uint64_t bad = base + 4096, value = base + 256, len = value + 16, name = base + 512;
   assert(!mprotect(gp<void>(bad), 4096, PROT_NONE));
+  {
+    // The kernel resolver adapter only receives unicast names. Use an
+    // address literal to exercise copyin/copyout without live DNS.
+    assert(macdns::unicast_name("example.org.", 12));
+    assert(macdns::unicast_name("notlocal", 8));
+    assert(macdns::unicast_name("local.example", 13));
+    assert(macdns::multicast_name("printer.LoCaL.", 14));
+    assert(macdns::multicast_name("local", 5));
+    assert(!macdns::multicast_name("localhost", 9));
+    assert(!macdns::unicast_name("test.LoCaL.", 11));
+    assert(!macdns::unicast_name("a..b", 4));
+    assert(!macdns::unicast_name("a b", 3));
+    assert(!macdns::unicast_name("a\0b", 3));
+    assert(!macdns::unicast_name(std::string(64, 'a').c_str(), 64));
+    const uint64_t answer = base + 1024;
+    uint64_t query[] = {0, 0, answer, len, name, 9};
+    *gp<size_t>(len) = 640;
+    memcpy(gp<char>(name), "127.0.0.1", 9);
+    assert(!resolve_desktop(query).err && *gp<size_t>(len) == sizeof(macdns::Record));
+    auto* record = gp<macdns::Record>(answer);
+    assert(record->type == 1 && record->length == 4 && record->data[0] == 127 && record->data[3] == 1);
+    assert(resolve_desktop(query).err == d::ENOMEM_);
+    *gp<size_t>(len) = 640;
+    query[2] = bad;
+    assert(resolve_desktop(query).err == d::EFAULT_);
+    query[2] = answer;
+    query[4] = bad;
+    assert(resolve_desktop(query).err == d::EFAULT_);
+    puts("PASS desktop DNS record, unicast boundary, truncated and faulting buffers");
+  }
+  batch_datagrams(base, bad);
   interface_details();
   configd_events(value, bad);
   auto call = [](int op, std::initializer_list<uint64_t> args) {
@@ -539,6 +854,91 @@ int main() {
     assert(net_call(op, a, &result));
     return result;
   };
+  auto fds = []() { return std::distance(fs::directory_iterator("/proc/self/fd"), fs::directory_iterator{}); };
+  {
+    const auto before=fds();
+    assert(call(B_socket,{17,SOCK_DGRAM,0}).err==41);
+    auto opened=call(B_socket,{17,SOCK_RAW,0});
+    assert(!opened.err && mac_route::identity(opened.v0));
+    const uint64_t fd=opened.v0;
+    assert(fds()==before+1);
+    *gp<uint32_t>(len)=4;
+    assert(!call(B_getsockopt,{fd,0xffff,0x1008,value,len}).err && *gp<int>(value)==SOCK_RAW);
+    assert(call(B_connect,{fd,0,0}).err==darwin::ENOTSUP_);
+    uint8_t* p=gp<uint8_t>(name);
+    memset(p,0,96);
+    p[0]=96; p[2]=5; p[3]=1; p[8]=3; p[20]=88; p[24]=42;
+    auto send_request=[&](uint64_t dest,uint64_t bytes=96) {
+      return call(B_sendto,{dest,name,bytes,0,0,0});
+    };
+    assert(send_request(fd,91).err==darwin::EINVAL_);
+    assert(send_request(fd,95).err==darwin::EINVAL_);
+    assert(send_request(fd,65536).err==darwin::EINVAL_);
+    assert(call(B_sendto,{fd,bad,96,0,0,0}).err==darwin::EFAULT_);
+    assert(call(B_sendto,{fd,name,96,0,value,16}).err==darwin::ENOTSUP_);
+    p[2]=4;
+    assert(send_request(fd).err==darwin::EINVAL_);
+    p[2]=5;
+    uint8_t reply[96]{};
+    assert(recv(fd,reply,sizeof reply,MSG_DONTWAIT)<0 && errno==EAGAIN);
+    const int alias=net_duplicate_fd(fd,0,F_DUPFD);
+    assert(alias>=0 && mac_route::identity(alias)==mac_route::identity(fd));
+    assert(send_request(alias).v0==96 && p[8]==3 && p[24]==42);
+    assert(recv(fd,reply,sizeof reply,MSG_DONTWAIT)==96);
+    int32_t pid;
+    memcpy(&pid,reply+16,4);
+    assert(pid==proc::self_pid() && reply[8]==0x43 && !reply[24] && reply[20]==88);
+    auto* vec=gp<iovec>(base+1024);
+    vec[0]={p,24}; vec[1]={p+24,72};
+    auto* h=gp<MessageHeader>(base+1152);
+    *h={}; h->iov=base+1024; h->count=2;
+    assert(call(B_sendmsg,{fd,base+1152,0}).v0==96);
+    assert(recv(alias,reply,sizeof reply,MSG_DONTWAIT)==96 && reply[8]==0x43 && reply[20]==88);
+    // Replacing a route alias during a write may reject it or acknowledge
+    // the original socket. No reply may land on the new local endpoint.
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair));
+    std::barrier rendezvous(2);
+    const auto route_id = mac_route::identity(alias);
+    std::thread writer([&] {
+      for (int i = 0; i < 256; ++i) {
+        rendezvous.arrive_and_wait();
+        const auto r = mac_route::acknowledge(alias, route_id, name, 96);
+        assert(r.err == darwin::EBADF_ || (!r.err && r.v0 == 96));
+        rendezvous.arrive_and_wait();
+      }
+    });
+    for (int i = 0; i < 256; ++i) {
+      rendezvous.arrive_and_wait();
+      assert(net_duplicate_fd(pair[0], alias, -1) == alias);
+      rendezvous.arrive_and_wait();
+      assert(recv(pair[1], reply, sizeof reply, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+      const auto n = recv(fd, reply, sizeof reply, MSG_DONTWAIT);
+      assert((n == 96 && reply[8] == 0x43) || (n < 0 && errno == EAGAIN));
+      assert(net_duplicate_fd(fd, alias, -1) == alias);
+    }
+    writer.join();
+    assert(!net_close_fd(pair[0]) && !net_close_fd(pair[1]));
+    puts("PASS PF_ROUTE 256 competing dup2 replacements, no misdirected ACK");
+    assert(!net_close_fd(fd) && !mac_route::identity(fd) && mac_route::identity(alias));
+    int cap=4096;
+    assert(!setsockopt(alias,SOL_SOCKET,SO_SNDBUF,&cap,sizeof cap));
+    int full=0;
+    for (int i=0;i<4096;++i) {
+      auto r=send_request(alias);
+      if (r.err) { full=r.err; break; }
+      assert(r.v0==96);
+    }
+    assert(full==darwin::EAGAIN_ || full==darwin::err(ENOBUFS));
+    assert(!(fcntl(alias,F_GETFL)&O_NONBLOCK));
+    while (recv(alias,reply,sizeof reply,MSG_DONTWAIT)==96) {}
+    assert(send_request(alias).v0==96);
+    const int other=open("/dev/null",O_RDONLY);
+    assert(other>=0 && net_duplicate_fd(other,alias,-1)==alias && !mac_route::identity(alias));
+    assert(!net_close_fd(alias) && !net_close_fd(other));
+    assert(fds()==before);
+    puts("PASS PF_ROUTE private ACK, PID and sequence, vectors, full queue, errors, alias replacement and release");
+  }
   {
     using namespace desktop_probe;
     static_assert(role("/System/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/"
@@ -549,15 +949,19 @@ int main() {
     static_assert(sample(1) && sample(4) && !sample(5) && sample(8));
     strcpy(g_exe_path, "/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari");
     const uint8_t params[] = {250, 4,0,0,0, 0,0,0,0, 210, 8,0,0,0, 1,0,0,0,0,0,0,0};
-    for (size_t n = 0; n < sizeof params; ++n) assert(!delegated(params, n));
-    assert(delegated(params, sizeof params));
+    for (size_t n = 0; n < sizeof params; ++n) assert(!maclink::delegated_upid(params, n));
+    assert(maclink::delegated_upid(params, sizeof params) == 1);
     memcpy(gp<void>(name), params, sizeof params);
     const auto offer = call(B_necp_open, {}), claim = call(B_necp_open, {});
     assert(!offer.err && !claim.err && monitors.get(offer.v0) && monitors.get(claim.v0));
+    assert(call(B_necp_client_action, {offer.v0, 1, value, 16, name, sizeof params}).err ==
+           darwin::EPERM_);
+    assert(!locals->offers.active && !monitors.get(offer.v0)->count);
+    delegate_allowed = true;
     assert(!call(B_necp_client_action, {offer.v0, 1, value, 16, name, sizeof params}).err);
-    assert(delegated_adds[Safari] == 1 && desktop_network.counts[Safari][0][0] == 1);
-    // Observation must not transfer ownership or synthesize a successful claim.
-    assert(call(B_necp_client_action, {claim.v0, 19, value, 16}).err == darwin::err(ENOTSUP));
+    delegate_allowed = false;
+    assert(delegated_adds[Safari] == 2 && desktop_network.counts[Safari][0][0] == 1);
+    assert(call(B_necp_client_action, {claim.v0, 19, value, 16}).err == darwin::ENOENT_);
     assert(actions[6] == 19 && desktop_network.counts[Safari][6][1] == 1);
     assert(!desktop_network.counts[Safari][6][0]);
     assert(!call(B_necp_client_action, {offer.v0, 3, value, 16, name, sizeof params}).err);
@@ -566,10 +970,177 @@ int main() {
            darwin::ENOENT_);
     assert(call(B_necp_client_action, {offer.v0, 1, value, 16, bad, sizeof params}).err ==
            darwin::EFAULT_);
-    assert(delegated_adds[Safari] == 1 && desktop_network.counts[Safari][0][1] == 1);
+    assert(delegated_adds[Safari] == 2 && desktop_network.counts[Safari][0][1] == 2);
     assert(!net_close_fd(offer.v0) && !net_close_fd(claim.v0));
+    assert(!locals->offers.active);
     g_exe_path[0] = 0;
-    puts("PASS NECP staged delegation, failed CLAIM, copy fault and unchanged client ownership");
+    puts("PASS NECP entitlement, wrong receiver and copy fault");
+  }
+  {
+    auto open_path = [&]() {
+      auto fd = call(B_necp_open, {});
+      assert(!fd.err && monitors.get(fd.v0));
+      return fd.v0;
+    };
+    auto action = [&](uint64_t fd, uint64_t op, uint64_t key) {
+      return call(B_necp_client_action, {fd, op, key, 16, name, 2048});
+    };
+    auto make = [&](uint64_t fd, uint64_t key, uint64_t receiver, bool local = false) {
+      uint8_t params[22] = {250, 4,0,0,0, 0,0,0,0, 210, 8,0,0,0};
+      if (local) { params[0] = 9; memcpy(params + 5, "lo0", 4); }
+      memcpy(params + 14, &receiver, 8);
+      memcpy(gp<void>(name), params, sizeof params);
+      return call(B_necp_client_action, {fd, 1, key, 16, name, sizeof params});
+    };
+    auto readable = [](int fd, int wait = 0) {
+      pollfd p{fd, POLLIN, 0};
+      return poll(&p, 1, wait) == 1 && (p.revents & POLLIN);
+    };
+    const uint64_t a = open_path(), b = open_path();
+    // A loopback client remains local after transfer to another monitor.
+    // Use the actual BSD copy and timer paths, including a failed output.
+    {
+      uint8_t params[] = {9,4,0,0,0,'l','o','0',0,210,8,0,0,0};
+      uint8_t input[sizeof params+8]{};
+      memcpy(input,params,sizeof params);
+      uint64_t upid=401;
+      memcpy(input+sizeof params,&upid,sizeof upid);
+      memcpy(gp<void>(name),input,sizeof input);
+      assert(!call(B_necp_client_action,{a,1,value,16,name,sizeof input}).err);
+      assert(!action(b,19,value).err && readable(b,100));
+      assert(call(B_necp_client_action,{b,16,value,16,bad,128}).err==darwin::EFAULT_);
+      assert(readable(b,100));
+      auto reply=action(b,16,value);
+      assert(!reply.err && reply.v0==61 && !readable(b));
+      auto field=[&](size_t offset) {
+        uint32_t v; memcpy(&v,gp<void>(name+offset),sizeof v); return v;
+      };
+      assert(field(5)==0x23 && field(44)==1 && field(53)==1 && field(57)==1);
+      assert(!action(b,2,value).err);
+      uint32_t index=1;
+      memcpy(gp<void>(value),&index,4);
+      assert(!call(B_necp_client_action,{b,9,value,4,name,64}).err);
+      assert(!memcmp(gp<void>(name),"lo0",4) && field(24)==1 && field(28)==1 && field(40)==0);
+      puts("PASS NECP loopback CLAIM, bad output retry, readiness and lo0 details");
+    }
+    assert(net_duplicate_fd(a, maclink::PathMonitors::limit, F_DUPFD) == -1 && errno == EMFILE);
+    assert(!make(a, value, 401).err && !locals->offers.active);
+    assert(!action(a, 4, value).err && !readable(a));
+    assert(!action(a, 17, value).err);
+    memcpy(gp<void>(len), gp<void>(name + 16), 16);
+    assert(action(b, 19, len).err == darwin::ENOENT_);
+    assert(!action(b, 19, value).err && !readable(b));
+    assert(!action(b, 19, value).err && action(b, 16, value).v0 == 0);
+    assert(action(a, 3, value).err == darwin::ENOENT_);
+    assert(action(b, 3, len).v0 == 22);
+    assert(!action(b, 2, value).err && action(b, 19, value).err == darwin::ENOENT_);
+    // The sender has read the old route. A changed path must survive
+    // transfer to a descriptor that has already sampled the new one.
+    assert(!make(a, value, 401).err && !action(a, 4, value).err);
+    monitors.get(a)->path.internet = !monitors.get(a)->path.internet;
+    assert(!action(b, 19, value).err);
+    const bool changed = readable(b,100);
+    fprintf(stderr, "CLAIM after path change readable %d\n", int(changed));
+    assert(changed && action(b, 16, value).v0 && !readable(b));
+    assert(!action(b, 2, value).err);
+    assert(call(B_necp_client_action, {a, 19, value, 15}).err == darwin::EINVAL_);
+    assert(action(a, 19, bad).err == darwin::EFAULT_);
+    assert(!net_close_fd(b));
+
+    // Offers made before fork survive the child's CLOFORK cleanup. A
+    // plain dup instead leaves both processes with one shared mapping.
+    proc::cred().euid = 0;
+    const auto x = open_path();
+    const int alias = net_duplicate_fd(x, 0, F_DUPFD);
+    assert(alias >= 0 && !net_close_fd(x));
+    const uint64_t inherited = value + 32, stale = value + 48, orphan = value + 64;
+    assert(!make(alias, inherited, 402).err);
+    auto cancelled = open_path();
+    assert(!make(cancelled, stale, 402).err);
+    assert(net_duplicate_fd(a, cancelled, -1) == int(cancelled));
+    assert(!net_close_fd(cancelled) && locals->offers.active == 1);
+    assert(make(a, bad, 402).err == darwin::EFAULT_ && locals->offers.active == 1);
+    assert(!make(a, value, 402, true).err && !action(a, 17, value).err);
+    memcpy(gp<void>(len), gp<void>(name + 16), 16);
+    assert(readable(a,100) && locals->offers.active == 2 && locals->offers.nflows == 1);
+    // Reading in the creator does not consume another process's first
+    // result when it acquires the client through the detached offer.
+    assert(action(a, 4, value).v0 == 61 && !readable(a));
+    const pid_t receiver = fork_with_monitors(fork);
+    assert(receiver >= 0);
+    if (!receiver) {
+      proc::guest = 402;
+      proc::cred().euid = 501;
+      assert(!monitors.get(a) && monitors.get(alias));
+      const auto dest = open_path();
+      assert(action(dest, 19, stale).err == darwin::ENOENT_);
+      assert(!action(dest, 19, value).err);
+      const bool initial = readable(dest,100);
+      fprintf(stderr, "CLAIM after remote read readable %d\n", int(initial));
+      assert(initial);
+      assert(!action(dest, 19, value).err);
+      const auto local = action(dest, 16, value);
+      assert(!local.err && local.v0 == 61 && !readable(dest));
+      uint32_t flags, index;
+      memcpy(&flags, gp<void>(name + 5), 4);
+      memcpy(&index, gp<void>(name + 44), 4);
+      assert(flags == 0x23 && index == 1);
+      assert(action(dest, 4, len).v0 == 61);
+      assert(action(dest, 3, len).v0 == 22);
+      uint64_t upid = 0;
+      memcpy(&upid, gp<void>(name + 14), sizeof upid);
+      assert(upid == 402);
+      assert(!action(dest, 19, inherited).err);
+      assert(action(alias, 3, inherited).err == darwin::ENOENT_);
+      assert(!action(dest, 2, inherited).err && !action(dest, 2, value).err);
+      assert(action(dest, 19, inherited).err == darwin::ENOENT_);
+      assert(!net_close_fd(alias) && !net_close_fd(dest));
+      _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(receiver, &status, 0) == receiver && WIFEXITED(status) && !WEXITSTATUS(status));
+    net_poll_link();
+    assert(!readable(a) && !readable(alias) && !locals->offers.active && !locals->offers.nflows);
+    assert(action(a, 4, value).err == darwin::ENOENT_);
+    assert(action(a, 3, len).err == darwin::ENOENT_);
+    assert(action(a, 2, value).err == darwin::ENOENT_);
+    assert(!net_close_fd(alias));
+    // A full receiver must leave the offer and its unread state intact.
+    const auto full = open_path();
+    assert(!make(a, value, 402).err);
+    proc::guest = 402;
+    for (size_t i = 0; i < maclink::PathClients::max_clients; ++i)
+      assert(!make(full, len, 402).err);
+    assert(action(full, 19, value).err == darwin::ENOMEM_);
+    assert(!action(full, 2, len).err);
+    assert(locals->offers.active == 1 && readable(a,100));
+    assert(!action(full, 19, value).err);
+    assert(monitors.get(full)->count == maclink::PathClients::max_clients);
+    assert(readable(full,100));
+    assert(!readable(a));
+    assert(!net_close_fd(full));
+    proc::guest = 401;
+    // An exit without a close has to retire the offer in the shared table.
+    assert(!make(a, orphan, 402).err);
+    net_process_exit(401);
+    proc::guest = 402;
+    assert(action(a, 19, orphan).err == darwin::ENOENT_);
+    proc::guest = 401;
+    const auto keys = base + 3072;
+    for (size_t i = 0; i < maclink::PathOffers::limit; ++i)
+      assert(!make(a, keys + 16*i, 402).err);
+    assert(make(a, value, 402).err == darwin::ENOMEM_);
+    assert(monitors.get(a)->count == maclink::PathOffers::limit);
+    for (size_t i = 0; i < maclink::PathOffers::limit; ++i)
+      assert(!action(a, 2, keys + 16*i).err);
+    for (unsigned i = 0; i < 200; ++i) {
+      assert(!make(a, value, 402).err && !action(a, 2, value).err);
+    }
+    assert(!make(a, value, 402).err && locals->offers.active == 1);
+    net_exec();
+    assert(!locals->offers.active && !monitors.get(a));
+    proc::cred().euid = 501;
+    puts("PASS NECP CLAIM across fork, aliases, timers, flows, exit, saturation and 200 reuses");
   }
   ProxyRetries retries;
   for (unsigned i = 0; i < 16; ++i) assert(!retries.defer(1 + i));
@@ -752,7 +1323,7 @@ int main() {
   close(server);
 
   locals = nullptr;
-  auto fds = []() { return std::distance(fs::directory_iterator("/proc/self/fd"), fs::directory_iterator{}); };
+  assert(!munmap(shared, sizeof(LocalNames)));
   const auto before = fds();
   for (int prot : {PROT_NONE, PROT_READ}) {
     assert(!mprotect(gp<void>(bad), 4096, prot));
@@ -768,6 +1339,7 @@ int main() {
   close(pair[0]);
   close(pair[1]);
   assert(!munmap(gp<void>(base), 8192));
+  vm::g_heap_start=vm::g_heap_end=0;
   fs::remove_all(root);
   puts("Darwin Unix socket integration passed");
 }

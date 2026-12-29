@@ -34,6 +34,8 @@ inline constexpr HostRamTier host_ram_tier(uint64_t total_kib) {
 struct HostSample {
   uint64_t total{}, available{}, free{};
   bool valid_free{};
+  uint64_t page_tables{};
+  bool valid_ptes{};
   static HostSample parse(const char* text) {
     auto amount=[](const char* p,uint64_t& out) {
       while (*p==' ' || *p=='\t') ++p;
@@ -55,9 +57,25 @@ struct HostSample {
         !avail || !amount(avail+14,s.available) || s.available>s.total) return {};
     const char* row=strstr(text,"\nMemFree:");
     s.valid_free=row && amount(row+9,s.free) && s.free<=s.available;
+    const char* pte=strstr(text,"\nPageTables:");
+    s.valid_ptes=pte && amount(pte+12,s.page_tables) && s.page_tables<=s.total;
     return s;
   }
 };
+
+// HongMeng HKIP reserves a fixed MMU page-table pool (~2.7% of MemTotal,
+// ~320 MiB on 12 GB tablets). Exhausting it fails mmu_pt_prepare and invokes
+// kernel OOM even when gigabytes of general RAM remain available.
+// Returns 0=normal, 1=elevated (>=70% cap), 2=urgent (>=80% cap), 3=critical (>=92% cap).
+inline constexpr uint8_t pte_pressure_level(uint64_t total_kib, uint64_t page_tables_kib) {
+  if (!total_kib || !page_tables_kib || page_tables_kib > total_kib) return 0;
+  const uint64_t cap = total_kib * 27 / 1000;
+  if (!cap) return 0;
+  if (page_tables_kib * 100 >= cap * 92) return 3;
+  if (page_tables_kib * 100 >= cap * 80) return 2;
+  if (page_tables_kib * 100 >= cap * 70) return 1;
+  return 0;
+}
 
 // Publish the tier as a single value, including across a host fork.
 inline std::atomic<uint64_t>& runtime_ram_kib() {
@@ -111,6 +129,42 @@ size_t sparse_zeros(void* mapping, size_t length, size_t page, Drop drop) {
 // UI_HIDDEN describes visibility only. A moderate level clears a prior
 // low-memory condition without generating a spurious startup notification.
 constexpr uint8_t normal = 1, warning = 2, critical = 4;
+// The desktop sampler already observes MemAvailable twice a second.
+// Publish its percentage and the *advisory* cache trim state together.
+// These signals are for guest queries only, never launch admission.
+struct GuestPressure {
+  int available{-1};
+  bool trim{};
+
+  // iDroid reports elevated pressure to percentage-based clients too.
+  // Keep the actual sample intact. A hint must never raise a lower value
+  // or become an allocation limit. Only an explicit critical notification
+  // can lower a healthy sample into the guest's critical band (<12).
+  constexpr int reported(uint32_t notified) const {
+    const int pct = available < 0 ? 80 : available;
+    if (notified == critical && pct > 11) return 11;
+    return (notified == warning || trim) && pct > 20 ? 20 : pct;
+  }
+  constexpr uint32_t level(uint32_t notified) const {
+    const int pct = reported(notified);
+    return pct < 12 ? critical : pct < 25 ? warning : normal;
+  }
+
+  // One lock-free word across fork. Low seven bits encode 0..100, bit
+  // seven records trim, and the remaining bits hold monotonic milliseconds.
+  static constexpr uint64_t encode(HostSample host, bool trimming, uint64_t ns) {
+    const uint64_t ms = ns / 1000000;
+    if (!ms || !host.total || host.available > host.total) return 0;
+    const auto percent = static_cast<uint64_t>(__uint128_t(host.available) * 100 / host.total);
+    return (ms << 8) | (trimming ? 128 : 0) | percent;
+  }
+  static constexpr GuestPressure decode(uint64_t word, uint64_t ns) {
+    const uint64_t now = ns / 1000000, when = word >> 8;
+    if (!when || now < when || now - when >= 2000) return {};
+    return {int(word & 127), bool(word & 128)};
+  }
+};
+
 constexpr uint8_t level(int value) {
   switch (value) {
     case 0: case 4: return normal;
@@ -129,29 +183,40 @@ struct PoolOwner {
   unsigned pages{};
   uint64_t kib{};
   uint64_t settled_birth{}, newest_birth{};
+  bool early{};
 };
 
-template<class Process, size_t N>
+template<class Process, size_t N, class Budget>
 PoolOwner pool_owner(const Process (&procs)[N], uint64_t kib, unsigned measured,
-                     unsigned live, uint64_t now, bool pretrim=false) {
+                     unsigned live, uint64_t now, bool pretrim, bool early, const Budget& ledger) {
   PoolOwner result;
-  if (!now || !live || measured>live || measured*5<live*4 ||
-      kib<3800ull*1024+(pretrim ? 20ull*1024*(live-measured) : runtime_extra_ceiling_kib())) return result;
+  if (!now || !live || measured>live || measured*5<live*4) return result;
+  const bool below=kib<3800ull*1024+(pretrim ? 20ull*1024*(live-measured) : runtime_extra_ceiling_kib());
+  if (below && !(pretrim && early)) return result;
+  const bool partial=below && measured<live;
   for (const auto& app:procs) {
-    if (!app.used || app.exited || !app.gui_client || app.pid<=1 ||
+    if (!app.used || app.exited || app.task_gone || !app.gui_client || app.pid<=1 ||
         app.task<0 || app.host_pid<=0) continue;
-    unsigned pages=0;
+    unsigned pages=0, confirmed=0;
     uint64_t settled=0, newest=0;
     for (const auto& p:procs) {
-      if (!p.used || p.exited || !p.content_worker || p.content_owner<=2 || p.host_pid<=0 ||
+      if (!p.used || p.exited || p.task_gone || !p.content_worker || p.content_owner<=2 || p.host_pid<=0 ||
           !p.content_birth || now<p.content_birth) continue;
       if (p.content_owner!=app.coalition[0] && p.content_owner!=app.coalition[1]) continue;
       if (p.content_birth>newest) newest=p.content_birth;
       if (now-p.content_birth<2000000000ull) continue;
-      if (p.content_birth>settled) settled=p.content_birth;
       ++pages;
+      if (partial && !ledger.pool_member(unsigned(&p-procs),p,now,p.content_birth)) continue;
+      if (p.content_birth>settled) settled=p.content_birth;
+      ++confirmed;
     }
-    if (pages>=2 && pages>result.pages) result={app.pid,app.task,pages,kib,settled,newest};
+    if (pages<2) continue;
+    // For an early hint, require a single unambiguous owner. Keep the
+    // ordinary largest-pool policy once the regular watermark is reached.
+    if (below && result.pid) return {};
+    // Never resolve an ambiguous pool by dropping its unmeasured owner.
+    if (partial && (confirmed<2 || !ledger.pool_member(unsigned(&app-procs),app,now,0))) return {};
+    if (confirmed>result.pages) result={app.pid,app.task,confirmed,kib,settled,newest,below};
   }
   return result;
 }
@@ -310,11 +375,11 @@ struct SessionTrim {
     return u.measured>=160 && u.measured_kib()>=3072*mib && u.pending_kib>=192*mib;
   }
 
-  // On Pro S, 171 jobs at 3488 MiB left too little room to open another
-  // window and then switch back to Settings. The smaller inherited heap
-  // lowered the sum of private estimates much more than package PSS.
-  // Allow an extra worker's growth for existing windows on this tier.
+  // On Pro S (24 GiB) and 12 GiB compact tablets, tighten the local window
+  // budget so early cache trimming engages well before HMKernel's memory or
+  // PageTables watchdog is reached.
   static constexpr uint64_t window_limit(HostRamTier tier) {
+    if (tier.floor_kib==2048*mib) return gui_limit-768*mib;
     return tier.floor_kib==3584*mib ? gui_limit-320*mib : gui_limit;
   }
   static bool exceeds_window_budget(uint64_t current,uint64_t pending,uint64_t limit) {
@@ -383,6 +448,21 @@ struct SessionTrim {
   static bool reserve_window(const DesktopUsage& u,bool tight) {
     return tight && exceeds_window_budget(u.measured_kib(),u.pending_kib,window_limit(runtime_tier()));
   }
+  // On compact Pro S desktops the guest ledger excludes the host UI and
+  // can remain below 3800 MiB even while window headroom is exhausted.
+  // A reservation, stale sample or estimated missing task is insufficient.
+  static bool pool_candidate(const DesktopUsage& u,uint64_t now) {
+    const auto limit=window_limit(runtime_tier());
+    // R74 had 181/182 and 181/185 valid entries. Allow up to one
+    // unknown per 40 tasks, subtract every unknown charge and require
+    // fresh observations of the actual owner and workers in pool_owner.
+    return limit<gui_limit && u.live && u.measured<=u.live && u.live-u.measured<=u.live/40 &&
+           u.measured_kib()>=limit &&
+           u.newest_ns && now>=u.newest_ns && now-u.newest_ns<2*second;
+  }
+  bool allow_pool(const PoolOwner& owner,uint64_t now) const {
+    return !owner.early || (active && held(tight_until,now));
+  }
   // Settings can request several 96 MiB extension holds before the
   // first one has faulted in. Keep room for the next foreground app.
   static bool pace_discovery(const DesktopUsage& u,uint64_t now,bool trimming) {
@@ -444,6 +524,31 @@ struct SessionTrim {
     }
     return false;
   }
+  // A freshly launched browser may request another page while its first
+  // page and helpers are still faulting in. Only stagger this pair on the
+  // Pro S tier. A reservation or a short process name is not ownership.
+  template<class Process,size_t N>
+  static uint64_t second_page_after(const Process (&table)[N],uint64_t owner,uint64_t now,
+                                    const DesktopUsage& u,unsigned spare) {
+    if (runtime_tier().floor_kib!=3584*mib || owner<=2 || !u.newest_ns ||
+        now<u.newest_ns || now-u.newest_ns>=2*second || now>UINT64_MAX-6*second ||
+        u.live<160 || u.live>=184 || u.kib<2880*mib || u.kib>=3584*mib ||
+        !u.pending_kib || !u.fits_launch(spare,192)) return 0;
+    bool client=false;
+    uint64_t birth=0;
+    for (const auto& p:table) {
+      if (!p.used || p.exited) continue;
+      if (p.gui_client && (p.coalition[0]==owner || p.coalition[1]==owner)) {
+        if (client) return 0;
+        client=true;
+      }
+      if (!p.content_worker || p.content_owner!=owner) continue;
+      if (birth || !p.content_birth || now<p.content_birth || now-p.content_birth>=6*second)
+        return 0;
+      birth=p.content_birth;
+    }
+    return client && birth ? birth+6*second : 0;
+  }
 };
 
 struct ResidentProbe {
@@ -471,6 +576,8 @@ struct DesktopPressure {
     uint32_t watermark{}, previous{}, sampled{};
     bool pool{};
     uint64_t last_pool_birth{};
+    uint64_t pool_kib{};
+    bool pool_escalated{};
     bool ineffective{}, escalated{};
     uint64_t surface_epoch{};
     uint32_t surface_at{}, surface_peak{};
@@ -676,7 +783,7 @@ struct DesktopPressure {
     --remaining;
     return true;
   }
-  bool pool_warning(unsigned index, uint64_t identity, const PoolOwner& owner) {
+  bool pool_warning(unsigned index, uint64_t identity, const PoolOwner& owner, uint8_t* note=nullptr) {
     if (index>=Slots || !identity || !remaining || !ticks) return false;
     auto& c=clients[index];
     if (c.identity!=identity || ticks-c.first<grace || !owner.settled_birth ||
@@ -687,6 +794,11 @@ struct DesktopPressure {
     // the watermark so that one startup burst cannot trigger twice.
     const bool fresh=c.last_pool_birth && owner.settled_birth>c.last_pool_birth;
     if (c.sent && (!c.restored || ticks-c.sent<(fresh ? duration : cooldown))) return false;
+    const bool escalate=note && c.pool_kib && !c.pool_escalated &&
+                        (owner.pages>=3 || (owner.pages>=2 && (large || owner.kib>=c.pool_kib+64ull*1024)));
+    if (note) *note=escalate ? critical : warning;
+    c.pool_escalated |= escalate;
+    c.pool_kib=owner.kib;
     c.sent=ticks;
     if (owner.newest_birth>c.last_pool_birth) c.last_pool_birth=owner.newest_birth;
     c.pool=true;
@@ -710,7 +822,11 @@ struct DesktopPressure {
       c.pool=false;
       return normal;
     }
-    if (!high) c.previous=0;
+    if (!high) {
+      c.previous=0;
+      c.pool_kib=0;
+      c.pool_escalated=false;
+    }
     return 0;
   }
 };

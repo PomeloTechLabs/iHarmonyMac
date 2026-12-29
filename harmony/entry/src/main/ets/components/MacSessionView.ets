@@ -519,6 +519,11 @@ export struct MacSessionView {
         try { await win.setTitleAndDockHoverShown(!expand, !expand); } catch (_) {}
         if (!expand && (status === window.WindowStatusType.FULL_SCREEN ||
           status === window.WindowStatusType.MAXIMIZE)) { await win.recover(); }
+      } else if (deviceInfo.deviceType === 'tablet') {
+        try {
+          await win.setPreferredOrientation(expand ?
+            window.Orientation.AUTO_ROTATION_LANDSCAPE : window.Orientation.UNSPECIFIED);
+        } catch (_) {}
       }
       try { await win.setWindowLayoutFullScreen(expand); } catch (_) {}
       try { await win.setSpecificSystemBarEnabled('status', !expand, false); } catch (_) {}

@@ -45,6 +45,8 @@ set(IKERNEL_SOURCES
   kernel/iosurface.cpp
   kernel/gpu.cpp
   kernel/shm.cpp
+  kernel/sysv_sem.cpp
+  kernel/sysv_shm.cpp
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
@@ -58,6 +60,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "OHOS")
       kernel/bsd.cpp kernel/bsd_sysctl.cpp kernel/bsd_net.cpp kernel/bsd_proc.cpp
       kernel/bsd_misc.cpp kernel/proc.cpp kernel/trap.cpp kernel/vm.cpp kernel/memobj.cpp
       kernel/mach.cpp kernel/mig.cpp kernel/ipc.cpp kernel/kevent.cpp kernel/shm.cpp
+      kernel/sysv_sem.cpp kernel/sysv_shm.cpp
       kernel/host_memory.cpp kernel/threads.cpp kernel/gpu.cpp kernel/iosurface.cpp
       kernel/iokit.cpp kernel/commpage.cpp kernel/log.cpp
       APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
@@ -78,6 +81,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "OHOS")
   option(MINE_DESKTOP_PROBE "Sample Settings and WebKit service lookups and NECP actions" OFF)
   if(MINE_DESKTOP_PROBE)
     target_compile_definitions(ikernel PRIVATE MINE_DESKTOP_PROBE=1)
+  endif()
+  option(MINE_UPDATE_LOOKUP_TRIAL "One imported desktop boot with the native softwareupdated Mach service" OFF)
+  if(MINE_UPDATE_LOOKUP_TRIAL)
+    if(NOT MINE_DESKTOP_PROBE OR MINE_TRIAL_XPC)
+      message(FATAL_ERROR "The one-boot update lookup trial requires the desktop probe and stock XPC cache")
+    endif()
+    target_compile_definitions(ikernel PUBLIC MINE_UPDATE_LOOKUP_TRIAL=1)
   endif()
   set_target_properties(ikernel PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_compile_options(ikernel PRIVATE -ffixed-x18)

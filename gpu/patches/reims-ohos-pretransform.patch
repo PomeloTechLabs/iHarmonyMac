@@ -1,0 +1,245 @@
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+@@ -154,6 +154,71 @@
+ /// The call rt's refusals of a drawable's texture and of its acquire are counted under.
+ const NEXT_DRAWABLE: &str = "nextDrawable";
+ 
++/// The swapchain's `pre_transform`: the display's scanout pass renders upright
++/// in the window's logical orientation without pre-rotating vertices. On OHOS
++/// portrait-native panels held in landscape, `caps.current_transform` is a 90°
++/// or 270° rotation; passing it as `pre_transform` tells RenderService the
++/// buffer is already pre-rotated, causing the desktop to appear rotated 90°.
++/// Request `IDENTITY` whenever the surface supports it so the compositor
++/// rotates the logical buffer into physical scanout cleanly.
++fn swapchain_pre_transform(
++    caps: &vk::SurfaceCapabilitiesKHR,
++    prefer_identity: bool,
++) -> vk::SurfaceTransformFlagsKHR {
++    if prefer_identity
++        && caps
++            .supported_transforms
++            .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
++    {
++        vk::SurfaceTransformFlagsKHR::IDENTITY
++    } else {
++        caps.current_transform
++    }
++}
++
++/// The swapchain's image extent for `size` under `pre_transform`: if `caps`
++/// reports `current_extent` in transposed (90°/270° pre-rotated) coordinates
++/// while we render unrotated (`IDENTITY`), keep `size` clamped to the surface's
++/// supported `[min_image_extent, max_image_extent]` range.
++fn swapchain_extent(
++    size: (u64, u64),
++    caps: &vk::SurfaceCapabilitiesKHR,
++    pre_transform: vk::SurfaceTransformFlagsKHR,
++) -> Option<vk::Extent2D> {
++    const QUARTER_TURN: vk::SurfaceTransformFlagsKHR = vk::SurfaceTransformFlagsKHR::from_raw(
++        vk::SurfaceTransformFlagsKHR::ROTATE_90.as_raw()
++            | vk::SurfaceTransformFlagsKHR::ROTATE_270.as_raw(),
++    );
++    if pre_transform == vk::SurfaceTransformFlagsKHR::IDENTITY
++        && caps.current_transform.intersects(QUARTER_TURN)
++        && caps.current_extent.width != u32::MAX
++        && (
++            u64::from(caps.current_extent.width),
++            u64::from(caps.current_extent.height),
++        ) == (size.1, size.0)
++    {
++        let within = |wanted: u64, min: u32, max: u32| {
++            u32::try_from(wanted)
++                .unwrap_or(u32::MAX)
++                .clamp(min, max.max(min))
++        };
++        let extent = vk::Extent2D {
++            width: within(
++                size.0,
++                caps.min_image_extent.width,
++                caps.max_image_extent.width,
++            ),
++            height: within(
++                size.1,
++                caps.min_image_extent.height,
++                caps.max_image_extent.height,
++            ),
++        };
++        return (extent.width > 0 && extent.height > 0).then_some(extent);
++    }
++    extent_for(size, caps)
++}
++
+ /// The call rt's refusals of a present are counted under.
+ const PRESENT_DRAWABLE: &str = "presentDrawable:";
+ 
+@@ -281,6 +346,10 @@
+     extent: (u64, u64),
+     /// Its images, by index.
+     images: Vec<Image>,
++    /// True on OHOS when `pre_transform` intentionally differs from
++    /// `caps.current_transform`, where `VK_SUBOPTIMAL_KHR` is expected on
++    /// every acquire/present and must not trigger per-frame remakes.
++    ignore_suboptimal: bool,
+ }
+ 
+ impl Chain {
+@@ -586,6 +655,8 @@
+         let Some(chain) = &self.chain else {
+             return Acquired::Failed;
+         };
++        let raw = chain.raw;
++        let ignore_suboptimal = chain.ignore_suboptimal;
+         let clock = crate::os::OsClock::new();
+         let began = clock.now_mono();
+         let elapsed = || {
+@@ -604,7 +675,7 @@
+                 // pending on it: a take that answers no image leaves it so.
+                 let taken = unsafe {
+                     self.swapchain_api.acquire_next_image(
+-                        chain.raw,
++                        raw,
+                         timeout,
+                         vk::Semaphore::null(),
+                         self.fence,
+@@ -630,7 +701,9 @@
+         long.end("window-take");
+         match taken {
+             Ok((index, suboptimal)) => {
+-                self.stale |= suboptimal;
++                if suboptimal && !ignore_suboptimal {
++                    self.stale = true;
++                }
+                 self.wait_for(index)
+             }
+             Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Acquired::Retry,
+@@ -806,6 +879,7 @@
+         let Some(chain) = self.chain.as_mut() else {
+             return false;
+         };
++        let ignore_suboptimal = chain.ignore_suboptimal;
+         let Some(image) = usize::try_from(index)
+             .ok()
+             .and_then(|i| chain.images.get_mut(i))
+@@ -906,7 +980,11 @@
+             fences.presented(image.presented, fence, presented);
+         }
+         match presented {
+-            Ok(suboptimal) => self.stale |= suboptimal,
++            Ok(suboptimal) => {
++                if suboptimal && !ignore_suboptimal {
++                    self.stale = true;
++                }
++            }
+             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
+             Err(e) => {
+                 self.note("vkQueuePresentKHR", e);
+@@ -1252,11 +1330,14 @@
+         .map_err(|e| {
+             Unmade::Unasked(self.refused_by("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))
+         })?;
+-        let extent = extent_for(size, &caps).ok_or_else(|| {
++        let pre_transform = swapchain_pre_transform(&caps, cfg!(target_env = "ohos"));
++        let extent = swapchain_extent(size, &caps, pre_transform).ok_or_else(|| {
+             Unmade::Unasked(Refused(
+                 "the window's surface has no pixels for now".to_owned(),
+             ))
+         })?;
++        let ignore_suboptimal =
++            cfg!(target_env = "ohos") && pre_transform != caps.current_transform;
+         let wanted = if self.is_mailbox() {
+             MAILBOX_IMAGES
+         } else {
+@@ -1289,7 +1370,7 @@
+             .image_array_layers(1)
+             .image_usage(usage)
+             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+-            .pre_transform(caps.current_transform)
++            .pre_transform(pre_transform)
+             .composite_alpha(alpha)
+             .present_mode(self.mode)
+             .clipped(true)
+@@ -1320,11 +1401,25 @@
+                 format_name(self.format)
+             );
+         }
++        #[cfg(target_env = "ohos")]
++        log::info!(
++            target: TARGET,
++            "OHOS swapchain extent={}x{} (current={}x{}) pre_transform={:#x} (current={:#x} supported={:#x}) ignore_suboptimal={}",
++            extent.width,
++            extent.height,
++            caps.current_extent.width,
++            caps.current_extent.height,
++            pre_transform.as_raw(),
++            caps.current_transform.as_raw(),
++            caps.supported_transforms.as_raw(),
++            ignore_suboptimal
++        );
+         Ok(Chain {
+             raw,
+             size,
+             extent: (u64::from(extent.width), u64::from(extent.height)),
+             images,
++            ignore_suboptimal,
+         })
+     }
+ 
+@@ -2134,4 +2229,58 @@
+             .map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+         assert_eq!(counted, [2, 2], "surfaces made, destroyed");
+     }
++
++    #[test]
++    fn ohos_prefers_identity_pre_transform_and_untransposes_quarter_turn_extent() {
++        let rotated = vk::SurfaceCapabilitiesKHR {
++            current_transform: vk::SurfaceTransformFlagsKHR::ROTATE_270,
++            supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY
++                | vk::SurfaceTransformFlagsKHR::ROTATE_270,
++            current_extent: vk::Extent2D {
++                width: 1024,
++                height: 1536,
++            },
++            min_image_extent: vk::Extent2D {
++                width: 1,
++                height: 1,
++            },
++            max_image_extent: vk::Extent2D {
++                width: 4096,
++                height: 4096,
++            },
++            ..vk::SurfaceCapabilitiesKHR::default()
++        };
++        let t = swapchain_pre_transform(&rotated, true);
++        assert_eq!(t.as_raw(), vk::SurfaceTransformFlagsKHR::IDENTITY.as_raw());
++        assert_eq!(
++            swapchain_extent((1536, 1024), &rotated, t).map(|e| (e.width, e.height)),
++            Some((1536, 1024))
++        );
++        // Non-OHOS keeps current_transform and current_extent untouched.
++        assert_eq!(
++            swapchain_pre_transform(&rotated, false).as_raw(),
++            vk::SurfaceTransformFlagsKHR::ROTATE_270.as_raw()
++        );
++        // Already-logical current_extent stays logical.
++        let logical = vk::SurfaceCapabilitiesKHR {
++            current_extent: vk::Extent2D {
++                width: 1536,
++                height: 1024,
++            },
++            ..rotated
++        };
++        assert_eq!(
++            swapchain_extent((1536, 1024), &logical, t).map(|e| (e.width, e.height)),
++            Some((1536, 1024))
++        );
++        // Fallback when IDENTITY is unsupported.
++        let no_identity = vk::SurfaceCapabilitiesKHR {
++            supported_transforms: vk::SurfaceTransformFlagsKHR::ROTATE_270,
++            ..rotated
++        };
++        assert_eq!(
++            swapchain_pre_transform(&no_identity, true).as_raw(),
++            vk::SurfaceTransformFlagsKHR::ROTATE_270.as_raw()
++        );
++    }
+ }

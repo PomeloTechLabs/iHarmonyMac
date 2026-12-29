@@ -16,14 +16,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string_view>
 
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "kevent.h"
 #include "mac_pipe.h"
+#include "mac_route.h"
+#include "mac_iovec.h"
 #if defined(MINE_DESKTOP_PROBE)
 #include "mac_desktop_probe.h"
 #endif
@@ -37,6 +41,7 @@
 #include "ipc.h"
 #include "proc.h"
 #include "mac_link.h"
+#include "mac_necp.h"
 #include "mac_link_events.h"
 #include "host_memory.h"
 #include "path.h"
@@ -59,7 +64,7 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 
 constexpr uint32_t kLegacyIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
-Lock monitor_gate;
+using mac_route::monitor_gate;
 mac_wifi::LinkEvents link_events;
 
 // Without NECP flow registrations, networkserviceproxy can repeatedly
@@ -132,12 +137,14 @@ struct LocalName {
 struct LocalNames {
   shm::Lock lock;
   shm::Lock monitor_lock;
+  maclink::PathOffers offers;
   struct Entry {
     ino_t ino;
     LocalName local, peer;
   } entries[2048];
   maclink::Cache route;
   maclink::Resolver resolver;
+  std::atomic<uint32_t> resolver_epoch{};
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
   service_script::Listener check;
 #endif
@@ -387,30 +394,34 @@ int message_flags(uint32_t flags) {
 
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
 // itself has the native arm64 layout. No Darwin control messages pass to Linux.
+struct MessageHeader {
+  uint64_t name;
+  uint32_t name_len;
+  uint64_t iov;
+  int32_t count;
+  uint64_t control;
+  uint32_t control_len, flags;
+};
+struct ExtendedMessage { MessageHeader header; uint64_t bytes; };
+static_assert(sizeof(MessageHeader) == 48 && offsetof(ExtendedMessage, bytes) == 48 &&
+              sizeof(ExtendedMessage) == 56 && sizeof(iovec) == 16);
+
 Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
-  struct Header {
-    uint64_t name;
-    uint32_t name_len;
-    iovec* iov;
-    int32_t count;
-    uint64_t control;
-    uint32_t control_len, flags;
-  };
-  if (!vm::range_in_guest(addr, sizeof(Header))) return Sys::fail(d::EFAULT_);
-  auto& h = *gp<Header>(addr);
-  if (h.count < 0 || h.count > 1024) return Sys::fail(d::EINVAL_);
-  if (h.count > 0) {
-    uint64_t iov_addr = reinterpret_cast<uint64_t>(h.iov);
-    if (!vm::range_in_guest(iov_addr, static_cast<uint64_t>(h.count) * sizeof(iovec)))
-      return Sys::fail(d::EFAULT_);
-    for (int32_t i = 0; i < h.count; ++i) {
-      uint64_t base = reinterpret_cast<uint64_t>(h.iov[i].iov_base);
-      if (h.iov[i].iov_len && !vm::range_in_guest(base, h.iov[i].iov_len))
-        return Sys::fail(d::EFAULT_);
+  MessageHeader h;
+  if (!vm::range_in_guest(addr, sizeof h) ||
+      copy_local(&h, gp<void>(addr), sizeof h) != sizeof h) return Sys::fail(d::EFAULT_);
+  // Unlike readv/writev, a control-only socket message needs no vectors.
+  GuestVectors vectors;
+  if (h.count)
+    if (int error = vectors.capture(h.iov, h.count)) return Sys::fail(error);
+  if (!receive) {
+    if (auto id=mac_route::identity(fd)) {
+      if (h.name || h.control_len) return Sys::fail(d::ENOTSUP_);
+      return mac_route::acknowledge(fd,id,vectors.data(),h.count,vectors.length());
     }
   }
   msghdr msg{};
-  msg.msg_iov = h.iov;
+  msg.msg_iov = vectors.data();
   msg.msg_iovlen = h.count;
   Address peer;
   if (h.name) {
@@ -426,40 +437,59 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     if (h.control_len) {
       struct DarwinRights { uint32_t size; int level, type, port; } rights;
       if (!loader::macos_profile() || h.control_len != sizeof rights) return Sys::fail(d::ENOTSUP_);
-      if (!vm::range_in_guest(h.control, sizeof rights)) return Sys::fail(d::EFAULT_);
-      memcpy(&rights, gp<void>(h.control), sizeof rights);
+      if (!vm::range_in_guest(h.control, sizeof rights) ||
+          copy_local(&rights, gp<void>(h.control), sizeof rights) != sizeof rights)
+        return Sys::fail(d::EFAULT_);
       if (rights.size != sizeof rights || rights.level != 0xffff || rights.type != 1)
         return Sys::fail(d::ENOTSUP_);
       return host(macdns::send_status_port(fd, rights.port, msg, flags));
     }
     int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) ? MSG_DONTWAIT : 0);
     const bool local = local_datagram(fd, peer);
-    return sent(sendmsg(fd, &msg, sflags | (local ? MSG_DONTWAIT : 0)), local);
+    ssize_t r = sendmsg(fd, &msg, sflags | (local ? MSG_DONTWAIT : 0));
+    if (r < 0 && errno == EFAULT && loader::prepare_cache_iov(msg.msg_iov, int(msg.msg_iovlen)))
+      r = sendmsg(fd, &msg, sflags | (local ? MSG_DONTWAIT : 0));
+    return sent(r, local);
   }
   ssize_t r = recvmsg(fd, &msg, flags);
-  if (r < 0 && errno == EFAULT) {
-    bool prepared = false;
-    for (int32_t i = 0; i < h.count; ++i) {
-      if (h.iov[i].iov_len &&
-          memobj::prepare_write(reinterpret_cast<uint64_t>(h.iov[i].iov_base), h.iov[i].iov_len))
-        prepared = true;
-    }
-    if (prepared) r = recvmsg(fd, &msg, flags);
-  }
+  if (r < 0 && errno == EFAULT && vectors.prepare_write()) r = recvmsg(fd, &msg, flags);
   if (r < 0) return Sys::fail(d::err(errno));
   if (h.name) {
     peer.len = msg.msg_namelen;
-    if (!peer.write(h.name, reinterpret_cast<uint64_t>(&h.name_len), h.name_len))
+    if (!peer.write(h.name, addr + offsetof(MessageHeader, name_len), h.name_len))
       return Sys::fail(d::EFAULT_);
   }
-  h.control_len = 0;
-  h.flags = ((msg.msg_flags & MSG_OOB) ? 0x1u : 0u) |
-            ((msg.msg_flags & MSG_EOR) ? 0x8u : 0u) |
-            ((msg.msg_flags & MSG_TRUNC) ? 0x10u : 0u);
+  const uint32_t results[2]{0, ((msg.msg_flags & MSG_OOB) ? 0x1u : 0u) |
+                              ((msg.msg_flags & MSG_EOR) ? 0x8u : 0u) |
+                              ((msg.msg_flags & MSG_TRUNC) ? 0x10u : 0u)};
+  if (copy_local(gp<void>(addr + offsetof(MessageHeader, control_len)), results, sizeof results) !=
+      sizeof results) return Sys::fail(d::EFAULT_);
   return Sys::ok(r);
 }
 
+// Match iDroid's Darwin batch semantics. Only the first packet can wait.
+// Report a completed prefix in messages, with each length in bytes.
+Sys batch_messages(int fd, uint64_t addr, uint64_t count, int flags, bool receive) {
+  if (!count) return Sys::fail(d::EINVAL_);
+  count = std::min<uint64_t>(count, 256);
+  if (!vm::range_in_guest(addr, count * sizeof(ExtendedMessage))) return Sys::fail(d::EFAULT_);
+  for (uint64_t i = 0; i < count; ++i, addr += sizeof(ExtendedMessage)) {
+    const Sys r = socket_message(fd, addr, flags, receive);
+    if (r.err) return i ? Sys::ok(i) : r;
+    if (copy_local(gp<void>(addr + offsetof(ExtendedMessage, bytes)), &r.v0, sizeof r.v0) != sizeof r.v0)
+      return i ? Sys::ok(i) : Sys::fail(d::EFAULT_);
+    flags |= MSG_DONTWAIT;
+  }
+  return Sys::ok(count);
+}
+
 Sys open_socket(int domain, int type, int protocol) {
+  if (domain==17 && loader::macos_profile()) {
+    Hold guard(monitor_gate);
+    const auto result=mac_route::create(type);
+    if (!result.err) set_inert_ctl(int(result.v0),false);
+    return result;
+  }
   if (domain == 1 && (local_datagrams || (type == SOCK_STREAM && loader::macos_profile()))) {
     if (protocol || (type != SOCK_STREAM && type != SOCK_DGRAM))
       return Sys::fail(d::EPROTONOSUPPORT_);
@@ -612,6 +642,16 @@ bool defer_quic(int fd, const sockaddr_storage& dst) {
 
 Sys socket_option(int fd, const uint64_t* a, bool get) {
   int level = a[1], opt = a[2];
+  if (get && level==0xffff && opt==0x1008 && mac_route::identity(fd)) {
+    uint32_t size;
+    const int type=SOCK_RAW;
+    if (!vm::range_in_guest(a[4],sizeof size) || copy_local(&size,gp<void>(a[4]),sizeof size)!=sizeof size)
+      return Sys::fail(d::EFAULT_);
+    size=a[3] ? std::min<uint32_t>(size,sizeof type) : 0;
+    if ((size && (!vm::range_in_guest(a[3],size) || copy_local(gp<void>(a[3]),&type,size)!=size)) ||
+        copy_local(gp<void>(a[4]),&size,sizeof size)!=sizeof size) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
   if (level == IPPROTO_TCP && opt == 0x106 && loader::macos_profile()) {
     if (!get) return Sys::fail(d::ENOPROTOOPT_);
     if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
@@ -838,7 +878,46 @@ maclink::PathInfo path_info(uint32_t index, uint32_t source) {
 // its own view. A private gate protects fd identity across fork, and the
 // inherited shared lock serializes access to a surviving client mapping.
 using PathClients = maclink::PathClients;
-maclink::PathMonitors monitors;
+void release_monitor(PathClients& state) {
+  if (!locals || !locals->offers.active.load()) return;
+  shm::Hold guard(locals->monitor_lock);
+  if (state.offered) locals->offers.retire(proc::self_pid(), &state);
+}
+maclink::PathMonitors monitors{release_monitor};
+std::atomic<uint32_t> observed_revision{};
+
+void sync_monitor(int fd, const PathClients& state) {
+  const auto timer = state.wakeup();
+  timerfd_settime(fd, 0, &timer, nullptr);
+}
+
+// Both locks held. A dup inherited across fork may share the actual
+// mapping with the creator. Prefer it to the detached copy, if present.
+int claim_path(PathClients& to, PathClients::Id id, uint64_t self) {
+  auto& offers = locals->offers;
+  for (unsigned fd = 0; fd < monitors.limit; ++fd) {
+    auto* state = monitors.get(fd);
+    if (!state) continue;
+    if (offers.reap(*state)) sync_monitor(fd, *state);
+    if (!state->find(id)) continue;
+    const int error = offers.claim(to, state, id, self);
+    if (!error && state != &to) sync_monitor(fd, *state);
+    return error;
+  }
+  return offers.claim(to, nullptr, id, self);
+}
+
+void undo_path(PathClients& state, const maclink::PathRequest& req, uint64_t op) {
+  auto& offers = locals->offers;
+  if (op == 1) {
+    if (auto* o = offers.find(req.key)) offers.forget(*o);
+  } else if (op == 17) {
+    PathClients::Id flow;
+    memcpy(&flow, req.data + 16, sizeof flow);
+    offers.drop_flow(flow);
+  }
+  req.undo(state, op);
+}
 #if defined(MINE_DESKTOP_PROBE)
 desktop_probe::Network desktop_network;
 std::atomic<unsigned> delegated_adds[desktop_probe::Roles]{};
@@ -868,40 +947,87 @@ Sys monitor_action(int fd, uint64_t op, uint8_t* id, size_t id_size, uint8_t* bu
   auto* state = monitors.get(fd);
   if (!state) return Sys::fail(d::EBADF_);
   maclink::PathRequest req;
+  const auto self = proc::self_pid(); // guest PROC_PIDUNIQIDENTIFIERINFO
+  uint64_t receiver = 0;
+  if (op == 19 && (!id || id_size != sizeof req.key)) return Sys::fail(d::EINVAL_);
   if (op != 1 && id && id_size == sizeof req.key &&
       copy_local(&req.key, id, id_size) != ssize_t(id_size)) return Sys::fail(d::EFAULT_);
   if (op == 1 && size) {
     if (size > sizeof req.data) return Sys::fail(d::EINVAL_);
     if (copy_local(req.data, buf, size) != ssize_t(size)) return Sys::fail(d::EFAULT_);
+    receiver = maclink::delegated_upid(req.data, size);
 #if defined(MINE_DESKTOP_PROBE)
     const auto role = desktop_probe::role(g_exe_path);
-    if (role >= desktop_probe::Safari && desktop_probe::delegated(req.data, size)) {
+    if (role >= desktop_probe::Safari && receiver) {
       const auto n = delegated_adds[role].fetch_add(1, std::memory_order_relaxed) + 1;
       if (desktop_probe::sample(n))
         ILOG(kLoad, "macOS compat delegated role=%u count=%u", unsigned(role), n);
     }
 #endif
+    if (receiver && receiver != uint64_t(self) && proc::cred().euid) {
+      char value[8]{};
+      if (!entitlement(g_exe_path, "com.apple.private.network.socket-delegate", value, sizeof value) ||
+          strcmp(value, "true")) return Sys::fail(d::EPERM_);
+    }
   }
 
   // Probing may call getifaddrs. Never hold the shared lock while probing
   // or nest it with the resolver lock. Guest copies also stay outside it:
   // kevent takes this lock to retire close/dup2 aliases.
   uint32_t source = 0;
-  const bool refresh = op == 1 || op == 4 || op == 16 || op == 26;
+  const bool refresh = op == 1 || op == 4 || op == 16 || op == 19 || op == 26;
+  if (op == 4 || op == 16 || op == 19 || op == 26) ipc::watch_network();
+  const auto epoch = locals->resolver_epoch.load(std::memory_order_acquire);
   const auto link = refresh ? ipv4_route(&source) : maclink::Link{};
   const auto path = refresh ? path_info(link.index, source) : maclink::PathInfo{};
   {
     Hold gate(monitor_gate);
-    shm::Hold guard(locals->monitor_lock);
     if (monitors.get(fd) != state) return Sys::fail(d::EBADF_);
-    if (refresh) state->refresh(link, source, path);
+    // A native close may have reused another monitor's number. Finish
+    // its last-view callback before acquiring the shared lock.
+    if (op == 19) {
+      if (!monitors.live(fd)) return Sys::fail(d::EBADF_);
+      for (unsigned other = 0; other < monitors.limit; ++other)
+        if (other != unsigned(fd) && monitors.get(other)) monitors.live(other);
+    }
+    shm::Hold guard(locals->monitor_lock);
+    auto& offers = locals->offers;
+    offers.reap(*state);
+    if (refresh) {
+      state->refresh(link, source, path);
+      state->resolver_epoch = epoch;
+      // A change can arrive after route selection but before the monitor
+      // lock is reacquired. Don't disarm the only wake for that change.
+      state->recheck = epoch != locals->resolver_epoch.load(std::memory_order_acquire);
+    }
+    if (op == 19) {
+      const int error = claim_path(*state, req.key, self);
+      if (!error) state->observing = true;
+      sync_monitor(fd, *state);
+      return error ? Sys::fail(d::err(error)) : Sys::ok();
+    }
+    const bool remove_flow = op == 18 && state->offered && (req.key.bytes[9] & 1) && state->find(req.key);
+    const bool remove_offer = op == 2 && state->offered;
     int error = req.run(*state, op, id != nullptr, id_size, size, fill_random);
+    if (!error) {
+      if (op == 1 && receiver && receiver != uint64_t(self)) {
+        error = offers.publish(*state, self, receiver);
+        if (error) req.undo(*state, op);
+      } else if (remove_offer) {
+        if (auto* o = offers.find(req.key)) offers.forget(*o);
+      } else if (op == 17 && state->offered && state->find(req.key)->offered) {
+        if (offers.nflows == PathClients::max_flows) {
+          req.undo(*state, op);
+          error = ENOMEM;
+        } else offers.flows[offers.nflows++] = state->flow[state->flows - 1];
+      } else if (remove_flow) offers.drop_flow(req.key);
+    }
     // Replacing the one-shot also clears the previous readable edge. Never
     // read from or write to a potentially reused host descriptor.
     const auto timer = state->wakeup();
     if (timerfd_settime(fd, 0, &timer, nullptr)) {
       const int saved = errno;
-      if (!error) req.undo(*state, op);
+      if (!error) undo_path(*state, req, op);
       return Sys::fail(d::err(saved));
     }
     if (error) return Sys::fail(d::err(error));
@@ -915,7 +1041,7 @@ Sys monitor_action(int fd, uint64_t op, uint8_t* id, size_t id_size, uint8_t* bu
   Hold gate(monitor_gate);
   shm::Hold guard(locals->monitor_lock);
   if (monitors.get(fd) == state) {
-    req.undo(*state, op);
+    undo_path(*state, req, op);
     const auto timer = state->wakeup();
     timerfd_settime(fd, 0, &timer, nullptr);
   }
@@ -951,10 +1077,13 @@ Sys necp_action(const uint64_t* a) {
       if (req_index != link.index) return Sys::fail(d::ENOENT_);
       // An attached secondary adapter has an identity, but must not
       // inherit the primary's NECP IPv4 route or DNS agent.
-      const bool dns = routed && (!loader::macos_profile() || !getenv("MINE_DESKTOP_NET") ||
-                                 path_info(link.index,source).generation);
+      // Derive flags and generation from one sample. A client caches
+      // interface details by the generation in its last path result.
+      const bool desktop = loader::macos_profile() && getenv("MINE_DESKTOP_NET");
+      const auto info = routed && desktop ? path_info(link.index, source) : maclink::PathInfo{};
+      const bool dns = routed && (!desktop || info.generation);
       const uint32_t flags = (routed ? 0x1000u : 0u) | (dns ? 0x400u : 0u);
-      iface = {{}, link.index, 1, link.type, 0, flags, link.mtu ? link.mtu : 1500u};
+      iface = {{}, link.index, info.interface_generation, link.type, 0, flags, link.mtu ? link.mtu : 1500u};
       static_assert(sizeof link.name <= sizeof iface.name);
       memcpy(iface.name, link.name, sizeof link.name);
     }
@@ -1026,9 +1155,33 @@ Sys net_publish_resolver(const uint64_t* a) {
   if (!vm::range_in_guest(a[4],a[5]) ||
       copy_local(&state,gp<const void>(a[4]),a[5])!=ssize_t(a[5])) return Sys::fail(d::EFAULT_);
   if (state.internet>1 || state.index>UINT16_MAX) return Sys::fail(d::EINVAL_);
-  shm::Hold hold(locals->lock);
-  locals->resolver.update(state,uint32_t(a[5]-12),maclink::now_ns());
+  {
+    shm::Hold hold(locals->lock);
+    if (!locals->resolver.update(state,uint32_t(a[5]-12),maclink::now_ns())) return Sys::ok();
+    // A switch can retain the same private IPv4 address on another link.
+    locals->route = {maclink::now_ns(), 0, {}};
+    locals->resolver_epoch.fetch_add(1, std::memory_order_release);
+  }
+  ipc::network_changed();
   return Sys::ok();
+}
+
+// The desktop helper runs in a different process from WebKit. Use each
+// subscriber's own timerfd, never a descriptor number from the publisher.
+// A wake only requests a new route sample. It cannot set the Internet bit.
+void net_resolver_changed() {
+  if (!locals) return;
+  Hold gate(monitor_gate);
+  for (unsigned fd = 0; fd < monitors.limit; ++fd) {
+    if (!monitors.live(fd)) continue;  // may release the last view before monitor_lock
+    shm::Hold hold(locals->monitor_lock);
+    auto& state = *monitors.get(fd);
+    if (!state.observing || !state.count || state.recheck ||
+        state.resolver_epoch == locals->resolver_epoch.load(std::memory_order_acquire)) continue;
+    state.recheck = true;
+    const auto timer = state.wakeup();
+    if (timerfd_settime(fd, 0, &timer, nullptr)) state.recheck = false;
+  }
 }
 
 // SIOCGCONNINFO for one established Internet flow. A probe must not
@@ -1097,6 +1250,7 @@ Sys net_event_filter(int fd, uint64_t arg, bool get) {
       s->subscribe(filter, !strcmp(g_exe_path, "/usr/libexec/airportd"));
     }
   }
+  if (!get && changed) net_poll_link();
   if (const auto* daemon = mac_wifi::daemon(g_exe_path); changed && daemon) {
     const bool network = filter.matches(1, 2), wifi = filter.matches(6, 1);
     const bool exact = filter.vendor == 1 && filter.group == 6 && filter.subclass == 1;
@@ -1110,7 +1264,21 @@ Sys net_event_filter(int fd, uint64_t arg, bool get) {
   return Sys::ok();
 }
 
+void net_wifi_scan_done(unsigned unit) {
+  if (!link_events.live.load()) return;
+  Hold guard(monitor_gate);
+  link_events.emit_scan_done(unit);
+}
+
 void net_poll_link() {
+  if (locals && observed_revision.load() != locals->offers.revision.load()) {
+    Hold guard(monitor_gate);
+    shm::Hold locked(locals->monitor_lock);
+    observed_revision.store(locals->offers.revision.load());
+    for (unsigned fd = 0; fd < monitors.limit; ++fd)
+      if (auto* state = monitors.get(fd); state && locals->offers.reap(*state))
+        sync_monitor(fd, *state);
+  }
   if (!link_events.live.load()) return;
   Hold guard(monitor_gate);
   const unsigned delivered = link_events.poll(mac_hardware::read(), [](const char* name, unsigned& flags) {
@@ -1140,7 +1308,11 @@ pid_t fork_with_monitors(pid_t (*run)()) {
     pid = run();
     saved = errno;
     if (!pid) {
+      // The new guest PID is not installed yet. Dropping the child's
+      // CLOFORK views must never withdraw the parent's offers.
+      monitors.on_last_view = nullptr;
       monitors.reset(false);
+      monitors.on_last_view = release_monitor;
       link_events.reset();
       proxy_retries = {};
     }
@@ -1156,19 +1328,87 @@ void net_exec() {
   proxy_retries = {};
 }
 
+void net_process_exit(int32_t pid) {
+  // May run in the reaper with the process table locked. Never take a
+  // process-local gate here or call back into proc under monitor_lock.
+  if (!locals || !locals->offers.active.load()) return;
+  shm::Hold guard(locals->monitor_lock);
+  locals->offers.retire(pid);
+}
+
 int net_close_fd(int fd) {
   // Forget before close can release the slot, even if the same inode is
   // reopened by a host subsystem immediately afterwards.
   macpipe::forget(fd);
   set_inert_ctl(fd, false);
-  if (!monitors.get(fd) && !link_events.live.load()) return close(fd);
+  if (!monitors.get(fd) && !link_events.live.load() && !mac_route::tracked(fd)) return close(fd);
   Hold guard(monitor_gate);
   if (link_events.internal(fd)) { errno = EBADF; return -1; }
+  mac_route::install(fd,0);
   if (link_events.lookup(fd)) link_events.replace(fd);
   return monitors.close_fd(fd);
 }
 
-int net_duplicate_fd(int from, int arg, int command) {
+int guest_get_fd_flags(int fd) {
+  Hold guard(monitor_gate);
+  const int flags = fcntl(fd, F_GETFD);
+  if (flags < 0) return -1;
+  const bool drop = monitors.live(fd) ? monitors.close_on_fork[fd] : macpipe::close_on_fork(fd);
+  return flags | (drop ? d::FD_CLOFORK_ : 0);
+}
+
+int guest_set_fd_flags(int fd, int flags) {
+  Hold guard(monitor_gate);
+  const bool drop = flags & d::FD_CLOFORK_;
+  if (link_events.live.load() && link_events.internal(fd)) { errno = EBADF; return -1; }
+  const bool monitor = monitors.live(fd);
+  if (!monitor && drop) {
+    if (fcntl(fd, F_GETFD) < 0) return -1;
+    if (unsigned(fd) >= macpipe::limit) { errno = EMFILE; return -1; }
+    if (!macpipe::identity(fd).inode) { errno = ENOTSUP; return -1; }
+  }
+  if (fcntl(fd, F_SETFD, flags & FD_CLOEXEC) < 0) return -1;
+  if (monitor) monitors.close_on_fork[fd] = drop;
+  else if (drop || (flags & FD_CLOEXEC)) macpipe::remember(fd, drop);
+  else macpipe::forget(fd);
+  return 0;
+}
+
+// Publish both ends and their inheritance marks under the same gate as
+// fork. A terminal keeps the high descriptor range used by the shell.
+Sys guest_pipe(int flags, bool terminal) {
+  if (flags & ~(d::O_NONBLOCK_ | d::O_CLOEXEC_ | d::O_CLOFORK_))
+    return Sys::fail(d::EINVAL_);
+  const bool exec = flags & d::O_CLOEXEC_, drop = flags & d::O_CLOFORK_;
+  const int host_flags = (exec ? O_CLOEXEC : 0) | (flags & d::O_NONBLOCK_ ? O_NONBLOCK : 0);
+  Hold guard(monitor_gate);
+  int pair[2];
+  if (pipe2(pair, host_flags) < 0) return Sys::fail(d::err(errno));
+  if (terminal) {
+    const int cmd = exec ? F_DUPFD_CLOEXEC : F_DUPFD;
+    const int r = fcntl(pair[0], cmd, 64);
+    const int w = fcntl(pair[1], cmd, 64);
+    if (r >= 0 && w >= 0 && (!(exec || drop) || unsigned(w) < macpipe::limit)) {
+      close(pair[0]); close(pair[1]);
+      pair[0] = r; pair[1] = w;
+    } else {
+      if (r >= 0) close(r);
+      if (w >= 0) close(w);
+    }
+  }
+  if ((exec || drop) && (unsigned(pair[0]) >= macpipe::limit || unsigned(pair[1]) >= macpipe::limit)) {
+    close(pair[0]); close(pair[1]);
+    return Sys::fail(d::EMFILE_);
+  }
+  for (int fd : pair) {
+    if (terminal || exec || drop) macpipe::remember(fd, drop);
+    else macpipe::forget(fd);
+  }
+  // libsystem_kernel copies x0/x1 to the caller's array.
+  return Sys::ok(pair[0], pair[1]);
+}
+
+int net_duplicate_fd(int from, int arg, int command, int flags) {
   Hold guard(monitor_gate);
   const bool events = link_events.live.load();
   if (events && (link_events.internal(from) || (command < 0 && link_events.internal(arg)))) {
@@ -1176,19 +1416,49 @@ int net_duplicate_fd(int from, int arg, int command) {
     return -1;
   }
   const bool reader = events && link_events.lookup(from);
-  if (reader && arg >= int(mac_wifi::LinkEvents::limit)) { errno = EMFILE; return -1; }
-  const int fd = monitors.duplicate(from, arg, command);
-  if (reader && fd >= int(mac_wifi::LinkEvents::limit)) {
+  const auto route=mac_route::identity(from);
+  if ((reader || route) && arg >= int(mac_wifi::LinkEvents::limit)) { errno = EMFILE; return -1; }
+  const bool drop = flags & d::O_CLOFORK_;
+  if (flags && unsigned(arg) >= macpipe::limit) { errno = arg < 0 ? EBADF : EMFILE; return -1; }
+  if (drop && !monitors.get(from) && !macpipe::identity(from).inode) {
+    if (fcntl(from, F_GETFD) >= 0) errno = ENOTSUP;
+    return -1;
+  }
+  const int fd = monitors.duplicate(from, arg, command, flags);
+  if ((reader || route) && fd >= int(mac_wifi::LinkEvents::limit)) {
     close(fd); // F_DUPFD found a slot outside the guest alias table.
     errno = EMFILE;
     return -1;
   }
   if (fd >= 0 && fd != from && events) link_events.replace(fd, from);
-  if (fd >= 0 && fd != from && command < 0) {
-    macpipe::forget(fd);  // a successful dup2 replaces the target and clears CLOEXEC
-    set_inert_ctl(fd, false);
+  if (fd >= 0 && fd != from) {
+    mac_route::install(fd,route);
+    if (!monitors.get(fd) && (flags || command == F_DUPFD_CLOEXEC)) macpipe::remember(fd, drop);
+    else macpipe::forget(fd);
+    if (command < 0) set_inert_ctl(fd, false);
   }
   return fd;
+}
+
+// com.apple.dnssd.service uses the same host resolver as the local stream
+// bridge. Copy the entire query before a potentially blocking lookup. No
+// socket or launchd locks, process-global DNS cache or guest pointers held.
+Sys resolve_desktop(const uint64_t* a) {
+  char name[255]{};
+  if (!a[5] || a[5] >= sizeof name) return Sys::fail(d::EINVAL_);
+  size_t cap{};
+  if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof cap) ||
+      copy_local(name, gp<const void>(a[4]), a[5]) != static_cast<ssize_t>(a[5]) ||
+      copy_local(&cap, gp<const void>(a[3]), sizeof cap) != sizeof cap) return Sys::fail(d::EFAULT_);
+  if (!macdns::unicast_name(name, a[5])) return Sys::fail(d::EINVAL_);
+  macdns::Record records[2 * macdns::kAddressesPerFamily]{};
+  if (cap < sizeof records) return Sys::fail(d::ENOMEM_);
+  if (!vm::range_in_guest(a[2], sizeof records)) return Sys::fail(d::EFAULT_);
+  const size_t count = macdns::lookup(name, AF_UNSPEC, records, std::size(records));
+  const size_t bytes = count * sizeof(*records);
+  if ((bytes && copy_local(gp<void>(a[2]), records, bytes) != static_cast<ssize_t>(bytes)) ||
+      copy_local(gp<void>(a[3]), &bytes, sizeof bytes) != sizeof bytes) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
 }
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
@@ -1281,6 +1551,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_connectx: {
+      if (mac_route::identity(fd)) { *out=Sys::fail(d::ENOTSUP_); return true; }
       struct Endpoints {
         uint32_t srcif;
         uint64_t src;
@@ -1309,12 +1580,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_bind: case B_connect: case B_connect_nocancel: {
+      if (mac_route::identity(fd)) { *out=Sys::fail(d::ENOTSUP_); return true; }
       Address addr;
       int e = addr.read(fd, a[1], a[2], n == B_bind, n != B_bind);
       if (addr.dns) {
+        const bool drop = macpipe::close_on_fork(fd);
         *out = host(macdns::attach(fd));
         // attach() replaces the client socket while retaining its flags.
-        if (!out->err) macpipe::remember(fd);
+        if (!out->err) macpipe::remember(fd, drop);
         ILOG(kLoad, "macOS DNS client %s status %d", g_exe_path, int(out->err));
         return true;
       }
@@ -1362,18 +1635,33 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_sendto: case B_sendto_nocancel: {
+      if (auto id=mac_route::identity(fd)) {
+        *out=a[4] ? Sys::fail(d::ENOTSUP_) : mac_route::acknowledge(fd,id,a[1],a[2]);
+        return true;
+      }
       if (a[2] && !vm::range_in_guest(a[1], a[2])) { *out = Sys::fail(d::EFAULT_); return true; }
       Address addr;
       int e = a[4] ? addr.read(fd, a[4], a[5]) : 0;
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) ? MSG_DONTWAIT : 0);
       const bool local = !e && local_datagram(fd, addr);
       if (local) sflags |= MSG_DONTWAIT;
-      *out = e ? Sys::fail(e) : sent(sendto(fd, gp<void>(a[1]), a[2], sflags,
-                                             a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0), local);
+      if (e) {
+        *out = Sys::fail(e);
+      } else {
+        ssize_t r = sendto(fd, gp<void>(a[1]), a[2], sflags,
+                           a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0);
+        if (r < 0 && errno == EFAULT && loader::prepare_cache_read(a[1], a[2]))
+          r = sendto(fd, gp<void>(a[1]), a[2], sflags,
+                     a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0);
+        *out = sent(r, local);
+      }
       return true;
     }
     case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel:
       *out = socket_message(fd, a[1], message_flags(a[2]), n == B_recvmsg || n == B_recvmsg_nocancel);
+      return true;
+    case B_sendmsg_x: case B_recvmsg_x:
+      *out = batch_messages(fd, a[1], a[2], message_flags(a[3]), n == B_recvmsg_x);
       return true;
     case B_listen: *out = listen_socket(fd, static_cast<int>(a[1])); return true;
     case B_accept: case B_accept_nocancel: *out = accept_socket(fd, a[1], a[2]); return true;

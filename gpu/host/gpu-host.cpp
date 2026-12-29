@@ -84,6 +84,7 @@
 #include "RgfxUserClientABI.hpp"
 
 #include "gpu_link.h"
+#include "surface_pages.hpp"
 
 #if defined(__OHOS__)
 #include <hilog/log.h>
@@ -292,11 +293,12 @@ constexpr bool cache_in_place(uint64_t offered, uint64_t ram) {
 }
 constexpr uint64_t ordered_features(uint64_t offered, bool cached) {
   const uint64_t mask = RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_COMMIT_ORDER |
-                        (cached ? RGFX_FEATURE_SURFACE_ORDER : 0);
+                        (cached ? RGFX_FEATURE_SURFACE_ORDER | RGFX_FEATURE_SURFACE_DEFERRED : 0);
   return offered & mask;
 }
 constexpr uint64_t bundle_features(uint64_t offered, uint64_t taken, bool cached) {
-  const uint64_t word = (offered & 7) | (taken & ~uint64_t{7});
+  // The host owns ATTACH. Do not ask the guest driver to implement it too.
+  const uint64_t word = (offered & 7) | (taken & ~uint64_t{7 | RGFX_FEATURE_SURFACE_DEFERRED});
   return cached ? word | uint64_t{RGFX_FEATURE_SURFACE_CACHE_EVERY} : word;
 }
 
@@ -353,6 +355,8 @@ struct SurfaceBlock {
   uint64_t ram_offset = 0, length = 0;  // its pages in the surface RAM
   std::map<uint64_t, int> holds;        // client -> its asks not yet let go
   bool making = true;                   // its SURFACE_PAGES is not answered yet
+  bool deferred = false;                 // device cache exists, pages not attached
+  uint32_t context = 0;
   bool failed_release = false;         // device never confirmed writeback
   bool releasing = false;               // its BLOCK_RELEASE is not answered yet
   uint64_t cpu_gen = 0;                 // its count of read-write CPU locks
@@ -520,6 +524,11 @@ class Host {
     }
     taken_ = (static_cast<uint64_t>(read_reg(RGFX_REG_DRIVER_FEATURES_HI)) << 32) |
              read_reg(RGFX_REG_DRIVER_FEATURES_LO);
+    if (surfaces_in_place_ && ram_fd_ >= 0 && (taken_ & RGFX_FEATURE_SURFACE_DEFERRED)) {
+      deferred_budget_ = (uint64_t(read_reg(RGFX_REG_DEFERRED_BUDGET_HI)) << 32) |
+                         read_reg(RGFX_REG_DEFERRED_BUDGET_LO);
+    }
+    say("surface deferred budgetMiB=%llu", (unsigned long long)(deferred_budget_ >> 20));
     arm_control();
 #if defined(__OHOS__)
     region_fd_ = rvg_ohos_dup_region(device_);
@@ -2491,7 +2500,7 @@ class Host {
       if (it == surfaces_.end()) break;
       SurfaceBlock& b = it->second;
       if (b.failed_release) return kIOReturnAborted;
-      if (b.making || b.releasing) {
+      if (b.making || b.releasing || b.syncing) {
         surface_changed_.wait_for(hold, std::chrono::milliseconds(200));
         if (gone()) return kIOReturnAborted;
         continue;
@@ -2521,6 +2530,7 @@ class Host {
     b.offset = offset;
     b.size = size;
     b.serial = ++surface_serials_;
+    b.context = c.context;
     b.ram_offset = ram_offset;
     b.length = length;
     // The part the holders map and the hold room zeroed (the header's generation and the hold
@@ -2530,28 +2540,19 @@ class Host {
     publish_generation(b);
     RgfxPageRun run = {kSurfaceRamBase + ram_offset, length};
     memcpy(const_cast<uint8_t*>(region_) + offset + kSurfaceRunsFrom, &run, sizeof run);
+    // The pin held across the registration also keeps the shared state
+    // page live. Recheck the sticky writer bit under surface_lock_ so a
+    // CPU lock between the kernel's snapshot and this call wins.
+    const bool try_defer = length <= deferred_budget_ && (in[5] & gpulink::kSurfaceBlockDefer) &&
+        surface_seeds(b).untouched() && hsm::surface_pages::hole(ram_fd_, ram_size_, ram_offset, length);
     hold.unlock();
-    struct {
-      RgfxSurfacePages pages;
-      RgfxSurfacePagesCache cache;
-      RgfxSurfacePagesLayout layout;
-    } message = {};
-    static_assert(sizeof(RgfxSurfacePages) == RGFX_SURFACE_PAGES_CACHE_OFFSET, "the cache's part follows");
-    static_assert(offsetof(decltype(message), layout) == RGFX_SURFACE_PAGES_LAYOUT_OFFSET, "then the layout");
-    message.pages.header.type = RGFX_CMD_SURFACE_PAGES;
-    message.pages.context = c.context;
-    message.pages.run_count = 1;
-    message.pages.block_offset = offset;
-    message.pages.block_size = kSurfaceTotal;
-    message.pages.runs_offset = offset + kSurfaceRunsFrom;
-    message.pages.length = length;
-    message.cache.flags = RGFX_SURFACE_PAGES_CACHED;
-    if (with_layout) memcpy(&message.layout, struct_in, sizeof message.layout);
-    std::vector<uint8_t> bytes(with_layout ? sizeof message : size_t{RGFX_SURFACE_PAGES_LAYOUT_OFFSET});
-    memcpy(bytes.data(), &message, bytes.size());
-    std::vector<uint8_t> reply;
-    const int32_t r = post(std::move(bytes), RGFX_EVT_COMPLETE, &reply, nullptr, gone);
-    const uint32_t status = r == kIOReturnSuccess ? status_of(reply) : RGFX_STATUS_REFUSED;
+    const auto [r, status, deferred] = hsm::surface_pages::register_block(
+        {c.context, offset, kSurfaceTotal, offset + kSurfaceRunsFrom, length},
+        with_layout ? struct_in : nullptr, try_defer, [&](std::vector<uint8_t> bytes) {
+          std::vector<uint8_t> reply;
+          const int32_t result = post(std::move(bytes), RGFX_EVT_COMPLETE, &reply, nullptr, gone);
+          return hsm::surface_pages::Result{result, status_of(reply)};
+        });
     hold.lock();
     if (r != kIOReturnSuccess || status != RGFX_STATUS_OK) {
       if (r == kIOReturnSuccess) {
@@ -2567,6 +2568,13 @@ class Host {
       return r == kIOReturnSuccess ? kIOReturnUnsupported : r;
     }
     b.making = false;
+    b.deferred = deferred;
+    if (deferred) {
+      ++deferred_made_;
+      if (!(deferred_made_ & (deferred_made_ - 1)))
+        say("surface deferred made=%llu attached=%llu", (unsigned long long)deferred_made_,
+            (unsigned long long)deferred_attached_);
+    }
     b.holds[c.id] = 1;
     RgfxBlockGrant share = {};
     share.header.type = RGFX_CMD_BLOCK_SHARE;
@@ -2586,6 +2594,17 @@ class Host {
   // The kext's selector 8: the client lets go of one ask of the block at `offset`, or with
   // `all` of every one it has. Its last unshares the block; the block's last releases it, the
   // device writing what its cache holds to the pages before it answers.
+  // Call only while syncing or releasing, without either host lock.
+  // Once sent, consume completion even if the requesting peer exits.
+  // The cache and the remaining clients must agree about the pages.
+  int32_t attach_pages(uint32_t context, uint64_t offset, uint64_t length) {
+    const hsm::surface_pages::Block block{context, offset, kSurfaceTotal, offset + kSurfaceRunsFrom, length};
+    std::vector<uint8_t> reply;
+    const int32_t r = post(block.packet(hsm::surface_pages::Mode::Attach), RGFX_EVT_COMPLETE, &reply);
+    if (r != kIOReturnSuccess) return r;
+    return status_of(reply) == RGFX_STATUS_OK ? kIOReturnSuccess : kIOReturnUnsupported;
+  }
+
   struct SurfaceDrain {
     bool closed;
     unsigned freed = 0, shared = 0, failed = 0;
@@ -2619,6 +2638,26 @@ class Host {
     }
     b.releasing = true;
     const uint32_t surface = b.surface;
+    // The last holder must not race an in-flight attachment or download.
+    surface_changed_.wait(hold, [&] { return !b.syncing; });
+    if (hsm::surface_pages::needs_attach(b.deferred, true, b.written, !b.writes.empty())) {
+      const uint64_t length = b.length;
+      hold.unlock();
+      const int32_t result = attach_pages(c.context, offset, length);
+      hold.lock();
+      if (result != kIOReturnSuccess) {
+        // Quarantine exactly as on failed BLOCK_RELEASE. Reusing this
+        // span before acknowledgement would expose another surface.
+        b.failed_release = true;
+        b.releasing = false;
+        if (drain) ++drain->failed;
+        say("surface deferred attach failed on release result=%d", result);
+        surface_changed_.notify_all();
+        return result;
+      }
+      b.deferred = false;
+      ++deferred_attached_;
+    }
     hold.unlock();
     RgfxBlockRelease release = {};
     release.header.type = RGFX_CMD_BLOCK_RELEASE;
@@ -2666,7 +2705,10 @@ class Host {
           break;
         }
       }
-      if (!found || surface_let_go(c, offset, true, &drain) != kIOReturnSuccess) return;
+      if (!found) return;
+      // An isolated writeback failure is already quarantined. Continue
+      // releasing this context's other holds.
+      if (surface_let_go(c, offset, true, &drain) == kIOReturnBadArgument) return;
     }
   }
 
@@ -2717,6 +2759,9 @@ class Host {
     const uint64_t serial = b.serial, offset = b.offset;
     const double lock_started = trace_now_ms();
     const bool written = b.written;
+    const bool need_attach = hsm::surface_pages::needs_attach(b.deferred, read_only, written, !writes.empty());
+    const auto context = b.context;
+    const auto length = b.length;
     b.written = false;
     hold.unlock();
     int32_t result = kIOReturnSuccess;
@@ -2749,6 +2794,12 @@ class Host {
         if (peer_gone(fd)) result = kIOReturnAborted;
       }
     }
+    bool attached = false;
+    if (need_attach && result == kIOReturnSuccess) {
+      result = peer_gone(fd) ? kIOReturnAborted : attach_pages(context, offset, length);
+      attached = result == kIOReturnSuccess;
+      if (attached && peer_gone(fd)) result = kIOReturnAborted;
+    }
     const double waited = trace_now_ms();
     if (written && result == kIOReturnSuccess) {
       RgfxSurfaceDownload download = {};
@@ -2759,7 +2810,7 @@ class Host {
       if (result == kIOReturnSuccess && status_of(reply) != RGFX_STATUS_OK) {
         if (++surface_downloads_refused_ <= 8)
           say("surface %u: the device's copy was not written to its pages (status %u)", surface, status_of(reply));
-        if (require_ready) result = kIOReturnInternalError;
+        if (require_ready || attached) result = kIOReturnInternalError;
       }
     }
     const double downloaded = trace_now_ms();
@@ -2786,6 +2837,10 @@ class Host {
     if (it != surfaces_.end() && it->second.serial == serial) {  // (not another block of the surface's since)
       SurfaceBlock& now = it->second;
       now.syncing = false;
+      if (attached) {
+        now.deferred = false;
+        ++deferred_attached_;
+      }
       if (result == kIOReturnSuccess) {
         if (written) ++surface_downloads_;
         // The writes waited for are done with.
@@ -3473,6 +3528,8 @@ class Host {
   uint32_t surface_row_alignment_ = 0;
   uint64_t ram_size_ = 0;  // its bytes, 0 for none
   bool surfaces_in_place_ = false;
+  uint64_t deferred_budget_ = 0;
+  uint64_t deferred_made_ = 0, deferred_attached_ = 0; // under surface_lock_
   std::mutex surface_lock_;  // all below; before lock_, and held over no wait for the device
   std::condition_variable surface_changed_;
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID

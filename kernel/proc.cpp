@@ -2,9 +2,16 @@
 
 #include "proc.h"
 #include "audit_device.h"
+#include "sysv_sem.h"
+#include "sysv_shm.h"
+#include "mac_qos.h"
 #include "mac_task_memory.h"
+#include "mac_memory_priority.h"
 #include "mac_idle_pageout.h"
 #include "preview_login.h"
+#if defined(MINE_DESKTOP_PROBE)
+#include "mac_desktop_probe.h"
+#endif
 
 #include "gpu.h"
 #include "host_memory.h"
@@ -25,6 +32,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <utility>
 #include <cerrno>
 #include <cstdlib>
 #include <cstdio>
@@ -41,10 +49,14 @@
 #include "path.h"
 #include "mac_pipe.h"
 #include "mac_orphans.h"
+#include "mac_spawn_session.h"
+#include "mac_spawn_files.h"
 #include "setup_disk.h"
 #include "system_jobs.h"
 #include "shm.h"
 #include "signals.h"
+#include "mac_signal.h"
+#include "mac_async_signal.h"
 #include "threads.h"
 #include "vm.h"
 #include "mac_reclaim.h"
@@ -822,12 +834,13 @@ struct ContentRestart {
   // Keep at most one lightweight proxy before guest entry. It still has
   // to obtain a normal process slot, and is counted in every memory poll.
   int32_t proxy{};
-  uint64_t queued{};
+  uint64_t queued{}, release_after{};
   bool paced_proxy{}, predecessor_done{};
   uint64_t predecessor_birth{};
-  void park(uint64_t at, int32_t pid, bool paced) {
+  void park(uint64_t at, int32_t pid, bool paced, uint64_t after=0) {
     proxy=pid;
     queued=at;
+    release_after=after;
     paced_proxy=paced;
     predecessor_birth=paced ? admitted_at : 0;
     predecessor_done=false;
@@ -837,6 +850,15 @@ struct ContentRestart {
       predecessor_done=true;
   }
   static constexpr uint64_t proxy_limit=10*second;
+  // The parked second page has no content_birth yet. A third request
+  // would skip second_page_after and run ahead of it. Leave that request
+  // with launchd until the proxy is released or its original wait ends.
+  template<class Process>
+  bool queued_pair_for(const Process* p, uint64_t scope, uint64_t now) const {
+    return release_after && proxy && queued && now>=queued && now-queued<proxy_limit &&
+           scope>2 && p && p->used && !p->exited && p->pid==proxy &&
+           p->content_worker && p->content_owner==scope && !p->content_birth;
+  }
   static constexpr uint64_t navigation_limit_kib=4064ull<<10, proxy_limit_kib=4224ull<<10;
   bool can_queue(unsigned fresh, unsigned live, unsigned measured, uint64_t kib, bool room) const {
     return !proxy && room && (fresh==3 || fresh==2) && live<=kDesktopServices+4 &&
@@ -855,7 +877,8 @@ struct ContentRestart {
       if (p.gui_client && (p.coalition[0]==scope || p.coalition[1]==scope)) owner=true;
       if (p.pid!=proxy && p.content_worker && p.content_owner==scope) ++older;
     }
-    return owner && older<3 && (older<2 || kib<page_watermark(live));
+    return owner && (!older || now>=release_after) && older<3 &&
+           (older<2 || kib<page_watermark(live));
   }
   void forget_proxy(int32_t pid) {
     if (proxy==pid) park(0,0,false);
@@ -2627,131 +2650,6 @@ struct Coalitions {
   }
 };
 
-struct ServiceActivity {
-  enum : uint32_t {
-    Track = 1, IdleExit = 2, Defer = 4, Launch = 8, DeferAlways = 16, Shutdown = 32
-  };
-  uint32_t flags;
-  bool busy, external, was_busy;
-
-  uint32_t status() const {
-    return (flags & Track) ? (flags & (Track | IdleExit | Launch)) | (busy ? 4u : 0u) : 0;
-  }
-  bool idle_after_work() const {
-    return (flags & (Track | IdleExit | Launch)) == (Track | IdleExit) &&
-           was_busy && !busy && !external;
-  }
-  // Monotonic age is evidence of sustained inactivity, never permission
-  // to shut down an application. Reset the history on exec and on use.
-  uint64_t idle_since;
-  void changed(uint64_t now) { idle_since = idle_after_work() ? now : 0; }
-  bool quiet(uint64_t now) const {
-    return idle_after_work() && idle_since && now >= idle_since && now - idle_since >= 60000000000ull;
-  }
-  static bool system_helper(const char* path) {
-    constexpr char root[] = "/System/Library/";
-    constexpr char binary[] = ".xpc/Contents/MacOS/";
-    if (strncmp(path, root, sizeof(root) - 1)) return false;
-    const char* services = strstr(path + sizeof(root) - 1, "/XPCServices/");
-    const char* exe = services ? strstr(services, binary) : nullptr;
-    if (!exe) return false;
-    const char* name = exe + sizeof(binary) - 1;
-    return *name && !strchr(name, '/');
-  }
-  int change(int flavor, uint32_t arg, bool owner, bool parent, bool admin, bool may_control) {
-    if (flavor == 1) {
-      if (!owner && !parent && !admin) return d::EPERM_;
-      if ((arg & (IdleExit | Launch)) && !(arg & Track)) return d::EINVAL_;
-      if ((arg & (Defer | DeferAlways)) &&
-          (!(arg & IdleExit) || (arg & (Defer | DeferAlways)) == (Defer | DeferAlways)))
-        return d::EINVAL_;
-      flags |= arg & (Track | IdleExit | Defer | Launch | DeferAlways | Shutdown);
-      return 0;
-    }
-    if (flavor == 3) return 0;
-    if (flavor != 2 && flavor != 4) return d::EINVAL_;
-    if (!owner && !may_control) return d::EPERM_;
-    if (!(flags & Track)) return d::EINVAL_;
-    if (flavor == 2) {
-      bool& bit = owner ? busy : external;
-      if (bit == bool(arg)) return d::EALREADY_;
-      bit = arg != 0;
-      if (owner && bit) was_busy = true;
-      return 0;
-    }
-    if (!(arg & (Launch | Defer | DeferAlways))) return d::EINVAL_;
-    if (arg & Launch) flags &= ~Launch;
-    if (arg & (Defer | DeferAlways)) flags &= ~(Defer | DeferAlways);
-    return 0;
-  }
-};
-
-// macOS memorystatus_control: the first 24 bytes are common to the
-// two priority list ABIs. This is guest accounting only. No host
-// process scheduling or memory reclamation is requested here.
-struct PriorityProperties {
-  int32_t priority;
-  uint32_t pad;
-  uint64_t user_data;
-};
-struct PriorityEntry {
-  int32_t pid, priority;
-  uint64_t user_data;
-  int32_t limit;
-  uint32_t state;
-};
-struct PriorityEntryV2 {
-  PriorityEntry base;
-  uint64_t start_time;
-  uint8_t reserved[96];
-};
-static_assert(sizeof(PriorityProperties) == 16 && sizeof(PriorityEntry) == 24 &&
-              sizeof(PriorityEntryV2) == 128);
-
-struct MemoryPriority {
-  int32_t priority;
-  bool assigned;
-  uint64_t user_data;
-
-  int set(const PriorityProperties& props, uint32_t flags) {
-    if ((flags & ~1u) || props.priority < -2 || props.priority > 210) return d::EINVAL_;
-    // The guest has no managed-process assertion lifecycle yet.
-    if (flags & 1u) return d::EPERM_;
-    priority = props.priority == -2 ? 0 : props.priority == -1 ? 180 : props.priority;
-    assigned = true;
-    user_data = props.user_data;
-    return 0;
-  }
-  PriorityEntry describe(int32_t pid, bool suspended, const ServiceActivity& activity) const {
-    const uint32_t state = (suspended ? 1u : 0u) |
-        ((activity.flags & ServiceActivity::Track) ? 8u : 0u) |
-        ((activity.busy || activity.external) ? 32u : 0u);
-    return {pid, assigned ? priority : 180, user_data, -1, state};
-  }
-};
-
-// Snapshot only live processes for the list. A single-pid query may
-// also inspect an exited child until its parent finishes reaping it.
-template<class Pool>
-int priority_snapshot(const Pool& pool, int32_t pid, size_t stride, uint8_t* data, size_t capacity) {
-  if (pid && !data) return int(stride);
-  if (pid && capacity != sizeof(PriorityEntry) && capacity != sizeof(PriorityEntryV2))
-    return -d::EINVAL_;
-  const size_t width = pid ? capacity : stride;
-  size_t total = 0;
-  for (const auto& p : pool) {
-    if (!p.used || (pid ? p.pid != pid : p.exited)) continue;
-    if (data) {
-      if (capacity - total < width) return -d::EINVAL_;
-      const PriorityEntryV2 entry{p.memory.describe(p.pid, p.suspend_count > 0, p.activity), 0, {}};
-      memcpy(data + total, &entry, width);
-    }
-    if (pid) return int(stride);
-    total += width;
-  }
-  return pid ? -d::ESRCH_ : int(total);
-}
-
 // Collect on the slow path under Table::lock. The caller prints after
 // dropping it so a full log pipe cannot block guest process management.
 enum class SpawnFailure { Slots, Task, Fork };
@@ -2968,6 +2866,9 @@ struct BundleRead {
   ContainerLease reference;
 };
 struct Table {
+#if defined(MINE_DESKTOP_PROBE)
+  std::atomic<unsigned> memory_calls[desktop_probe::Roles+2][17][2];
+#endif
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
   task_memory::ServiceBudget<kMaxProcs> service_memory;
 #if defined(MINE_TECH_PREVIEW)
@@ -2981,6 +2882,10 @@ struct Table {
   shm::Lock audit_lock;
   std::atomic<uint32_t> events;  // original shared word outside macOS
   std::atomic<uint32_t> sequences[kMaxProcs];  // never reset while recycling slots
+  // Serialize only competing consumers of the same parent's child events.
+  // Never hold either lock while sleeping for an event.
+  shm::Lock child_wait[kMaxProcs];
+  std::atomic<uint32_t> child_changes[kMaxProcs];
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
   uint32_t next_audit_session;
@@ -3025,6 +2930,17 @@ struct CoalitionNotifications {
 int g_self = 0;  // process slot, independent of the IPC task index
 
 Proc& self() { return g->procs[g_self]; }
+Proc* by_pid(int32_t pid);
+
+void wake_child_waiters(int slot) {
+  auto& event = g->child_changes[slot];
+  if (event.load(std::memory_order_relaxed)) shm::wake_all(&event);
+}
+
+void notify_parent_locked(const Proc& p) {
+  if (!loader::macos_profile()) return;
+  if (auto* parent = by_pid(mine::orphans::parent(p))) wake_child_waiters(parent - g->procs);
+}
 
 // Port rights outlive process membership. END is the last process leaving,
 // not the destruction of an audit-session port. Caller holds audit_lock.
@@ -3064,6 +2980,8 @@ void notify_observers_locked(Proc& p) {
 void notify_signal() {
   if (!loader::macos_profile()) { shm::wake_all(&g->events); return; }
   for (auto& seq : g->sequences)
+    if (seq.load(std::memory_order_relaxed)) shm::wake_all(&seq);
+  for (auto& seq : g->child_changes)
     if (seq.load(std::memory_order_relaxed)) shm::wake_all(&seq);
 }
 
@@ -3107,9 +3025,17 @@ void mark_exited(Proc& p, CoalitionNotifications& notes) {
       ILOG(kLoad,"macOS WebContent cooldown pid=%d live=%d scoped=%d seconds=%u measured=%u KiB=%llu workerKiB=%llu",
            p.pid,live,p.content_owner != 0,delay,measured,(unsigned long long)kib,(unsigned long long)worker);
   }
-  if (!p.exited && g->subreaper && mine::orphans::adopt(g->procs, p.pid))
+  if (!p.exited && g->subreaper && mine::orphans::adopt(g->procs, p.pid)) {
     shm::wake_all(&g->sequences[0]);
-  if (!p.exited && loader::macos_profile()) notify_observers_locked(p);
+    wake_child_waiters(0);
+  }
+  if (!p.exited && loader::macos_profile()) {
+    sysv_sem::release(p.pid);
+    sysv_shm::release(p.pid);
+    notify_parent_locked(p);
+    trap::net_process_exit(p.pid);
+    notify_observers_locked(p);
+  }
   if (!p.exited && p.audit.load()) move_session(p, nullptr);
   for (auto& r : g->bundle_reads) if (r.issuer==p.pid || r.receiver==p.pid) r={};
   for (auto& lease : p.leases) lease = {};
@@ -3165,15 +3091,17 @@ void bind_host_pid(Proc& process, pid_t pid) {
 
 // Publish the fork only when the parent has a host pid to poll. This also
 // keeps failed forks out of NOTE_FORK.
-void child_started_locked(Proc& child, pid_t host) {
+void child_started_locked(Proc& child, pid_t host, bool pending = false) {
   bind_host_pid(child, host);
+  child.orphan.spawn_pending = pending;
+  if (!pending) wake_child_waiters(g_self);
   self().forks++;
   notify_observers_locked(self());
   if (self().monitors_children) shm::wake_all(&g->sequences[g_self]);
 }
 
 // An exec of a running process (not a spawned child's first image): NOTE_EXEC.
-void note_exec() {
+void note_exec(SpawnPriority priority = {}) {
   {
     shm::Hold h(g->lock);
     for (auto& r : g->bundle_reads) if (r.issuer==self().pid || r.receiver==self().pid) r={};
@@ -3185,6 +3113,7 @@ void note_exec() {
     self().execs++;
     if (loader::macos_profile()) {
       // No reader may associate the old executable with the new version.
+      if (priority.flags) self().memory.spawn(priority, self().activity, service_clock_ns());
       self().activity.was_busy = false;
       self().activity.idle_since = 0;
       self().path[0] = 0;
@@ -3338,6 +3267,10 @@ void init_first(int32_t pid) {
   p.coalition[1] = 2;
   if (loader::macos_profile()) {
     audit_device::init();
+    sysv_sem::init();
+    sysv_shm::init();
+    cpu_topo::init();
+    mac_qos::init();
     g->next_audit_session = kBootAuditSession + 1;
     auto* session = shm::make<AuditSession>();
     session->info.audit_uid = UINT32_MAX;  // AU_DEFAUDITID
@@ -3363,15 +3296,32 @@ int32_t child_pid(int host) {
 int32_t group_of(int32_t pid, bool session) {
   shm::Hold hold(g->lock);
   Proc* p = pid ? by_pid(pid) : &self();
-  if (!p) return -1;
+  if (!p || (loader::macos_profile() && p->exited)) return -1;
   int group = session ? p->sid : p->pgid;
   return group ? group : 1;
 }
 trap::Sys set_group(int32_t pid, int32_t group, bool session) {
   shm::Hold hold(g->lock);
+  if (loader::macos_profile() && (pid < 0 || group < 0)) return trap::Sys::fail(d::EINVAL_);
   Proc* p = pid ? by_pid(pid) : &self();
-  if (!p || (p != &self() && p->ppid != self().pid)) return trap::Sys::fail(d::ESRCH_);
+  if (!p || (p != &self() && mine::orphans::parent(*p) != self().pid)) return trap::Sys::fail(d::ESRCH_);
   if (group < 0) return trap::Sys::fail(d::EINVAL_);
+  if (session && loader::macos_profile()) {
+    if (p != &self()) return trap::Sys::fail(d::EPERM_);
+    if (const int error = spawn_session::establish(*p)) return trap::Sys::fail(error);
+    notify_parent_locked(*p);
+    wake_child_waiters(g_self);
+    return trap::Sys::ok(p->sid);
+  }
+  if (loader::macos_profile()) {
+    if (p != &self() && (p->orphan.spawn_pending || p->orphan.failed_spawn))
+      return trap::Sys::fail(d::ESRCH_);
+    if (const int error = spawn_session::group_error(g->procs, self(), group, p))
+      return trap::Sys::fail(error);
+    if (p != &self() && p->execs.load()) return trap::Sys::fail(d::EACCES_);
+    notify_parent_locked(*p);
+    wake_child_waiters(p - g->procs);
+  }
   if (session) { p->sid = p->pid; p->tty_inode = 0; }
   p->pgid = group ? group : p->pid;
   return trap::Sys::ok(session ? p->sid : 0);
@@ -3466,59 +3416,27 @@ int signal_terminal_job(int32_t session, int32_t group, uint64_t inode, int sig)
   return sent;
 }
 
-trap::Sys memory_priority(uint32_t cmd, int32_t pid, uint32_t flags, void* data, size_t size) {
-  using trap::Sys;
-  if (cmd == 2) {
-    PriorityProperties props{};
-    if (!pid || !data || size != sizeof props) return Sys::fail(d::EINVAL_);
-    if (copy_local(&props, data, sizeof props) != sizeof props) return Sys::fail(d::EFAULT_);
-    shm::Hold hold(g->lock);
-    Proc* target = by_pid(pid);
-    if (!target || target->exited) return Sys::fail(d::ESRCH_);
-    if (target != &self() && self().cred.euid != 0) return Sys::fail(d::EPERM_);
-    const int error = target->memory.set(props, flags);
-    return error ? Sys::fail(error) : Sys::ok();
-  }
+#include "mac_memory_control.inc"
 
-  const size_t stride = cmd == 35 ? sizeof(PriorityEntryV2) : sizeof(PriorityEntry);
-  // Keep the common launchd exit query allocation-free. Never touch
-  // guest buffers or allocate while holding the process-table lock.
-  uint8_t single[sizeof(PriorityEntryV2)];
-  uint8_t* snapshot = data ? single : nullptr;
-  if (data && !pid) {
-    snapshot = static_cast<uint8_t*>(malloc(kMaxProcs * stride));
-    if (!snapshot) return Sys::fail(d::ENOMEM_);
+#if defined(MINE_DESKTOP_PROBE)
+// Index only fixed operation classes. No target PID, supplied priority,
+// limits, names or user data in the log. Counters are shared across fork.
+void observe_memory(unsigned operation, int error) {
+  if (!g) return;
+  constexpr unsigned operations[] = {1,2,7,8,14,15,16,17,35,100,101,102,103,104,105,106,107};
+  static_assert(std::size(operations) == sizeof(g->memory_calls[0]) / sizeof(g->memory_calls[0][0]));
+  const unsigned role = !strcmp(g_exe_path,"/sbin/launchd") ? unsigned(desktop_probe::Roles) :
+      !strcmp(g_exe_path,"/usr/libexec/runningboardd") ? unsigned(desktop_probe::Roles)+1 :
+      unsigned(desktop_probe::role(g_exe_path));
+  for (size_t i=0; i<std::size(operations); ++i) {
+    if (operation != operations[i]) continue;
+    const auto n = g->memory_calls[role][i][error != 0].fetch_add(1,std::memory_order_relaxed)+1;
+    if (desktop_probe::sample(n))
+      ILOG(kLoad,"macOS compat memory role=%u op=%u err=%d count=%u",role,operation,error,n);
+    return;
   }
-  int result;
-  {
-    shm::Hold hold(g->lock);
-    result = priority_snapshot(g->procs, pid, stride, snapshot, size);
-  }
-  if (data && result > 0) {
-    const size_t bytes = pid ? size : size_t(result);
-    if (copy_local(data, snapshot, bytes) != ssize_t(bytes)) result = -d::EFAULT_;
-  }
-  if (!pid) free(snapshot);
-  return result < 0 ? Sys::fail(-result) : Sys::ok(result);
 }
-
-trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg) {
-  using trap::Sys;
-  shm::Hold hold(g->lock);
-  Proc* p = by_pid(pid);
-  if (!p || (p->exited && flavor != 3)) return Sys::fail(d::ESRCH_);
-  const bool owner = p == &self();
-  const bool parent = p->ppid == self().pid;
-  const auto& caller = cred();
-  const bool root = !caller.euid;
-  const bool allowed = pid != 1 && (!self().sandboxed || parent) &&
-      (root || caller.euid == p->cred.ruid || caller.euid == p->cred.svuid ||
-       caller.ruid == p->cred.ruid || caller.ruid == p->cred.svuid);
-  const int error = p->activity.change(flavor, arg, owner, parent, root, allowed);
-  if (error) return Sys::fail(error);
-  if (flavor != 3) p->activity.changed(p->activity.idle_after_work() ? service_clock_ns() : 0);
-  return Sys::ok(flavor == 3 ? p->activity.status() : 0);
-}
+#endif
 
 #if defined(__OHOS__) && !defined(NDEBUG)
 int launch_main_tid = 0;
@@ -3727,7 +3645,9 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
       if (!strcmp(*e, "MINE_LAUNCH_STATS=1")) { measure_launch = true; break; }
   vm::trace_reservations(measure_launch);
   const auto start_exec = launch_us();
+  sysv_shm::exec();
   reclaim::reset();
+  ipc::publish_reclaim_buffer(self_pid());
   trap::net_exec();
   if (loader::macos_profile() || trap::has_terminal()) {
     int sockets=0;
@@ -3897,8 +3817,15 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
   probes_enable(only_matches(path_buf));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
+  if (loader::macos_profile()) {
+    mac_signal::exec(th->signals);
+    mac_qos::reset(*th,qos_nice::main_class(self().gui_client));
+    th->qos_applied=UINT32_MAX;
+    mac_qos::sync_host(*th);
+  }
   th->host_tid = static_cast<int32_t>(gettid());
-  th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
+  __atomic_store_n(&th->cancel_flags, 0u, __ATOMIC_RELEASE);
+  th->thread_port = ipc::thread_port_create(th->thread_key);
   th->reply_port = 0;
   // An execve's call does not return to the old image: the thread is in no call.
   th->in_call = nullptr;
@@ -4030,6 +3957,11 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
         on_exit(75 << 8);
         _exit(75);
       }
+#if defined(MINE_TECH_PREVIEW)
+      // The release gate requires a complete sample, including the
+      // waiting proxy. Some hosts expose only the process's own status.
+      publish_service_memory();
+#endif
       shm::wait(&self().suspend_seq,seq,remaining);
     }
   }
@@ -4113,6 +4045,8 @@ static void exec_preferred(const char* path_in, const char* const* argv_in, cons
 // dead semaphore while their sibling finishes the process-wide exit.
 static std::atomic<int> exit_owner{0};
 
+bool ending() { return exit_owner.load(std::memory_order_acquire)!=0; }
+
 void stay_if_ending() {
   const int owner = exit_owner.load(std::memory_order_acquire);
   if (owner == 0 || owner == gettid()) return;
@@ -4162,6 +4096,7 @@ static int reap_locked(Proc& p) {
   g->recent[uint32_t(p.pid) % kMaxProcs] = {
       p.pid, p.status, p.execs.load(), p.forks};
   notify_observers_locked(p);
+  notify_parent_locked(p);
   p.used = false;
   if (p.task_gone) return -1;
   p.task_gone = true;
@@ -4200,6 +4135,7 @@ bool poll_children() {
     bool collected = false;
     {
       CoalitionNotifications notes;
+      shm::Hold consume(g->child_wait[g_self]);
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
       if (!mine::orphans::monitor(p, self().pid) || p.pid != kids[i].guest ||
@@ -4214,12 +4150,13 @@ bool poll_children() {
           shm::wake_all(&g->identity_epoch);
         }
       }
-      if (p.orphan.adopted && mine::orphans::collect(p, self().pid, kids[i].guest,
-                                                    kids[i].host, service_clock_ns())) {
+      const bool automatic = p.orphan.adopted || p.orphan.failed_spawn;
+      if (automatic && mine::orphans::collect(p, self().pid, kids[i].guest,
+                                             kids[i].host, service_clock_ns())) {
+        collected = !p.orphan.failed_spawn;
         task = reap_locked(p);
-        collected = true;
       } else {
-        if (p.orphan.adopted) running = true;
+        if (automatic) running = true;
         if (!p.task_gone) { task = p.task; p.task_gone = true; }
       }
     }
@@ -4232,7 +4169,33 @@ bool poll_children() {
 }
 
 static pid_t fork_guest_with_monitors() {
-  return trap::fork_with_monitors(reclaim::fork_guest);
+#if defined(__OHOS__)
+  // When host PageTables approach HongMeng's fixed HKIP MMU pool ceiling
+  // (level 3 = >=92% of cap), wake idle daemons to flush lazy_rx/file_ro PTEs
+  // and briefly pace new spawns (up to 600 ms) before fork clones page tables.
+  if (ipc::pte_pressure_level() >= 3) {
+    ipc::request_pte_trim();
+    for (unsigned wait = 0; wait < 6 && ipc::pte_pressure_level() >= 3; ++wait) {
+      usleep(100000);
+    }
+  }
+#endif
+  Hold actions(mac_signal::gate);
+  loader::before_fork_lazy_cache();
+  const auto pid=trap::fork_with_monitors([] { return path::fork_with_cwd(reclaim::fork_guest); });
+  loader::after_fork_lazy_cache(pid == 0);
+  if (!pid && loader::macos_profile()) mac_signal::after_fork(current_thread());
+  return pid;
+}
+
+// Keep the shared-file critical section outside IOSurface and IOKit
+// on both fork paths. Only fork(), never spawn, inherits attachments.
+static pid_t fork_guest_image(int child=0,int slot=-1) {
+  if (!sysv_shm::before_fork(child)) return -1;
+  const auto run=[]() { return iokit::fork_clients(fork_guest_with_monitors); };
+  const pid_t host=child ? iosurface::fork_clients(slot,run) : run();
+  sysv_shm::after_fork(child,host);
+  return host;
 }
 
 // The first fork already failed with EAGAIN. Pro S can still reject
@@ -4257,12 +4220,13 @@ static pid_t retry_launch_fork(TryFork attempt, Pause pause, bool bootstrap = fa
   return -1;
 }
 
-// Resolve a relative executable once, before spawn file actions can
-// change cwd. Pass the same guest identity to dyld and the ABI selector.
+// Resolve once against the directory selected by spawn file actions.
+// Pass the same guest identity to dyld and the ABI selector.
 // argv[0] and a script's interpreter argument keep the original spelling.
-static int resolve_program(const char* requested, char* host, char* absolute, const char*& image) {
+static int resolve_program(const char* requested, char* host, char* absolute, const char*& image,
+                           const char* base = nullptr) {
   const bool relative = loader::macos_profile() && requested[0] != '/';
-  if (int e = path::resolve(requested, true, host, relative ? absolute : nullptr)) return e;
+  if (int e = path::resolve(requested, true, host, relative ? absolute : nullptr, base)) return e;
   image = relative ? absolute : requested;
   if (const char* alternate = mac_apps::alternate_program(loader::macos_profile(), requested, [&] {
         struct stat st{};
@@ -4278,11 +4242,26 @@ static int resolve_program(const char* requested, char* host, char* absolute, co
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
+  const bool mac = loader::macos_profile();
+  const uint32_t owner_uid = self().cred.euid, owner_gid = self().cred.egid;
+  uint64_t descriptor[12]{};
+  const auto* desc = reinterpret_cast<const uint64_t*>(a[2]);
+  spawn_files::Plan files_plan;
+  char program[1024], base[path::kMax];
   char hpath[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
+  if (mac) {
+    if (int e = spawn_files::read_program(a[1], program)) return trap::Sys::fail(e);
+    gpath = program;
+    if (a[2] && !spawn_files::read_guest(descriptor, a[2], sizeof descriptor))
+      return trap::Sys::fail(d::EFAULT_);
+    desc = descriptor;
+    if (int e = files_plan.snapshot(desc[3], desc[2])) return trap::Sys::fail(e);
+    if (int e = files_plan.validate(base)) return trap::Sys::fail(e);
+  }
   char absolute[path::kMax];
   const char* image = nullptr;
-  if (int e = resolve_program(gpath, hpath, absolute, image)) {
+  if (int e = resolve_program(gpath, hpath, absolute, image, mac && *base ? base : nullptr)) {
     ILOG(kLoad, "posix_spawn %s: resolve errno %d", gpath, e);
     return trap::Sys::fail(e);
   }
@@ -4295,7 +4274,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     ILOG(kLoad, "posix_spawn requested: %s", gpath);
 
   mac_arch::Preferences prefs;
+  SpawnPriority spawn_priority{};
   short flags = 0;
+  int32_t spawn_pgroup = 0;
   uint64_t fa = 0, pa = 0;
   AuditSession* spawn_audit = nullptr;
   struct SpawnPortAction {
@@ -4313,9 +4294,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
   if (a[2]) {
-    const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
     uint64_t attr = desc[1];
-    fa = desc[3];
+    if (!mac) fa = desc[3];
     pa = desc[5];
     // Snapshot the port actions before allocating a task. XNU PSPA_AU_SESSION
     // carries a send right in the spawning task, never a numeric session id.
@@ -4346,9 +4326,17 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
       const uint8_t* mx = reinterpret_cast<const uint8_t*>(desc[7]);
       int32_t count;
-      memcpy(&count, mx + 4, 4);
+      if (mac) {
+        if (!spawn_files::read_guest(&count, desc[7] + 4, 4)) return trap::Sys::fail(d::EFAULT_);
+        if (count < 0 || uint64_t(count) > (desc[6] - 8) / 144) return trap::Sys::fail(d::EINVAL_);
+      } else memcpy(&count, mx + 4, 4);
       for (int32_t i = 0; i < count && 8 + (i + 1) * 144ull <= desc[6]; ++i) {
-        const uint8_t* ent = mx + 8 + i * 144ull;
+        uint8_t entry[144];
+        const uint8_t* ent = entry;
+        if (mac) {
+          if (!spawn_files::read_guest(entry, desc[7] + 8 + i * 144ull, sizeof entry))
+            return trap::Sys::fail(d::EFAULT_);
+        } else ent = mx + 8 + i * 144ull;
         if (!strncmp(reinterpret_cast<const char*>(ent), "Sandbox", 128)) {
           spawn_sandbox = true;
           uint64_t sdata = 0, slen = 0;
@@ -4356,16 +4344,26 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           memcpy(&slen, ent + 136, 8);
           if (sdata && slen > 0x50 && vm::range_in_guest(sdata, 0x51)) {
             uint32_t clen = 0;
-            memcpy(&clen, reinterpret_cast<const void*>(sdata + 0x0c), 4);
+            if (mac) {
+              if (!spawn_files::read_guest(&clen, sdata + 0x0c, 4)) return trap::Sys::fail(d::EFAULT_);
+            } else memcpy(&clen, reinterpret_cast<const void*>(sdata + 0x0c), 4);
             if (clen > 0 && clen < sizeof(spawn_container) && 0x50ull + clen <= slen &&
                 vm::range_in_guest(sdata + 0x50, clen)) {
-              memcpy(spawn_container, reinterpret_cast<const void*>(sdata + 0x50), clen);
+              if (mac) {
+                if (!spawn_files::read_guest(spawn_container, sdata + 0x50, clen))
+                  return trap::Sys::fail(d::EFAULT_);
+              } else memcpy(spawn_container, reinterpret_cast<const void*>(sdata + 0x50), clen);
               spawn_container[clen] = 0;
             } else {
               const char* cp = reinterpret_cast<const char*>(sdata + 0x50);
+              char fallback[sizeof spawn_container];
+              uint64_t maxn = slen - 0x50;
+              if (maxn >= sizeof(spawn_container)) maxn = sizeof(spawn_container) - 1;
+              if (mac) {
+                if (!spawn_files::read_guest(fallback, sdata + 0x50, maxn)) return trap::Sys::fail(d::EFAULT_);
+                cp = fallback;
+              }
               if (cp[0] == '/') {
-                uint64_t maxn = slen - 0x50;
-                if (maxn >= sizeof(spawn_container)) maxn = sizeof(spawn_container) - 1;
                 size_t n = strnlen(cp, static_cast<size_t>(maxn));
                 memcpy(spawn_container, cp, n);
                 spawn_container[n] = 0;
@@ -4385,7 +4383,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     if (desc[10] >= 16 && desc[11]) {
       // _posix_spawn_persona_info: id, flags, uid, gid, ...
-      memcpy(persona, reinterpret_cast<void*>(desc[11]), 16);
+      if (mac) {
+        if (!spawn_files::read_guest(persona, desc[11], 16)) return trap::Sys::fail(d::EFAULT_);
+      } else memcpy(persona, reinterpret_cast<void*>(desc[11]), 16);
       have_persona = true;
       ILOG(kLoad, "posix_spawn %s: persona id %u flags %#x uid %u gid %u", gpath, persona[0], persona[1],
            persona[2], persona[3]);
@@ -4400,7 +4400,17 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         return trap::Sys::fail(d::EFAULT_);
       memcpy(&flags, snapshot, sizeof flags);
       memcpy(&sigmask, snapshot + 8, sizeof sigmask);
-      if (loader::macos_profile()) prefs = mac_arch::preferences(snapshot, bytes);
+      if (loader::macos_profile()) {
+        if (flags & 2) {
+          if (bytes < 16) return trap::Sys::fail(d::EINVAL_);
+          memcpy(&spawn_pgroup, snapshot + 12, sizeof spawn_pgroup);
+        }
+        prefs = mac_arch::preferences(snapshot, bytes);
+        spawn_priority = SpawnPriority::read(snapshot, bytes);
+#if defined(MINE_DESKTOP_PROBE)
+        if (spawn_priority.flags & 0x8030) observe_memory(105);
+#endif
+      }
     }
   }
   // No extra open for an ordinary launch. An explicit mismatch must
@@ -4418,8 +4428,24 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     close(fd);
     if (error) return trap::Sys::fail(error);
   }
-  (void)sigmask;
   bool setexec = flags & 0x40;
+  if (mac && setexec) {
+    if (int error=files_plan.check_exec_targets()) return trap::Sys::fail(error);
+  }
+  const bool new_session = loader::macos_profile() && (flags & 0x400);
+  const bool set_group_only = loader::macos_profile() && (flags & 2) && !new_session;
+  const bool await_setup = !setexec && (new_session || !files_plan.empty());
+  spawn_session::Completion setup_ready;
+  if (new_session) {
+    {
+      shm::Hold h(g->lock);
+      // A valid preceding SETPGROUP is superseded by SETSID. Reject a
+      // conflicting request before allocating a task or replacing an image.
+      const int error = spawn_session::check(g->procs, self(), setexec, flags & 2, spawn_pgroup);
+      if (error) return trap::Sys::fail(error);
+    }
+  }
+  if (await_setup && !setup_ready.prepare()) return trap::Sys::fail(d::err(errno));
   char** argv = copy_strings(a[3]);
   const char* login = loader::macos_profile() ? login_service(gpath, argv) : nullptr;
   const bool login_proxy = login && !strcmp(gpath, "/usr/libexec/xpcproxy");
@@ -4502,6 +4528,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   ContentRestart::Ticket web_ticket{};
 #endif
   if (setexec) {
+    if (set_group_only) {
+      auto result = set_group(0, spawn_pgroup, false);
+      if (result.err) return result;
+    }
     pid = self().pid;
     slot = self().task;
     pslot = g_self;
@@ -4518,6 +4548,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   } else {
     SpawnFailureReport report;
+#if defined(__OHOS__) && defined(MINE_DESKTOP_PROBE)
+    desktop_probe::AdmissionSample admission_sample;
+#endif
 #if defined(__OHOS__)
     // Read host state outside the shared process lock. Missing metrics
     // or loss of the host pressure channel disables extra admissions.
@@ -4553,6 +4586,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     const bool capacity = capacity_time && ipc::host_memory_normal() && recent_capacity(capacity_time,&growth,&page_mib,&sampled_at);
 #endif
     shm::Hold h(g->lock);
+    // Check and join under the same lock as publication. This is guest
+    // bookkeeping only. A new group needs no host setpgid or handshake.
+    if (set_group_only) {
+      const int error = spawn_session::group_error(g->procs, self(), spawn_pgroup);
+      if (error) return trap::Sys::fail(error);
+    }
 #if defined(__OHOS__)
     // Another task can publish its self-sample while we read host capacity.
     // Timestamp the process snapshot after serialization, never before it.
@@ -4647,12 +4686,21 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 #endif
 #if (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
     bool queue_proxy=false, pace_proxy=false;
+    uint64_t page_after=0;
     bool prefer_new=false, foreground_demand=false;
     uint64_t action_candidate=0;
 #if defined(MINE_TRIAL_WEB_RECOVERY)
     DesktopRetries::Budget::WebWorkers workers{};
 #endif
     if (content_request && local_services && background_budget() && content_owner>2) {
+#if defined(MINE_TECH_PREVIEW)
+      const auto& guard=g->content_restart;
+      if (guard.release_after && guard.queued_pair_for(by_pid(guard.proxy),content_owner,sample_time)) {
+        ILOG(kLoad,"macOS WebContent pair busy waited_ms=%llu",
+             (unsigned long long)((sample_time-guard.queued)/1000000));
+        return trap::Sys::fail(d::EAGAIN_);
+      }
+#endif
       const auto usage=usage_now();
       web_ticket=g->content_restart.observe(sample_time,content_owner,argv[1],
                                            usage.live,usage.measured,usage.kib);
@@ -4819,6 +4867,15 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         }
       }
 #endif
+#if defined(MINE_TECH_PREVIEW)
+      if (local && capacity && !queue_proxy && !g->content_restart.proxy && content_owner>2 &&
+          !strcmp(gpath,"/usr/libexec/xpcproxy")) {
+        const auto u=usage_now();
+        page_after=pressure::SessionTrim::second_page_after(g->procs,content_owner,sample_time,
+            {u.kib,u.measured,u.live,u.pending_kib,u.newest_ns},page_mib);
+        queue_proxy=page_after!=0;
+      }
+#endif
       if (const int projected=g->content_restart.crowded(g->procs,sample_time,content_owner,capacity)) {
         ILOG(kLoad,"macOS WebContent restart delayed projected=%d room=%d",projected,capacity);
         return trap::Sys::fail(d::EAGAIN_);
@@ -4960,7 +5017,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             sample_time - phase_start < phase_limit && ipc::host_memory_normal() &&
             usage.kib < ((startup.started ? 3200ull : 2700ull) << 10) &&
             boot_credit.allow(g->procs,usage.live,kTrialEnd-kBackgroundReserve,startup.started!=0,scoped);
-        crowded=crowded || (!first_login && usage.defer(scoped,window_reserve,local));
+        const bool pte_crowded =
+            (pressure::runtime_tier().floor_kib == (2048ull << 10)) &&
+            ipc::pte_pressure_level() >= 3;
+        if (pte_crowded) ipc::request_pte_trim();
+        crowded=crowded || pte_crowded || (!first_login && usage.defer(scoped,window_reserve,local));
         if (crowded && local && window_reserve && !image_request && argv && argv[0])
           login_slot=startup.claim(g->procs,usage,sample_time,room && ipc::host_memory_normal(),
                                    spawn_audit,argv[1],startup_ticket);
@@ -4977,6 +5038,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 #endif
     pslot = crowded ? login_slot : free_process_slot(g->procs, limit, app_request, navigation, renderer, shell,
                               reserve_memory(), defer, background_budget(), throttle);
+#if defined(__OHOS__) && defined(MINE_DESKTOP_PROBE)
+    const int initial_slot = pslot;
+#endif
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
     if (updating && argv && argv[0] && argv[1] && !strncmp(argv[1],"com.apple.",10)) {
       static unsigned reports=0;
@@ -5447,6 +5511,24 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       pslot=free_process_slot(g->procs,limit,false,false,false,true,true,false,true);
       ILOG(kLoad,"macOS desktop bootstrap slot=%d",pslot);
     }
+#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
+    static preview_login::DesktopRetry desktop_retry{};
+    bool desktop_grant=false;
+    // Only genuine PID 1 xpcproxy retries that missed all normal paths.
+    // Do not promote scoped, socket, panel or account jobs by timing.
+    if (pslot<0 && account_proxy && crowded && reserve_memory() && !image_request &&
+        !account_kind && !check_job && !pane_job && !scope_now() &&
+        desktop_retry.retry(argv[1],sample_time,g->action_ns.load(std::memory_order_relaxed)) &&
+        room && ipc::host_memory_normal() && !ipc::trimming_caches() &&
+        !ipc::launch_headroom_low(sample_time) && !ipc::pace_new_window(sample_time) &&
+        desktop_retry.fits(g->procs,usage_now(),kTrialEnd,sample_time,sampled_at,page_mib)) {
+      pslot=ClientRetries::ordinary_slot(g->procs);
+      if (pslot>=0) {
+        desktop_grant=true;
+        local_agent_mib=preview_login::DesktopRetry::cost_mib;
+      }
+    }
+#endif
     if (pslot<0 && pressure::DesktopUsage::extra_slots() && room && ipc::host_memory_normal() &&
         !queue_proxy && !socket_child) {
       // Socket jobs have their own single-child and demand checks. Never
@@ -5520,7 +5602,22 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         }
       }
     }
+#if defined(__OHOS__) && defined(MINE_DESKTOP_PROBE)
+    auto record_admission = [&](bool task_failed) {
+      using Kind = desktop_probe::Request;
+      const auto type = pane ? Kind::Pane : app_request ? Kind::App :
+          (shell || terminal) ? Kind::Terminal :
+          (navigation || renderer || limit == kDesktopWeb || limit == kDesktopContent ||
+           limit == kDesktopSupport) ? Kind::Web : Kind::Service;
+      const unsigned headroom = !capacity_time ? 0 : !capacity ? 1 : !room ? 2 : 3;
+      admission_sample.record(g->procs, limit, type, initial_slot, pslot, task_failed,
+                              crowded, throttle, headroom);
+    };
+#endif
     if (pslot < 0) {
+#if defined(__OHOS__) && defined(MINE_DESKTOP_PROBE)
+      record_admission(false);
+#endif
       static preview_login::LoginStall login_stall;
       if (updating && self().pid==1 && login_stall.observe(g->procs,startup.started,sample_time))
         login_stall.sent = ipc::report_login_stall();
@@ -5529,6 +5626,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task);
+#if defined(__OHOS__) && defined(MINE_DESKTOP_PROBE)
+    record_admission(slot < 0);
+#endif
     if (slot < 0) {
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
       startup.rollback(startup_ticket);
@@ -5568,7 +5668,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.used = true;
     p.pid = pid;
     p.ppid = self().pid;
-    p.pgid = self().pgid;
+    p.orphan.spawn_pending = loader::macos_profile();
+    p.pgid = set_group_only ? (spawn_pgroup ? spawn_pgroup : pid) : self().pgid;
     p.cow_parent={DesktopBudget::key(self()),unsigned(g_self)};
     p.sid = self().sid;
     p.tty_inode = self().tty_inode;
@@ -5597,6 +5698,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.desktop_provider = provider_root;
     p.store_update = pane_job==pane_dependency::SetStoreUpdate;
 #if defined(MINE_TECH_PREVIEW)
+    if (desktop_grant) {
+      desktop_retry.slot=pslot;
+      desktop_retry.pid=pid;
+      desktop_retry.last_grant=sample_time;
+      ILOG(kLoad,"macOS desktop prelaunch retry slot=%d live=%u measured=%u",
+           pslot,cached_usage.live,cached_usage.measured);
+    }
     if (queue_window) {
       p.launch_reserve=task_memory::LaunchReserve::queued_window(sample_time);
       ILOG(kLoad,"macOS window queued pid=%d KiB=%llu pendingKiB=%llu",pid,
@@ -5624,7 +5732,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     g->content_restart.reserve(web_ticket,pid);
     if (queue_proxy) {
-      g->content_restart.park(sample_time,pid,pace_proxy);
+      g->content_restart.park(sample_time,pid,pace_proxy,page_after);
       p.content_birth=0;  // not yet a page for the browser's trim watermark
       ILOG(kLoad,"macOS WebContent proxy queued pid=%d slot=%d",pid,pslot);
     }
@@ -5645,6 +5753,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       window_handoff.arm(argv[1],pslot,pid,p.proxy_since);
 #endif
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
+    if (spawn_priority.flags) p.memory.spawn(spawn_priority, p.activity, service_clock_ns());
     snprintf(p.path, sizeof p.path, "%s", gpath);
   }
 
@@ -5670,7 +5779,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
          pid, login, login_proxy, self().pid, slot, setexec, !!(flags & 0x80));
   if (!setexec) measure_fork_layout();
   const auto before_fork = launch_us();
-  pid_t host = setexec ? 0 : iokit::fork_clients(fork_guest_with_monitors);
+  pid_t host = setexec ? 0 : fork_guest_image();
 #if defined(__OHOS__)
   // A short burst of process creation can fail even before the first boot
   // task. Retry only a failed host fork, never a started or exec'd child.
@@ -5680,7 +5789,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       shm::Hold h(g->lock);
       bootstrap = self().forks == 0;
     }
-    host = retry_launch_fork([] { return iokit::fork_clients(fork_guest_with_monitors); }, [](int delay) {
+    host = retry_launch_fork([] { return fork_guest_image(); }, [](int delay) {
       timespec wait{delay / 1000, (delay % 1000) * 1000000L};
       while (nanosleep(&wait, &wait) < 0 && errno == EINTR) {}
     }, bootstrap);
@@ -5712,7 +5821,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (host > 0) {
     {
       shm::Hold h(g->lock);
-      child_started_locked(g->procs[pslot], host);
+      child_started_locked(g->procs[pslot], host, await_setup);
 #if defined(__OHOS__) && (!defined(NDEBUG) || defined(MINE_TECH_PREVIEW))
       if (overflow_hold.mib) ILOG(kLoad,"macOS overflow pid=%d slot=%d fork=0",pid,pslot);
       if (connection_stamp) socket_retry.started(connection_stamp);
@@ -5734,9 +5843,32 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       client_ticket.finish(true);
 #endif
     }
+    if (await_setup) {
+      // Wait outside all process and PTY locks. Do not expose the child
+      // pid to the caller until the file actions and session are complete.
+      const int error = setup_ready.await(host);
+      {
+        shm::Hold h(g->lock);
+        auto& child = g->procs[pslot];
+        if (child.used && child.pid == pid && child.host_pid == host) {
+          child.orphan.failed_spawn = error != 0;
+          child.orphan.spawn_pending = false;
+          wake_child_waiters(g_self);
+        }
+      }
+      if (error) {
+        if (!kevent::watch_failed_spawn()) poll_children();
+        shm::wake_all(&g->sequences[g_self]);
+        return trap::Sys::fail(error);
+      }
+    }
     if (login)
       ILOG(kLoad, "macOS login handoff pid %d host %d service=%s spawned", pid, host, login);
-    if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
+    if (a[0] && mac) {
+      // The child is live. An invalid return address cannot undo the launch.
+      if (vm::range_in_guest(a[0], sizeof pid))
+        (void)copy_local(reinterpret_cast<void*>(a[0]), &pid, sizeof pid);
+    } else if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
     if (shell)
       ILOG(kLoad, "macOS desktop shell pid %d slot %d", pid, pslot);
     if (pane)
@@ -5785,23 +5917,28 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
-    trap::reset_sync_after_fork();
+    trap::reset_sync_after_image(true);
+    macpipe::on_fork(trap::reserved_endpoint);
     if (measure_launch)
       ILOG(kLoad, "macOS launch pid %d spawn_us host=%llu reset=%llu", pid,
            (unsigned long long)(after_fork - before_fork), (unsigned long long)(launch_us() - after_fork));
   } else {
     stay_if_ending();
     threads::kill_others();
-    threads::reset_after_fork();
-    kevent::reset_after_fork();
+    path::adopt_exec_cwd();
+    trap::reset_sync_after_image(false);
+    kevent::reset_after_exec();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
-    trap::reset_sync_after_fork();
   }
   // File actions.
   bool keep[1025] = {};
-  if (fa) {
+  int setup_error = 0;
+  if (mac) {
+    setup_error = files_plan.apply(keep, owner_uid, owner_gid, setexec);
+    files_plan.clear();  // exec_preferred does not unwind C++ locals
+  } else if (fa) {
     int count;
     memcpy(&count, reinterpret_cast<uint8_t*>(fa) + 4, 4);
     for (int i = 0; i < count && i < 256; ++i) {
@@ -5847,16 +5984,26 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       }
     }
   }
-  if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
+  if (!setup_error && (flags & 0x4000)) {  // CLOEXEC_DEFAULT
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd && !system_jobs::is_backing_fd(fd) && !setup_disk::reserved(fd))
+      if (!keep[fd] && fd != kLogFd && !system_jobs::is_backing_fd(fd) && !setup_disk::reserved(fd) &&
+          (!mac || (fcntl(fd, F_GETFD) >= 0 && !trap::reserved_endpoint(fd))))
         trap::net_close_fd(fd);
   }
-  if (flags & 0x400) setsid();  // SETSID
+  if (new_session && !setup_error) setup_error = trap::create_session().err;
+  else if (!mac && (flags & 0x400)) ::setsid();
+  const bool accepted = !await_setup || setup_ready.publish(setup_error);
+  if (!accepted || setup_error) {
+    // SETEXEC has already retired the previous image's other threads.
+    on_exit(127 << 8);
+    _exit(127);
+  }
   if (login)
     ILOG(kLoad, "macOS login handoff pid %d host %d service=%s proxy=%d file actions complete",
          pid, getpid(), login, login_proxy);
-  if (setexec) note_exec();
+  if (setexec) note_exec(spawn_priority);
+  if (mac && (flags & 8)) // POSIX_SPAWN_SETSIGMASK
+    if (auto* caller=current_thread()) caller->signals.mask=sigmask & mac_signal::allowed;
   exec_preferred(image, argv, envp, prefs, !setexec);
 }
 
@@ -5927,6 +6074,7 @@ trap::Sys fork() {
 #endif
     p.pid = pid;
     p.ppid = self().pid;
+    p.orphan.spawn_pending = loader::macos_profile();
     p.pgid = self().pgid;
     p.cow_parent={DesktopBudget::key(self()),unsigned(g_self)};
     p.sid = self().sid;
@@ -5959,7 +6107,7 @@ trap::Sys fork() {
 #if defined(__OHOS__) && !defined(NDEBUG)
   if (mask) ILOG(kLoad,"macOS port fork pid=%d child=%d inherited=%u",self().pid,pid,inherited);
 #endif
-  pid_t host = iosurface::fork_clients(slot, [] { return iokit::fork_clients(fork_guest_with_monitors); });
+  pid_t host = fork_guest_image(pid,slot);
   if (host < 0) {
     int e = errno;
     SpawnFailureReport report;
@@ -5996,15 +6144,20 @@ trap::Sys fork() {
     bind_host_pid(g->procs[pslot], getpid());
   }
   ipc::become_task(slot);
+  // A plain fork inherits the actual private ring copied by fork_guest.
+  // A spawn starts empty, even if its parent had a registration.
+  ipc::publish_reclaim_buffer(self_pid());
   threads::reset_after_fork();
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
-  trap::reset_sync_after_fork();
+  trap::reset_sync_after_image(true);
+  macpipe::on_fork(trap::reserved_endpoint);
   if (ThreadHost* th = current_thread()) {
     th->host_tid = static_cast<int32_t>(gettid());
-    th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
+    __atomic_store_n(&th->cancel_flags, 0u, __ATOMIC_RELEASE);
+    th->thread_port = ipc::thread_port_create(th->thread_key);
     th->reply_port = 0;
   }
   if (measure_launch)
@@ -6071,12 +6224,12 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
   threads::kill_others();
-  threads::reset_after_fork();
-  kevent::reset_after_fork();
+  path::adopt_exec_cwd();
+  trap::reset_sync_after_image(false);
+  kevent::reset_after_exec();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
-  trap::reset_sync_after_fork();
   note_exec();
   exec_image(path_copy, argv, envp);
 }
@@ -6091,25 +6244,7 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
-AuditInfo audit_info() {
-  shm::Hold hold(g->audit_lock);
-  const auto* session = self().audit.load(std::memory_order_relaxed);
-  return session ? session->info : AuditInfo{};
-}
-
-bool task_audit_token(int32_t pid, uint32_t token[8]) {
-  shm::Hold hold(g->lock);
-  const Proc* target = by_pid(pid);
-  if (!target || target->exited) return false;
-  shm::Hold audit_hold(g->audit_lock);
-  const auto* session = target->audit.load(std::memory_order_acquire);
-  if (!session) return false;
-  const auto& cr = target->cred;
-  const uint32_t fields[] = {session->info.audit_uid, cr.euid, cr.egid, cr.ruid, cr.rgid,
-                             static_cast<uint32_t>(pid), session->info.session, 1 + target->execs.load()};
-  memcpy(token, fields, sizeof fields);
-  return true;
-}
+#include "mac_audit_identity.inc"
 
 static AuditSession* find_audit_session(uint32_t asid) {
   for (auto* session = g->audit_sessions; session; session = session->next)
@@ -6658,6 +6793,9 @@ int coalition_policy(uint64_t id, uint32_t flavor, bool set, uint32_t& value) {
   return g->coalitions.policy(id, flavor, set, value);
 }
 
+// Assigned at spawn or exec. No proc table lock in the IPC copyout path.
+uint32_t self_persona() { return self().persona; }
+
 uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
@@ -6882,8 +7020,8 @@ void pageout_idle_service(idle_pageout::Gate& gate,const std::atomic<uint32_t>& 
         !p.tty_inode && !p.suspend_count && !p.desktop_shell &&
         idle_pageout::service(p.path);
   };
-  auto inactive=[](const auto& p) {
-    return !p.activity.busy && !p.activity.external &&
+  auto inactive=[](const auto& p, uint64_t stamp) {
+    return p.memory.permits_idle_trim(stamp) && !p.activity.busy && !p.activity.external &&
         (!p.activity.flags || p.activity.idle_after_work());
   };
   bool idle=false;
@@ -6898,7 +7036,7 @@ void pageout_idle_service(idle_pageout::Gate& gate,const std::atomic<uint32_t>& 
     if (!(r.key==key) || !r.stamp || r.stamp>now || now-r.stamp>=idle_pageout::second) return;
     // Observe CPU and launchd inactivity in parallel. Both must cover
     // a full minute before the final check, including any brief wakeup.
-    idle=inactive(p) && r.memory.anon>=(8ull<<20);
+    idle=inactive(p,now) && r.memory.anon>=(8ull<<20);
     swap=r.memory.swap;
     task=p.task;
   }
@@ -6924,7 +7062,7 @@ void pageout_idle_service(idle_pageout::Gate& gate,const std::atomic<uint32_t>& 
   {
     shm::Hold lock(g->lock);
     const auto& p=self();
-    if (!eligible(p) || p.task!=task || !(owner==DesktopBudget::key(p)) || !inactive(p) ||
+    if (!eligible(p) || p.task!=task || !(owner==DesktopBudget::key(p)) || !inactive(p,now) ||
         (p.activity.flags && !p.activity.quiet(now))) return;
   }
   const auto start=service_clock_ns();
@@ -6954,6 +7092,7 @@ void pressure_samples(pressure::ResidentProbe* probes, unsigned count) {
         p && g->service_memory.resident_sample(unsigned(p-g->procs),*p,now,probe)) {
       probe.idle_service=p->ppid==1 && !p->gui_client && !p->content_worker && !p->tty_inode &&
           !p->suspend_count && p->activity.quiet(now) && probe.stamp>=p->activity.idle_since &&
+          p->memory.permits_idle_trim(now) && probe.stamp>=p->memory.idle_since &&
           (!strncmp(p->path,"/usr/libexec/",13) || !strncmp(p->path,"/usr/sbin/",10) ||
            ServiceActivity::system_helper(p->path));
     }
@@ -7065,7 +7204,9 @@ pressure::PoolOwner sample_service_memory(pressure::DesktopUsage& footprint,bool
       shm::wake_all(&p->suspend_seq);
     }
   }
-  return pressure::pool_owner(g->procs,usage.kib,usage.measured,usage.live,now,pretrim);
+  return pressure::pool_owner(g->procs,usage.kib,usage.measured,usage.live,now,pretrim,
+                              pretrim && pressure::SessionTrim::pool_candidate(footprint,now),
+                              g->service_memory);
 }
 #endif
 
@@ -7110,6 +7251,19 @@ uint32_t task_memory_info(int32_t pid, int flavor, int32_t* out, uint32_t cap) {
       last[flavor-20].exchange(caller) != caller)
     ILOG(kLoad, "macOS task memory caller=%d target=%d flavor=%d cap=%u resident=%llu footprint=%llu",
          caller, pid, flavor, cap, (unsigned long long)sample.rss, (unsigned long long)sample.footprint());
+  if (pid == caller && (flavor == 22 || flavor == 23) && cap >= 42) {
+    uint64_t lo = UINT64_MAX, heap = 0, end = vm::kGuestHi;
+    // The pointer arena belongs to this process only. A failed lock
+    // attempt leaves lo untouched. Return the earlier complete revision
+    // in that case, without waiting in a task_info query.
+    if (vm::try_pointer_heap(lo, heap) || lo == 0) {
+      if (heap > end) end = heap;
+      const uint64_t wide = vm::wide_base();
+      if (wide && wide + vm::wide_size > end) end = wide + vm::wide_size;
+      const auto remaining = cap >= 86 ? ipc::memory_available_bytes(sample.rss) : 0;
+      return task_memory::pack_local_vm(sample, flavor, out, cap, vm::kGuestLo, end, remaining);
+    }
+  }
   return task_memory::pack(sample, flavor, out, cap);
 }
 
@@ -7188,7 +7342,8 @@ unsigned read_stats(uint64_t ticket, int flavor, int32_t* out, unsigned cap) {
       count = 12;
     }
   } else if (flavor == 23) {  // TASK_VM_INFO_PURGEABLE via task_read_for_pid
-    count = reported ? task_memory::pack(memory, flavor, out, cap) : task_memory_info(pid, flavor, out, cap);
+    count = reported && pid != self_pid() ? task_memory::pack(memory, flavor, out, cap)
+                                         : task_memory_info(pid, flavor, out, cap);
   } else if (flavor == 3 || flavor == 21) {
     if (flavor == 21 && cap < 12) return 0;
     int host;
@@ -7213,24 +7368,7 @@ unsigned read_stats(uint64_t ticket, int flavor, int32_t* out, unsigned cap) {
   return count && ticket == stats_ticket(pid) ? count : 0;
 }
 
-// Darwin LP64 timevals have 32-bit microseconds; ru_maxrss is in bytes.
-// Host accounting includes runtime work on behalf of the guest process.
-struct GuestUsage {
-  struct Time { int64_t seconds; int32_t microseconds; int32_t pad; } user, system;
-  int64_t maxrss, ixrss, idrss, isrss, minflt, majflt, nswap, inblock, oublock;
-  int64_t msgsnd, msgrcv, nsignals, nvcsw, nivcsw;
-};
-static_assert(sizeof(GuestUsage) == 144);
-static bool copy_usage(uint64_t dest, const struct rusage& host) {
-  const GuestUsage value{
-    {host.ru_utime.tv_sec, static_cast<int32_t>(host.ru_utime.tv_usec), 0},
-    {host.ru_stime.tv_sec, static_cast<int32_t>(host.ru_stime.tv_usec), 0},
-    host.ru_maxrss * 1024LL, host.ru_ixrss, host.ru_idrss, host.ru_isrss,
-    host.ru_minflt, host.ru_majflt, host.ru_nswap, host.ru_inblock, host.ru_oublock,
-    host.ru_msgsnd, host.ru_msgrcv, host.ru_nsignals, host.ru_nvcsw, host.ru_nivcsw};
-  return vm::range_in_guest(dest, sizeof value) &&
-         copy_local(reinterpret_cast<void*>(dest), &value, sizeof value) == sizeof value;
-}
+#include "mac_wait.inc"
 
 trap::Sys resource_usage(int who, uint64_t dest) {
   if (who != 0 && who != -1) return trap::Sys::fail(d::EINVAL_);
@@ -7242,6 +7380,7 @@ trap::Sys resource_usage(int who, uint64_t dest) {
 
 // wait4(pid, status*, options, rusage*)
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
+  if (loader::macos_profile()) return wait_children(a, false);
   int32_t gpid = static_cast<int32_t>(a[0]);
   pid_t hpid = -1;
   if (gpid > 0) {
@@ -7253,16 +7392,9 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   int options = static_cast<int>(a[2]) & (WNOHANG | WUNTRACED);
   int st = 0;
   pid_t r;
-  struct rusage usage{};
-  bool account = a[3] && loader::macos_profile();
-#if defined(__OHOS__) && defined(MINE_TECH_PREVIEW)
-  // A shell may spend the entire launch in wait4 without ever installing
-  // a knote. Keep its own memory report alive while the child runs.
-  if (self_pid()>1 && !(options & WNOHANG)) ipc::watch_service_sleep();
-#endif
   LaunchdReap reaping(self_pid() == 1);
   do {
-    r = account ? ::wait4(hpid, &st, options, &usage) : waitpid(hpid, &st, options);
+    r = waitpid(hpid, &st, options);
   } while (r < 0 && errno == EINTR);
   if (r < 0) return trap::Sys::fail(d::err(errno));
   if (r == 0) return trap::Sys::ok(0);
@@ -7288,9 +7420,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
   int dst = wait_status_to_darwin(st);
   if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
-  if (account) {
-    if (!copy_usage(a[3], usage)) return trap::Sys::fail(d::EFAULT_);
-  } else if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
+  if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
   return trap::Sys::ok(static_cast<uint64_t>(out_pid));
 }
 
@@ -7389,6 +7519,12 @@ static int change_hold_locked(Proc& p, HoldAction action) {
 // kill(pid, signum, posix)
 trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
+  if (uint32_t(a[1])>31) return trap::Sys::fail(d::EINVAL_);
+  if (loader::macos_profile() && gpid==self().pid && uint32_t(a[1]) &&
+      a[1]!=9 && a[1]!=17 && a[1]!=19) {
+    const int e=mac_signal::post(uint32_t(a[1]),nullptr,c.th);
+    return e ? trap::Sys::fail(e) : trap::Sys::ok();
+  }
   int sig = darwin_signal_to_linux(static_cast<int>(a[1]));
   if (gpid < -1 && gpid != INT32_MIN && sig == SIGCONT && trap::has_terminal()) {
     int32_t sid;

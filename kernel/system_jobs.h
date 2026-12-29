@@ -39,7 +39,11 @@ inline bool write_all(int fd, const void* data, size_t size,
 bool previous_helper(const char* name, char* data, size_t size);
 #endif
 void initialize(const char* scratch);
+#if defined(MINE_UPDATE_LOOKUP_TRIAL)
+void claim_update_trial(const char* app_dir);
+#endif
 bool demand_ready();
+bool dns_active();
 int open_file(const char* host_path, int flags, int mode);
 const char* guest_path(int fd);
 bool is_backing_fd(int fd);

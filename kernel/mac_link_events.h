@@ -9,7 +9,6 @@
 namespace idroid::mac_wifi {
 
 // XNU sys/kern_event.h, net/net_kev.h and iDroid kernel/wifi.cpp.
-// No synthetic address, signal strength, scan or association notifications.
 struct Filter {
   uint32_t vendor, group, subclass;
   bool matches(unsigned g, unsigned s) const {
@@ -20,23 +19,63 @@ struct Header { uint32_t size, vendor, group, subclass, id, code; };
 struct LinkEvent { Header header; uint32_t family, number; char prefix[16]; };
 struct PowerEvent { Header header; char name[16]; };
 // airportd accepts LINK_CHANGED only with this exact 32-byte payload.
-// No identity, beacon, guessed noise floor, security or disconnect reason.
 struct WirelessEvent {
   PowerEvent interface;
   LinkChangedData data;
 };
+// ASSOC_DONE (event 9): 0x21c-byte payload after 16-byte interface name;
+// result at +0x214, given flag at +0x218.
+struct AssocDoneEvent {
+  PowerEvent interface;
+  uint8_t data[0x21c];
+};
 static_assert(sizeof(Filter) == 12 && sizeof(LinkEvent) == 48 && sizeof(PowerEvent) == 40);
 static_assert(sizeof(WirelessEvent) == 72 && __builtin_offsetof(WirelessEvent, data) == 40);
+static_assert(sizeof(AssocDoneEvent) == 40 + 0x21c);
+
+// IO80211 RSSI_CHANGED (39), tiann/iDroid 82cf855e.
+struct SignalEvent {
+  PowerEvent interface;
+  uint8_t has_rssi, pad0[3];
+  int32_t rssi;
+  uint8_t has_core_rssi;
+  int8_t core_rssi[2];
+  uint8_t has_snr;
+  int16_t snr;
+  uint8_t has_noise;
+  uint8_t pad1;
+  int16_t noise;
+  uint8_t pad2[0x90 - 0x12];
+  uint32_t tx_rate;
+  uint32_t tx_fallback_rate;
+  uint32_t rx_rate;
+  uint8_t pad3[0x250 - 0x9c];
+};
+static_assert(sizeof(SignalEvent) == 632 && __builtin_offsetof(SignalEvent, rssi) == 44 &&
+              __builtin_offsetof(SignalEvent, snr) == 40 + 0x0c &&
+              __builtin_offsetof(SignalEvent, noise) == 40 + 0x10 &&
+              __builtin_offsetof(SignalEvent, tx_rate) == 40 + 0x90);
+
+enum : uint32_t {
+  kEvtPowerChanged = 1,
+  kEvtSsidChanged = 2,
+  kEvtBssidChanged = 3,
+  kEvtLinkChanged = 4,
+  kEvtAssocDone = 9,
+  kEvtScanDone = 10,
+  kEvtRssiChanged = 39,
+};
 
 // A switch to Ethernet/VPN does not establish a loss of Wi-Fi. Remember
-// the previous station until a positive replacement or a confirmed power-off.
+// the previous station until a positive replacement, a confirmed disconnect
+// (transport == 0), or a confirmed power-off.
 struct LinkState {
   unsigned active;
   int radio;
   unsigned adapter;
 
-  static PowerEvent identity(unsigned unit) {
-    PowerEvent p{{sizeof p, 1, 6, 1, 0, 1}, {}};
+  static PowerEvent identity(unsigned unit, uint32_t code = kEvtPowerChanged) {
+    PowerEvent p{{sizeof p, 1, 6, 1, 0, code}, {}};
     snprintf(p.name, sizeof p.name, "%s%u", unit > 256 ? "wifi" : "wlan", (unit - 1) & 255);
     return p;
   }
@@ -57,9 +96,10 @@ struct LinkState {
       if (!s.wifi) { verified.down = active; verified.removed = true; active = 0; radio = 0; }
       return verified;
     }
-    // Power reports and carrier transitions are independent. A delayed
-    // carrier can disappear and return without a new default-route sample.
-    if (!selected && s.wifi != 0 && running(flags)) return {};
+    // Preserve active Wi-Fi only while sample is unknown (wifi < 0) or another
+    // active transport (e.g. VPN/Ethernet) is selected and carrier is RUNNING.
+    // A confirmed disconnect (wifi == 1, transport == 0) drops active immediately.
+    if (!selected && (s.wifi < 0 || (s.wifi != 0 && s.transport != 0)) && running(flags)) return {};
     const bool up = associated(s, id, flags);
     if (selected && !up && selected != active) return {};
     if (s.wifi >= 0 && radio >= 0 && radio != s.wifi) emit(p);
@@ -92,14 +132,14 @@ struct LinkEvents {
     Filter filter;
     bool wireless{};
     unsigned reported{}, pending_down{};
-    uint64_t generation{};
+    uint64_t generation{}, signal_generation{};
     unsigned network_unit{}, network_down{};
     void subscribe(Filter next, bool airport) {
       if (!next.matches(1, 2)) network_unit = network_down = 0;
       wireless = airport && next.matches(6, 1);
       if (!wireless) {
         reported = pending_down = 0;
-        generation = 0;
+        generation = signal_generation = 0;
       }
       filter = next;
       configured = true;
@@ -166,8 +206,6 @@ struct LinkEvents {
     live.store(false);
   }
 
-  // The existing macpipe endpoint tracker handles F_SETFD and applies
-  // close-on-exec only after checking the guest reader's current inode.
   void reset() {
     if (!live.load()) return;
     for (auto& s : slots) {
@@ -176,6 +214,16 @@ struct LinkEvents {
     }
     memset(readers, 0, sizeof readers);
     live.store(false);
+  }
+
+  void emit_scan_done(unsigned unit) {
+    if (!live.load() || !unit || unit > 512) return;
+    auto ev = LinkState::identity(unit, kEvtScanDone);
+    ev.header.id = ++serial;
+    for (auto& s : slots) {
+      if (s.refs && s.wireless && s.owns_writer())
+        (void)send(s.writer, &ev, sizeof ev, MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
   }
 
   // configd and airportd can install a DLIL filter after a different socket
@@ -217,20 +265,45 @@ struct LinkEvents {
     WirelessEvent event{};
     unsigned prepared = 0;
     unsigned delivered = 0;
+    auto send_simple = [&](Socket& s, unsigned unit, uint32_t code) {
+      auto p = LinkState::identity(unit, code);
+      p.header.id = ++serial;
+      (void)send(s.writer, &p, sizeof p, MSG_DONTWAIT | MSG_NOSIGNAL);
+    };
+    auto send_assoc = [&](Socket& s, unsigned unit) {
+      AssocDoneEvent a{};
+      a.interface = LinkState::identity(unit, kEvtAssocDone);
+      a.interface.header.size = sizeof a;
+      a.interface.header.id = ++serial;
+      const int32_t result = 1;
+      const uint32_t given = 1;
+      memcpy(a.data + 0x214, &result, 4);
+      memcpy(a.data + 0x218, &given, 4);
+      (void)send(s.writer, &a, sizeof a, MSG_DONTWAIT | MSG_NOSIGNAL);
+    };
     auto send_link = [&](Socket& s, unsigned unit, bool lost, int32_t signal) {
       if (!s.owns_writer()) return false;
       if (unit != prepared || event.data.down != unsigned(lost)) {
         event = {};
-        event.interface = LinkState::identity(unit);
+        event.interface = LinkState::identity(unit, kEvtLinkChanged);
         event.interface.header.size = sizeof event;
-        event.interface.header.code = 4;
         event.interface.header.id = ++serial;
         event.data.down = lost;
-        event.data.rssi = signal;
+        if (!lost) {
+          const int32_t clamped = clamped_rssi(static_cast<int8_t>(signal));
+          event.data.rssi = clamped;
+          event.data.snr = snr_from_rssi(clamped);
+          event.data.noise = static_cast<int16_t>(kDefaultNoise);
+        }
         prepared = unit;
       }
       if (send(s.writer, &event, sizeof event, MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof event)
         return false;
+      // Deliver companion SSID/BSSID/ASSOC_DONE notifications alongside LINK_CHANGED
+      // so airportd immediately refreshes its current network & AirPort dynamic store.
+      send_simple(s, unit, kEvtSsidChanged);
+      send_simple(s, unit, kEvtBssidChanged);
+      if (!lost) send_assoc(s, unit);
       delivered |= lost ? 2u : 1u;
       return true;
     };
@@ -246,11 +319,9 @@ struct LinkEvents {
         s.reported = s.pending_down = 0;
     }
     if (!subscribed || !carrier.up) return delivered;
-    // The same interface may have been reauthorized between two polls.
-    // Read the generation and signal together, and acknowledge a generation
-    // per socket only after delivery. Never queue a private sample for retry.
-    uint64_t generation;
-    const auto signal = mac_hardware::read_wifi(carrier.up, &generation).rssi;
+    uint64_t generation, signal_epoch;
+    const auto info = mac_hardware::read_wifi(carrier.up, &generation, &signal_epoch);
+    const auto signal = info.rssi;
     if (!signal) return delivered;
     for (auto& s : slots) {
       if (s.refs && s.wireless && !s.pending_down &&
@@ -258,7 +329,30 @@ struct LinkEvents {
           send_link(s, carrier.up, false, signal)) {
         s.reported = carrier.up;
         s.generation = generation;
+        s.signal_generation = 0;
       }
+    }
+    // One ID per observation. An RSSI change alone is not a reconnect.
+    SignalEvent strength{};
+    for (auto& s : slots) {
+      if (!s.refs || !s.wireless || s.pending_down || s.reported != carrier.up ||
+          s.generation != generation || s.signal_generation == signal_epoch || !s.owns_writer()) continue;
+      if (!strength.has_rssi) {
+        const int32_t clamped = clamped_rssi(signal);
+        strength.interface = LinkState::identity(carrier.up, kEvtRssiChanged);
+        auto& h = strength.interface.header;
+        h.size = sizeof strength;
+        h.id = ++serial;
+        strength.has_rssi = 1;
+        strength.rssi = clamped;
+        strength.has_snr = 1;
+        strength.snr = static_cast<int16_t>(snr_from_rssi(clamped));
+        strength.has_noise = 1;
+        strength.noise = static_cast<int16_t>(kDefaultNoise);
+        strength.tx_rate = info.link_speed;
+      }
+      if (send(s.writer, &strength, sizeof strength, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof strength)
+        s.signal_generation = signal_epoch;
     }
     return delivered;
   }

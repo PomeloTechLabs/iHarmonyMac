@@ -17,6 +17,12 @@ namespace idroid::gpulink {
 inline constexpr uint32_t kMagic = 0x4b4c4749;  // "IGLK"
 inline constexpr uint32_t kScalars = 16;
 inline constexpr uint32_t kStructMax = 64 * 1024;
+// iDroid adfd4294: only the kernel may add the deferral hint to a
+// cacheable registration. Never forward guest-supplied high bits.
+inline constexpr uint64_t kSurfaceBlockDefer = 2;
+inline constexpr uint64_t surface_cache_flags(uint64_t cached, bool untouched) {
+  return cached ? 1u | (untouched ? kSurfaceBlockDefer : 0u) : 0u;
+}
 
 // A cached IOSurface's state page precedes its pixels in surface RAM.
 // The first word is IOSurfaceGetSeed's, the other lives in our private
@@ -24,12 +30,18 @@ inline constexpr uint32_t kStructMax = 64 * 1024;
 // must never see a completed write before its pixels have been stored.
 struct SurfaceSeeds {
   static constexpr uint32_t kState = 0x4000, kLock = 0xc, kUnlock = kState - 4;
+  static constexpr uint32_t kCpuWrite = kState - 12;
   uint8_t* state;
   uint32_t* at(uint32_t offset) const { return reinterpret_cast<uint32_t*>(state + offset); }
   void reset() const {
+    __atomic_store_n(at(kCpuWrite), 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(at(kLock), 1u, __ATOMIC_SEQ_CST);
     __atomic_store_n(at(kUnlock), 1u, __ATOMIC_SEQ_CST);
   }
+  // Unlike the wrapping public seed this bit is sticky until the state
+  // page is recycled. The host checks it again under the block lock.
+  void mark_cpu_write() const { __atomic_store_n(at(kCpuWrite), 1u, __ATOMIC_SEQ_CST); }
+  bool untouched() const { return !__atomic_load_n(at(kCpuWrite), __ATOMIC_SEQ_CST); }
   uint32_t started() const { return __atomic_load_n(at(kLock), __ATOMIC_SEQ_CST); }
   uint32_t finished() const { return __atomic_load_n(at(kUnlock), __ATOMIC_SEQ_CST); }
   void begin() const { __atomic_add_fetch(at(kLock), 1u, __ATOMIC_SEQ_CST); }

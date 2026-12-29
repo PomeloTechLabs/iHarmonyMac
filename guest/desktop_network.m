@@ -259,7 +259,10 @@ static void publish_path(NSString *active, NSDictionary *state, BOOL validated) 
     sysctlbyname("mine.desktop.resolver",NULL,NULL,&path,size);
 }
 
+#include "desktop_dnssd.inc"
+
 int main(void) {
+    @autoreleasepool { startDNS(); }
     SCDynamicStoreRef store = NULL;
     unsigned failures = 0;
     for (;;) {

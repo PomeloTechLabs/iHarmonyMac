@@ -23,9 +23,20 @@ def main():
     for source in (spawn, child):
         if source.index(call) > source.index("threads::reset_after_fork();"):
             raise ValueError("discard must precede live table reset")
+    if proc.count("threads::reset_after_fork();") != 2:
+        raise ValueError("in-place exec must not reinitialize the live workqueue lock")
+    for source in (spawn, child):
+        if "kevent::reset_after_fork();" not in source or "trap::reset_sync_after_image(true);" not in source:
+            raise ValueError("a fork child must discard inherited transfers without waiting")
+    for source in proc.split("threads::kill_others();")[1:]:
+        if not source.index("trap::reset_sync_after_image(false);") < source.index("kevent::reset_after_exec();") < 512:
+            raise ValueError("in-place exec must retire transfers and drain completions")
 
-    code = TEST.replace("@host@", section(header, "struct ThreadHost {", "static_assert("))
+    code = TEST.replace("@host@", section(header, "struct GuestSignals {", "static_assert("))
     code = code.replace("@live@", section(signals, "constexpr int kMaxLive", "ThreadHost* live_find"))
+    code = code.replace("@retired@", section(signals, "struct RetiredHold", "bool thread_gone"))
+    code = code.replace("@keys@", section(signals, "uint32_t live_thread_keys(", "int thread_suspend_port("))
+    code = code.replace("@exec@", section(signals, "void retire_previous_image_threads()", "void discard_inherited_thread_stacks()"))
     code = code.replace("@discard@", section(signals, "void discard_inherited_thread_stacks()", "ThreadHost* thread_prepare("))
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "test_fork_stacks"
@@ -54,8 +65,18 @@ uint64_t vm::g_heap_start{}, vm::g_heap_end{};
 @host@
 thread_local ThreadHost* g_tls_th;
 std::atomic<int> g_retired_lock{};
+std::atomic<uint32_t> image_epoch{1};
 void logf(const char*, ...) { assert(false); }
+@retired@
 @live@
+@keys@
+namespace ipc {
+void retire_mach_wait(ThreadHost& th) {
+  assert(g_retired_lock.load() && &th != g_tls_th);
+  th.exec_retired = 1;
+}
+}
+@exec@
 @discard@
 
 constexpr size_t size = ThreadHost::kStackSize;
@@ -103,6 +124,8 @@ void handler(int) {
     assert(!sibling->magic);
     threads_retired_reset();
     for (auto& slot : g_live) assert(!slot.load() || slot.load() == self);
+    uint64_t keys[2]{};
+    assert(live_thread_keys(keys, 2) == 1 && keys[0] == self->thread_key);
     _exit(0);
   }
   int status;
@@ -140,6 +163,20 @@ int main() {
   live_add(self);
   live_add(sibling);
   live_add(retired);
+  self->exec_epoch = sibling->exec_epoch = retired->exec_epoch = 1;
+  self->exec_retired = sibling->exec_retired = retired->exec_retired = 0;
+  self->thread_key = 0x100000005ull;
+  sibling->thread_key = 0x200000005ull;
+  retired->thread_key = 0;  // not published yet
+  uint64_t keys[2]{};
+  assert(!live_thread_keys(keys, 0));
+  assert(live_thread_keys(keys, 1) == 1 && keys[0] == self->thread_key);
+  assert(live_thread_keys(keys, 2) == 2 && keys[1] == sibling->thread_key);
+  retire_previous_image_threads();
+  assert(!self->exec_retired && sibling->exec_retired && retired->exec_retired);
+  assert(live_thread_keys(keys, 2) == 1 && keys[0] == self->thread_key);
+  sibling->exec_epoch = self->exec_epoch;
+  assert(live_thread_keys(keys, 2) == 2);
   live_remove(retired);
   live_add(invalid);
   live_add(guest);
