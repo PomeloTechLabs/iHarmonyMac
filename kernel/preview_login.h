@@ -364,12 +364,20 @@ struct Splash {
   // desktop pipeline compiles. Only credit the currently visible path.
   // Once revealed, ordinary panel switches must not bring back the splash.
   bool waiting(int64_t now, uint64_t swap = 0, bool direct = true,
-               uint32_t readback = 0, uint64_t failed_at = 0) {
+               uint32_t readback = 0, uint64_t failed_at = 0, bool compiling = false) {
     if (revealed || !finder_ms || now < finder_ms) return false;
     auto latest = finder_ms > backdrop_ms ? finder_ms : backdrop_ms;
     if (overlay_ms > latest) latest = overlay_ms;
     if (now - finder_ms < 75000) {
       if (pending() || now - latest < 1500) return true;
+      if (compiling) {
+        // Hold the boot overlay while first-run graphics pipelines are still
+        // compiling or prewarming so the desktop is interactive once revealed.
+        initial_swap = swap;
+        initial_readback = readback;
+        sampled_fallback = false;
+        return true;
+      }
       // No native swap in a readback-only session. The view itself waits
       // for its first PixelMap. Preserve the deadline for static desktops.
       if ((initial_swap || swap) && now - latest < 30000) {

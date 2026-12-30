@@ -1,0 +1,128 @@
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -663,6 +663,11 @@
+     ///
+     /// [`DisplayPipelineCache`]: crate::core::display::pipeline::DisplayPipelineCache
+     fn finish(&self) -> Result<(), String>;
++    /// Optional background prewarm task for any alternate render-pass variant deferred by
++    /// `finish`. Returns `None` when no additional warming is needed.
++    fn alternate_prewarm(&self) -> Option<Box<dyn FnOnce() + Send + 'static>> {
++        None
++    }
+ }
+ 
+ /// One function-constant value, keyed by its index (`setConstantValue:type:atIndex:`).
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -635,6 +635,10 @@
+     fn finish(&self) -> Result<(), String> {
+         super::pipeline::finished(self.rt.finish_pipeline())
+     }
++
++    fn alternate_prewarm(&self) -> Option<Box<dyn FnOnce() + Send + 'static>> {
++        self.rt.prewarm_alternate_task()
++    }
+ }
+ 
+ #[cfg(test)]
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -7492,6 +7492,15 @@
+         );
+         false
+     }
++
++    /// Returns an optional background prewarm task for any alternate render-pass variant
++    /// deferred by `finish`.
++    pub(crate) fn alternate_prewarm(&self) -> Option<Box<dyn FnOnce() + Send + 'static>> {
++        match &self.handle {
++            Some(ObjHandle::RenderPipeline(pipeline)) => pipeline.alternate_prewarm(),
++            _ => None,
++        }
++    }
+ }
+ 
+ /// The degradation code of a pipeline create whose make's second step failed after its first
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -180,5 +180,28 @@
+ use crate::trail;
+ use crate::window::WindowLink;
+ 
++/// Background alternate-pass prewarm tasks queued or running on the compile pool.
++static PENDING_PREWARMS: AtomicU32 = AtomicU32::new(0);
++
++#[cfg_attr(not(target_env = "ohos"), allow(dead_code))]
++pub(crate) fn pending_prewarms() -> u32 {
++    PENDING_PREWARMS.load(Ordering::Relaxed)
++}
++
++struct PrewarmGuard;
++
++impl PrewarmGuard {
++    fn enter() -> Self {
++        PENDING_PREWARMS.fetch_add(1, Ordering::Relaxed);
++        Self
++    }
++}
++
++impl Drop for PrewarmGuard {
++    fn drop(&mut self) {
++        PENDING_PREWARMS.fetch_sub(1, Ordering::Relaxed);
++    }
++}
++
+ mod answers;
+ mod av1;
+@@ -4988,6 +5009,7 @@
+     /// keyed one's answer kept as its make answered it.
+     fn store_made(&self, compiled: CompiledPipeline<P>, creating: Creating) {
+         let Creating {
++            obj_id,
+             seqno,
+             key,
+             seen_from,
+@@ -5000,12 +5022,29 @@
+             let made = (!compiled.is_refused() && !failed).then_some(&compiled.reflection);
+             self.answers.observe(&key, made);
+         }
++        let prewarm = if !failed && live() {
++            compiled.alternate_prewarm()
++        } else {
++            None
++        };
+         // Stored where no destroy, close or reset cancelled it and its ticket is its id's newest,
+         // under the lock of its table, which its destroy removes from after cancelling it; a reset
+         // waits for the store.
+         let _carried = self.reset_gate.read();
+         (self.decoder()).finish_pipeline_if(compiled, Some(seen_from), live);
+         self.pending.finish(ticket);
++        drop(_carried);
++        if let Some(work) = prewarm {
++            let of = CompileOf::new(CompileKind::Prepass, obj_id);
++            let guard = PrewarmGuard::enter();
++            let job = Box::new(move || {
++                let _guard = guard;
++                work();
++            });
++            let _ = self
++                .pool
++                .submit_described(of, String::from("alternate render pass"), job);
++        }
+     }
+ 
+     /// A library lookup from ring 0, answered at once: a hit binds the library's new id to the
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -32,7 +32,10 @@
+ #[cfg(target_env = "ohos")]
+ pub use reims_vgpu_window::ohos_draw;
+ #[cfg(target_env = "ohos")]
+-pub use metal2vulkan_runtime::active_pipeline_compiles as ohos_compiling;
++pub fn ohos_compiling() -> u32 {
++    metal2vulkan_runtime::active_pipeline_compiles()
++        .saturating_add(graphics::pending_prewarms())
++}
+ mod memory;
+ pub mod platform;
+ mod pool;

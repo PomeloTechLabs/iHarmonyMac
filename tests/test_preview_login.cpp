@@ -189,6 +189,26 @@ int main() {
   screen.observe(backdrop, 5);
   screen.observe("macOS desktop dock custom", 30);
   assert(!screen.pending() && !screen.waiting(1505));
+  // Active boot shader compilation / alternate prewarm holds the splash screen
+  // until compilation finishes and a fresh frame lands, within the 75 s cap.
+  screen = {};
+  screen.observe(finder, 1000);
+  screen.observe(backdrop, 1200);
+  screen.observe(dock, 1500);
+  screen.initial_swap = 4;
+  assert(screen.waiting(3500, 8, true, 0, 0, true));
+  assert(screen.waiting(42000, 9, true, 0, 0, true));
+  assert(!Splash(screen).waiting(76000, 9, true, 0, 0, true));  // 75 s cap wins
+  assert(!Splash(screen).waiting(42500, 9, true, 0, 0, false)); // >30 s past latest reveals immediately
+  screen = {};
+  screen.observe(finder, 1000);
+  screen.observe(backdrop, 1200);
+  screen.observe(dock, 1500);
+  screen.initial_swap = 4;
+  assert(screen.waiting(5000, 8, true, 0, 0, true));
+  assert(screen.waiting(5500, 8, true, 0, 0, false));   // waits for one post-compile swap
+  assert(!screen.waiting(5600, 9, true, 0, 0, false));  // fresh swap reveals desktop
+  assert(!screen.waiting(5700, 9, true, 0, 0, true));   // never brings splash back after reveal
   screen = {};
   assert(screen.pending() && !screen.dock_ms && !screen.custom);
   struct Process { bool used, exited; int host_pid; uint64_t start_ticks; const char* path; };

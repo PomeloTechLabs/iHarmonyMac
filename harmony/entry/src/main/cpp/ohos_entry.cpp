@@ -75,6 +75,8 @@ idroid::boot::Display gpu_display;  // guarded by gpu_mutex
 std::string gpu_name;  // guarded by gpu_mutex, published with Ready
 using DeviceName = const char* (*)();
 DeviceName read_device_name;
+using GpuCompiling = uint32_t (*)();
+std::atomic<GpuCompiling> read_gpu_compiling{nullptr};
 using SessionIdle = void (*)();
 std::atomic<SessionIdle> notify_gpu_idle{nullptr};
 void update_gpu_state(GpuState);
@@ -390,6 +392,8 @@ void run_gpu_host(const std::string& dir, bool trace, bool panel, idroid::boot::
     argv[argc++] = socket_path.c_str();
     argv[argc] = nullptr;
     read_device_name = reinterpret_cast<DeviceName>(dlsym(host, "idroid_gpu_name"));
+    read_gpu_compiling.store(reinterpret_cast<GpuCompiling>(dlsym(host, "idroid_gpu_compiling")),
+                             std::memory_order_release);
     notify_gpu_idle.store(reinterpret_cast<SessionIdle>(dlsym(host, "idroid_gpu_session_idle")),
                           std::memory_order_release);
     const int status = run(argc, const_cast<char**>(argv), gpu_ready);
@@ -1641,9 +1645,13 @@ napi_value read_session_status(napi_env env, napi_callback_info info) {
     json += ",\"mode\":\"" + json_escape(g_session.mode) + "\"";
     json += ",\"gpuState\":\"" + std::string(gpu_state_name(current_gpu)) + "\"";
     json += ",\"elapsedSec\":" + std::to_string(elapsed);
+    const auto compiling_fn = read_gpu_compiling.load(std::memory_order_acquire);
+    const bool gpu_compiling = g_session.running && current_gpu == GpuState::Ready &&
+        compiling_fn && compiling_fn() > 0;
     const bool loading = g_session.running && g_session.stage_index == 4 &&
         g_session.mode == "macos-native-full-desktop" &&
-        g_session.splash.waiting(now_ms(), panel_presents.load(), direct, readbacks, panel_failed_at.load());
+        g_session.splash.waiting(now_ms(), panel_presents.load(), direct, readbacks,
+                                 panel_failed_at.load(), gpu_compiling);
     json += ",\"stageIndex\":" + std::to_string(loading ? 3 : g_session.stage_index);
     const bool desktop = !loading && g_session.running && !g_session.stopping &&
         g_session.stage_index == 4 && g_session.mode == "macos-native-full-desktop";
@@ -1655,6 +1663,9 @@ napi_value read_session_status(napi_env env, napi_callback_info info) {
                                     splash.overlay_ms ? "访达、桌面背景和 Dock 图标已加载" :
                                     splash.dock_ms ? "检测到 Dock 窗口，尚未收到图标绘制确认" :
                                                      "访达已启动，尚未检测到 Dock 窗口") :
+                        (gpu_compiling && g_session.running && !g_session.stopping &&
+                         g_session.mode == "macos-native-full-desktop" && g_session.stage_index >= 3)
+                            ? "正在预编译图形着色器（首次启动较慢，完成后将自动缓存）…" :
                         loading ? (!splash.backdrop_ms ? "正在加载桌面背景…" :
                                    splash.pending() ? (splash.dock_ms ? "正在加载 Dock 图标…" : "正在等待 Dock 窗口…") :
                                    "正在等待桌面画面刷新…") : g_session.stage_detail;

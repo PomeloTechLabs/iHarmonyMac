@@ -95,10 +95,17 @@ prepare_crate reims-vgpu abc5591f05303feed659d4236edfdef15c03aec7 \
 prepare_crate metal2vulkan ea3ae5c095719234b213ec521b67e16b5dffc6d5 \
   5fb1d7e0d8fb1f2ecf321e7cf66f4ad92541b2735759680b6fce170ee724530a \
   896b88298cb7c7405cbf539388da1b91725b4bf131fd8f140192d054ca14abc9
-# The final overlays touch command recording as well as page tracking.
+# The final overlays touch command recording, prewarming and page tracking.
 # Peel each independently before checking that earlier layers are intact.
 for crate in metal2vulkan reims-vgpu; do
   patch="$patches/$crate-ohos-readonly.patch"
+  if (cd "$base/$crate" && git apply --no-index --reverse --check "$patch" 2>/dev/null); then
+    (cd "$base/$crate" && git apply --no-index --reverse "$patch")
+  fi
+done
+for pair in metal2vulkan:metal2vulkan-ohos-prewarm reims-vgpu:reims-ohos-prewarm; do
+  crate=${pair%%:*}
+  patch="$patches/${pair#*:}.patch"
   if (cd "$base/$crate" && git apply --no-index --reverse --check "$patch" 2>/dev/null); then
     (cd "$base/$crate" && git apply --no-index --reverse "$patch")
   fi
@@ -267,6 +274,8 @@ apply_stack metal2vulkan metal2vulkan-ohos-vertex-half \
   metal2vulkan-ohos-static-stencil-fix metal2vulkan-ohos-dynamic-dedup
 apply_stack reims-vgpu reims-ohos-vertex-half reims-ohos-vertex-half-v200
 apply_once reims-vgpu reims-ohos-x90-perf
+apply_once metal2vulkan metal2vulkan-ohos-prewarm
+apply_once reims-vgpu reims-ohos-prewarm
 # Keep the experimental worker out of the ordinary library, including
 # on incremental builds following an interrupted experiment.
 page_scan_patch="$patches/reims-ohos-par-scan.patch"

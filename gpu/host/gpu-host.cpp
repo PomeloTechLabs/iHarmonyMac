@@ -107,6 +107,9 @@ static const std::atomic<uint64_t>* panel_surface;
 static uint64_t bound_surface;
 static char ohos_adapter[RGFX_DEVICE_NAME_LEN + 1];
 extern "C" __attribute__((visibility("default"))) const char* idroid_gpu_name() { return ohos_adapter; }
+extern "C" __attribute__((visibility("default"))) uint32_t idroid_gpu_compiling() {
+  return rvg_ohos_compiling ? rvg_ohos_compiling() : 0;
+}
 // Registered once before the GPU host creates any workers. Only fixed
 // host format strings with numerical fields are eligible for export.
 static void (*panel_event)(const char*);
