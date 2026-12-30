@@ -142,11 +142,12 @@ constexpr bool omit_compact_12g_job(std::string_view file, bool daemon) {
 }
 
 // Conservative 16 GB HarmonyOS foldable/laptop profile (14-20 GiB host RAM).
-// Hides non-hardware, telemetry, Siri/ML, Spotlight indexing, and container-broken
-// crash-loop jobs to save ~30-35 boot processes (~350-500 MiB MemAvailable) so
-// login completes reliably even when HarmonyOS background apps leave ~3 GiB free,
-// while preserving full PC desktop services (clipboard pbs, System Settings,
-// App Store, Apple Account, iCloud, QuickLook, Safari, Wi-Fi, Audio, WeChat).
+// Hides non-hardware, telemetry, Siri/ML, Spotlight indexing, idle sync/notification
+// agents, and container-broken crash-loop jobs to save ~45-55 boot processes
+// (~550-750 MiB MemAvailable) so login completes reliably even when HarmonyOS PC
+// background apps leave ~2 GiB free, while preserving full PC desktop services
+// (clipboard pbs, System Settings, App Store, Apple Account, FileProvider,
+// QuickLook, Safari, Wi-Fi, Audio, WeChat).
 constexpr bool omit_compact_16g_job(std::string_view file, bool daemon) {
   if (file.size() <= 16 || !file.starts_with("com.apple.") || !file.ends_with(".plist")) return false;
   file.remove_prefix(10);
@@ -157,12 +158,15 @@ constexpr bool omit_compact_16g_job(std::string_view file, bool daemon) {
       "ecosystemanalyticsd", "audioanalyticsd", "wifianalyticsd", "wifivelocityd",
       "perfpowermetricd", "PerfPowerTelemetryClient", "watchdogd",
       "memory-maintenance", "deleted_helper",
-      "wifip2pd", "BTServer.le", "accessoryd",
+      "locationd", "wifip2pd", "countryd", "BTServer.le", "accessoryd",
       "bridgeOSUpdateProxy", "cameraispd", "cameraispdarwinsimd",
       "liquiddetectiond", "griddatad", "lskdd", "oahd",
       "GameController.gamecontrollerd", "gamepolicyd",
-      "remotemanagementd", "endpointsecurity.endpointsecurityd",
+      "GSSCred", "systemstatusd", "xpc.otherbsd", "otherbsd",
+      "contextstored", "remotemanagementd",
+      "endpointsecurity.endpointsecurityd",
       "cryptexd", "security.cryptexd",
+      "WiFiCloudAssets", "wifi.WiFiCloudAssets", "languageassetd",
       "metadata.mds", "metadata.mds.index", "metadata.mds.index.readonly",
       "metadata.mds.scan", "metadata.mds.spindump"
     };
@@ -179,6 +183,7 @@ constexpr bool omit_compact_16g_job(std::string_view file, bool daemon) {
     "SpacesTouchBarAgent", "controlstrip", "TMHelperAgent",
     "usbnotificationagent", "midiserver", "rcd",
     "GameController.gamecontrolleragentd", "GamePolicyAgent", "gamed",
+    "WiFiCloudAssets", "wifi.WiFiCloudAssets",
     "mbproximityhelper", "companiond",
     "photolibraryd", "cloudphotod", "photoanalysisd",
     "corespotlightd", "spotlightknowledged", "spotlightknowledged.updater",
@@ -188,13 +193,22 @@ constexpr bool omit_compact_16g_job(std::string_view file, bool daemon) {
     "GenerativeFunctions.agentstored", "ModelCatalogAgent", "imageplaygroundd",
     "siriactionsd", "siriappintentsd", "SiriNCService", "siri.launcher", "Siri", "SiriUI",
     "linkd", "ciphermld", "intelligentroutingd",
-    "remindd", "tipsd", "weatherd", "newsd", "watchlistd",
-    "homeenergyd", "financed", "bookdatastored", "voicebankingd",
+    "remindd", "donotdisturbd", "calaccessd", "mobiletimerd",
+    "coreservices.useractivityd", "usernotificationsd",
+    "syncdefaultsd", "bird",
+    "backgroundassets.user", "jetpackassetd",
+    "tipsd", "weatherd", "newsd", "watchlistd",
+    "homeenergyd", "financed", "passd", "bookdatastored", "voicebankingd",
     "stickersd", "peopled", "asktod", "callverificationd",
-    "facetimemessagestored", "imtransferagent", "geoanalyticsd",
-    "businessservicesd", "ensemble", "ndoagent", "seserviced",
+    "facetimemessagestored", "imtransferagent",
+    "email.maild", "Maps.mapssyncd", "Maps.pushdaemon",
+    "AddressBook.SourceSync", "geoanalyticsd", "AMPArtworkAgent",
+    "businessservicesd", "cksharingmanagementd", "dataaccess.dataaccessd",
+    "ensemble", "ndoagent", "seserviced",
     "swtransparencyd", "timezoneupdates.tznotify", "toolkitd",
     "SSInvitationAgent", "FeatureAccessAgent", "avatarsd",
+    "languageassetd", "locationaccessstored", "xpc.otherbsd",
+    "FolderActionsDispatcher", "helpd", "CoreLocationAgent", "IMDPersistenceAgent",
     "familycircled", "askpermissiond", "transparencyd",
     "familynotificationd", "iCloudNotificationAgent", "iCloudUserNotifications",
     "icloudmailagent", "icloudwebd", "managedappdistributionagent"

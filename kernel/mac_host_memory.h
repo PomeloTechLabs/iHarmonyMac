@@ -37,12 +37,12 @@ constexpr bool long_cache_runs(uint64_t physical, bool force_long, bool force_sh
 }
 // HarmonyOS runs every guest task in the same app memory group. Advertise
 // a stable virtual machine size to guest allocators, never the changing
-// MemAvailable value. 12 GB hosts advertise 3 GiB; 16-24 GB hosts advertise
+// MemAvailable value. 12-16 GB hosts advertise 3 GiB; 24 GB hosts advertise
 // 4 GiB. It is neither a host quota nor an allocation limit.
 constexpr Capacity desktop_capacity(uint64_t physical, bool local) {
   constexpr uint64_t gib=1ull<<30;
   if (!local) return {physical, 0};
-  if (tablet_12g_tier(physical)) return {physical, 3*gib};
+  if (tablet_12g_tier(physical) || compact_16g_tier(physical)) return {physical, 3*gib};
   if (compact_desktop_tier(physical)) return {physical, 4*gib};
   return {physical, 0};
 }

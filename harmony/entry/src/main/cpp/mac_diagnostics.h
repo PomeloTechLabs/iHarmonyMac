@@ -132,6 +132,45 @@ class Events {
       }
       if (!event.starts_with("create graphics=") && !event.starts_with("cache bytes=")) return;
     }
+    constexpr std::string_view swapchain = "INFO reims_vgpu_vulkan::rt_swapchain: OHOS swapchain ";
+    if (line.starts_with(swapchain)) {
+      const auto event = line.substr(swapchain.size());
+      auto parse_dim = [](std::string_view text, std::string_view key, int& w, int& h) -> bool {
+        const auto pos = text.find(key);
+        if (pos == text.npos) return false;
+        const char* p = text.data() + pos + key.size();
+        const char* end = text.data() + text.size();
+        const auto r1 = std::from_chars(p, end, w);
+        if (r1.ec != std::errc{} || r1.ptr >= end || *r1.ptr != 'x') return false;
+        const auto r2 = std::from_chars(r1.ptr + 1, end, h);
+        return r2.ec == std::errc{} && w > 0 && w <= 16384 && h > 0 && h <= 16384;
+      };
+      auto parse_hex = [](std::string_view text, std::string_view key, unsigned& out) -> bool {
+        const auto pos = text.find(key);
+        if (pos == text.npos) return false;
+        const char* p = text.data() + pos + key.size();
+        const char* end = text.data() + text.size();
+        if (end - p < 3 || p[0] != '0' || (p[1] != 'x' && p[1] != 'X')) return false;
+        const auto r = std::from_chars(p + 2, end, out, 16);
+        return r.ec == std::errc{} && out <= 0xffffu;
+      };
+      const auto pre_pos = event.find("pre_transform=");
+      int w = 0, h = 0, cw = 0, ch = 0;
+      unsigned pre = 0, cur_t = 0, sup = 0;
+      const bool sub_true = event.find("ignore_suboptimal=true") != event.npos;
+      const bool sub_false = event.find("ignore_suboptimal=false") != event.npos;
+      if (pre_pos != event.npos &&
+          parse_dim(event.substr(0, pre_pos), "extent=", w, h) &&
+          parse_dim(event.substr(0, pre_pos), "(current=", cw, ch) &&
+          parse_hex(event.substr(pre_pos), "pre_transform=", pre) &&
+          parse_hex(event.substr(pre_pos), " (current=", cur_t) &&
+          parse_hex(event.substr(pre_pos), " supported=", sup) &&
+          sub_true != sub_false) {
+        record("gpu swapchain extent=%dx%d cur=%dx%d pre=%u curT=%u sup=%u ignoreSub=%d",
+               w, h, cw, ch, pre, cur_t, sup, int(sub_true));
+      }
+      return;
+    }
     constexpr std::string_view prefix="INFO reims_vgpu::startup: ";
     if (line.starts_with(prefix)) {
       const auto event=line.substr(prefix.size());
@@ -391,6 +430,10 @@ class Events {
         record("guest resident samples fresh=%d reused=%d missing=%d notices=%d",fresh,reused,missing,notices);
     } else if (line.starts_with("macOS memory pressure note=")) {
       record("guest memory pressure=%d listeners=%d", field(line, "note="), field(line, "listeners="));
+    } else if (line.starts_with("macOS host memory pressure recovered availMiB=")) {
+      const int avail = field(line, " availMiB=");
+      if (avail >= 0 && avail <= 1048576)
+        record("guest memory pressure recovered availMiB=%d", avail);
     } else if (line.starts_with("macOS pte pressure level=")) {
       const int level = field(line, " level=");
       const int host = field(line, " hostPteMiB=");

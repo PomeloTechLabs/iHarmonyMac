@@ -1251,7 +1251,7 @@ bool compact_ram_host() {
   struct sysinfo si{};
   if (sysinfo(&si) || !si.mem_unit) return false;
   const uint64_t total = uint64_t(si.totalram) * si.mem_unit;
-  return total > 0 && total < (14ull << 30);
+  return total > 0 && total < (20ull << 30);
 }
 
 bool effective_panel_small(const std::string& dir) {
@@ -2394,9 +2394,13 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
       const bool demand = preview && balanced && !resources.empty();
       // Start only our two test jobs in the guest's 501 domain. Revert
       // both definitions before boot if the coordinator cannot be staged.
-      // In compatibility mode or on 1.2 leave the first WebKit workload to
-      // Safari. Finder, Dock, wallpaper and network jobs start as before.
-      const bool warm_web = !imported_desktop || !defer_web;
+      // In compatibility mode, on 1.2, or on compact 12/16 GB hosts, leave
+      // the first WebKit workload to Safari so login does not launch WebKit
+      // workers during peak boot memory pressure. Finder, Dock, wallpaper
+      // and network jobs start as before.
+      const bool compact_mem = getenv("MINE_TEST_COMPACT_12G") != nullptr ||
+                               getenv("MINE_TEST_COMPACT_16G") != nullptr;
+      const bool warm_web = !imported_desktop || (!defer_web && !compact_mem);
       if (!demand || !select_test_file_types(root,true,true) ||
           !preview_backdrop(root,resources,true,true,warm_web)) {
         if (demand) puts("macOS desktop registration falling back to RunAtLoad");

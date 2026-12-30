@@ -561,6 +561,19 @@ int main() {
   log.guest("macOS pte pressure level=4 hostPteMiB=305 capMiB=319 baseMiB=260");
   log.guest("macOS pte pressure level=2 hostPteMiB=305 capMiB=319");
   assert(log.take().empty());
+  log.guest("macOS host memory pressure recovered availMiB=2145 private");
+  const auto rec = log.take();
+  assert(rec.ends_with("guest memory pressure recovered availMiB=2145\n") && rec.find("private") == rec.npos);
+  log.guest("macOS host memory pressure recovered availMiB=-1");
+  log.guest("macOS host memory pressure recovered availMiB=2000000");
+  assert(log.take().empty());
+  log.gpu("INFO reims_vgpu_vulkan::rt_swapchain: OHOS swapchain extent=1536x1024 (current=1536x1024) pre_transform=0x1 (current=0x2 supported=0x1ff) ignore_suboptimal=true /private");
+  const auto sc = log.take();
+  assert(sc.ends_with("gpu swapchain extent=1536x1024 cur=1536x1024 pre=1 curT=2 sup=511 ignoreSub=1\n") &&
+         sc.find("private") == sc.npos && sc.find("0x") == sc.npos);
+  log.gpu("INFO reims_vgpu_vulkan::rt_swapchain: OHOS swapchain extent=0x1024 (current=1536x1024) pre_transform=0x1 (current=0x2 supported=0x1ff) ignore_suboptimal=false");
+  log.gpu("INFO reims_vgpu_vulkan::rt_swapchain: OHOS swapchain malformed /private");
+  assert(log.take().empty());
   auto stress = [&] { for (int i = 0; i < 2000; ++i) log.record("id=%d", i); };
   std::thread a(stress), b(stress);
   a.join();

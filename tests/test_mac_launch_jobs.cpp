@@ -180,8 +180,10 @@ int main() {
         return omit_desktop_job(file, daemon, local, backdrop, false, false, true, false, true);
       };
       for (std::string_view file : {"com.apple.spindump.plist", "com.apple.SubmitDiagInfo.plist",
+                        "com.apple.locationd.plist", "com.apple.countryd.plist",
                         "com.apple.wifip2pd.plist", "com.apple.BTServer.le.plist",
                         "com.apple.oahd.plist", "com.apple.GameController.gamecontrollerd.plist",
+                        "com.apple.GSSCred.plist", "com.apple.systemstatusd.plist",
                         "com.apple.cryptexd.plist", "com.apple.security.cryptexd.plist",
                         "com.apple.metadata.mds.plist", "com.apple.perfpowermetricd.plist"}) {
         assert(compact16(file, true) == local);
@@ -189,6 +191,9 @@ int main() {
       for (std::string_view file : {"com.apple.spindump_agent.plist", "com.apple.ScreenTimeAgent.plist",
                         "com.apple.photolibraryd.plist", "com.apple.corespotlightd.plist",
                         "com.apple.bluetoothuserd.plist", "com.apple.remindd.plist",
+                        "com.apple.donotdisturbd.plist", "com.apple.usernotificationsd.plist",
+                        "com.apple.syncdefaultsd.plist", "com.apple.bird.plist",
+                        "com.apple.calaccessd.plist", "com.apple.helpd.plist",
                         "com.apple.assistantd.plist", "com.apple.intelligenceplatformd.plist",
                         "com.apple.ReportCrash.plist", "com.apple.tipsd.plist"}) {
         const bool always_omitted = file == "com.apple.remindd.plist" ||
@@ -209,8 +214,7 @@ int main() {
                         "com.apple.pbs.plist", "com.apple.systemsettingsagent.plist",
                         "com.apple.mbbackgrounduseragent.plist", "com.apple.SetStoreUpdateService.plist",
                         "com.apple.appstoreagent.plist", "com.apple.appstorecomponentsd.plist",
-                        "com.apple.calaccessd.plist", "com.apple.bird.plist",
-                        "com.apple.syncdefaultsd.plist", "com.apple.FileProvider.plist",
+                        "com.apple.FileProvider.plist",
                         "com.apple.quicklook.ThumbnailsAgent.plist",
                         "com.apple.AppSSOAgent.plist", "com.apple.accountsd.plist",
                         "com.apple.identityservicesd.plist", "com.apple.swcd.plist"}) {

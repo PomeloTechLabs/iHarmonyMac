@@ -2858,7 +2858,7 @@ void* pressure_main(void*) {
   const bool adaptive=ledger && local.early;
   const bool paging=adaptive && getenv("MINE_TEST_IDLE_PAGEOUT");
   pressure::SessionTrim trim{};
-  unsigned fresh=0,reused=0,missing=0,notices=0,sustained_ticks=0;
+  unsigned fresh=0,reused=0,missing=0,notices=0,sustained_ticks=0,recovery_checks=0;
   bool host_normal=true;
   bool pte_logged=false;
   if (adaptive) {
@@ -2880,7 +2880,8 @@ void* pressure_main(void*) {
     uint8_t note=0;
     if (budget) {
       // Keep exit processing and ledger sampling alive during a host
-      // event, without generating a synthetic return to normal.
+      // event, and allow sustained healthy MemAvailable to clear a stale
+      // warning/critical latch if the host never sends a follow-up NORMAL.
       iosurface::ClientExit::collect(true);
       pollfd input{pressure_input,POLLIN,0};
       int rc=poll(&input,1,500);
@@ -2902,6 +2903,7 @@ void* pressure_main(void*) {
       g->tight_until.store(0,std::memory_order_release);
       trim={};
       sustained_ticks=0;
+      recovery_checks=0;
       local.host_event();
       fresh=reused=missing=notices=0;
       if (!host_normal) {
@@ -2922,8 +2924,51 @@ void* pressure_main(void*) {
       poll_battery(battery_state());
     }
     if (tick && !host_normal) {
-      if (++sustained_ticks%4==0) (void)shm::trim_idle();
-      continue;
+      if (++sustained_ticks%4==0) {
+        (void)shm::trim_idle();
+        if (adaptive) {
+          const auto host=memory_snapshot();
+          if (host.valid_ptes) {
+            const uint8_t prev_pte=g->pte_pressure.load(std::memory_order_relaxed);
+            const uint8_t next_pte=pressure::pte_pressure_level(host.total,host.page_tables);
+            const uint64_t base_pte=g->pte_baseline_kib.load(std::memory_order_relaxed);
+            g->pte_current_kib.store(host.page_tables,std::memory_order_release);
+            g->pte_pressure.store(next_pte,std::memory_order_release);
+            if (!pte_logged || next_pte!=prev_pte) {
+              pte_logged=true;
+              ILOG(kLoad,"macOS pte pressure level=%u hostPteMiB=%llu capMiB=%llu baseMiB=%llu",
+                   unsigned(next_pte),(unsigned long long)(host.page_tables>>10),
+                   (unsigned long long)(pressure::pte_cap_kib(host.total)>>10),
+                   (unsigned long long)(base_pte>>10));
+            }
+            if (next_pte>=2 && (next_pte>prev_pte || next_pte>=3))
+              (void)request_pte_trim();
+          }
+          if (pressure::host_pressure_healthy(host)) {
+            if (++recovery_checks>=5) {
+              host_normal=true;
+              recovery_checks=0;
+              sustained_ticks=0;
+              if (paging) g->idle_gate.until.store(0,std::memory_order_release);
+              g->host_pressure.store(pressure::normal,std::memory_order_release);
+              g->guest_pressure.store(0,std::memory_order_release);
+              g->trim_active.store(false,std::memory_order_release);
+              g->hold_until.store(0,std::memory_order_release);
+              g->tight_until.store(0,std::memory_order_release);
+              trim={};
+              local.host_event();
+              fresh=reused=missing=notices=0;
+              ILOG(kLoad,"macOS host memory pressure recovered availMiB=%llu",
+                   (unsigned long long)(host.available>>10));
+              tick=false;
+              note=pressure::normal;
+            }
+          } else {
+            recovery_checks=0;
+          }
+        }
+      }
+      if (!host_normal) continue;
     }
     if (tick && adaptive) {
       const auto host=memory_snapshot();

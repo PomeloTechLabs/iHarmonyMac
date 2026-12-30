@@ -900,7 +900,9 @@ static void session_trim() {
     static_assert(desktop_capacity(10*gib,true).visible()==3*gib);
     static_assert(desktop_capacity(12*gib,true).visible()==3*gib);
     static_assert(desktop_capacity(14*gib-1,true).visible()==3*gib);
-    static_assert(desktop_capacity(14*gib,true).visible()==4*gib);
+    static_assert(desktop_capacity(14*gib,true).visible()==3*gib);
+    static_assert(desktop_capacity(16*gib,true).visible()==3*gib);
+    static_assert(desktop_capacity(20*gib-1,true).visible()==3*gib);
     static_assert(desktop_capacity(20*gib,true).visible()==4*gib);
     static_assert(desktop_capacity(24*gib,false).visible()==24*gib);
     static_assert(desktop_capacity(28*gib,true).visible()==28*gib);
@@ -1300,6 +1302,18 @@ static void pte_pressure_levels() {
   assert(pte_crowded_admission(s.total, mini_cur, 0, 112, false));
   // Non-12 GB tiers (e.g. 16 GB Fold) never engage 12 GB pte_crowded.
   assert(!pte_crowded_admission(16201264, 420ull << 10, 200ull << 10, 120, false));
+  // Host memory pressure recovery threshold matches each tier floor (fallback 1536 MiB).
+  static_assert(host_pressure_recovery_kib(8ull << 20) == (1536ull << 10));
+  static_assert(host_pressure_recovery_kib(12ull << 20) == (2048ull << 10));
+  static_assert(host_pressure_recovery_kib(16201264) == (1792ull << 10));
+  static_assert(host_pressure_recovery_kib(24ull << 20) == (3584ull << 10));
+  static_assert(host_pressure_recovery_kib(32ull << 20) == (4096ull << 10));
+  assert(!host_pressure_healthy({0, 0}));
+  assert(!host_pressure_healthy({16201264, 16201265}));
+  assert(!host_pressure_healthy({16201264, (1792ull << 10) - 1}));
+  assert(host_pressure_healthy({16201264, 1792ull << 10}));
+  assert(!host_pressure_healthy({12ull << 20, (2048ull << 10) - 1}));
+  assert(host_pressure_healthy({12ull << 20, 2048ull << 10}));
 }
 int main() {
   tier_boundaries();

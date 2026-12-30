@@ -29,6 +29,15 @@ inline constexpr HostRamTier host_ram_tier(uint64_t total_kib) {
   return {0, 0, 0, 5120ull << 10, 0};
 }
 
+// HarmonyOS delivers onMemoryLevel(WARNING/CRITICAL) on transient boot or
+// launch spikes and often does not send a follow-up NORMAL callback once
+// memory rebounds. Require MemAvailable to stay at or above the tier floor
+// before allowing the adaptive pressure loop to self-recover normal admission.
+inline constexpr uint64_t host_pressure_recovery_kib(uint64_t total_kib) {
+  const uint64_t floor = host_ram_tier(total_kib).floor_kib;
+  return floor ? floor : (1536ull << 10);
+}
+
 // Read only the first few lines of /proc/meminfo. A truncated, absent or
 // malformed MemFree must never look like a host with zero pages left.
 struct HostSample {
@@ -62,6 +71,11 @@ struct HostSample {
     return s;
   }
 };
+
+inline constexpr bool host_pressure_healthy(HostSample host) {
+  return host.total > 0 && host.available <= host.total &&
+         host.available >= host_pressure_recovery_kib(host.total);
+}
 
 // HongMeng HKIP reserves a fixed MMU page-table pool (~2.7% of MemTotal,
 // ~320 MiB on 12 GB tablets). Exhausting it fails mmu_pt_prepare and invokes

@@ -3677,11 +3677,12 @@ int main(int argc, char** argv) {
         text.starts_with("INFO reims_vgpu::pipeline: render surface refused (") ||
         text.starts_with("INFO reims_vgpu::pipeline: render pipeline refused (") ||
         text.starts_with("INFO reims_vgpu::pipeline: render command refused ("));
-    if (panel_event && (texture || (size < 200 && (text.starts_with("INFO reims_vgpu::pipeline: create graphics=") ||
+    if (panel_event && (texture || (size < 220 && (text.starts_with("INFO reims_vgpu::pipeline: create graphics=") ||
         text.starts_with("INFO reims_vgpu::pipeline: cache bytes=") ||
         text.starts_with("INFO reims_vgpu::pipeline: cache saved bytes=") ||
         text.starts_with("INFO reims_vgpu::pipeline: large ") ||
-        text.starts_with("INFO reims_vgpu::startup: "))))) {
+        text.starts_with("INFO reims_vgpu::startup: ") ||
+        text.starts_with("INFO reims_vgpu_vulkan::rt_swapchain: OHOS swapchain "))))) {
       const std::string line(text);
       panel_event(line.c_str());
     }
