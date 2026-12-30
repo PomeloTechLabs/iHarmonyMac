@@ -23,7 +23,7 @@ inline constexpr HostRamTier host_ram_tier(uint64_t total_kib) {
   if (total_kib >= 20ull * 1024 * 1024)
     return {3584ull << 10, 7168ull << 10, 1280ull << 10, 5120ull << 10, 0};
   if (total_kib >= 14ull * 1024 * 1024)
-    return {2560ull << 10, 5ull << 20, 1ull << 20, 5120ull << 10, 0};
+    return {1792ull << 10, 4ull << 20, 1ull << 20, 5120ull << 10, 0};
   if (total_kib >= 10ull * 1024 * 1024)
     return {2ull << 20, 4ull << 20, 1ull << 20, 5120ull << 10, 0};
   return {0, 0, 0, 5120ull << 10, 0};
@@ -67,14 +67,44 @@ struct HostSample {
 // ~320 MiB on 12 GB tablets). Exhausting it fails mmu_pt_prepare and invokes
 // kernel OOM even when gigabytes of general RAM remain available.
 // Returns 0=normal, 1=elevated (>=70% cap), 2=urgent (>=80% cap), 3=critical (>=92% cap).
+inline constexpr uint64_t pte_cap_kib(uint64_t total_kib) {
+  return total_kib * 27 / 1000;
+}
 inline constexpr uint8_t pte_pressure_level(uint64_t total_kib, uint64_t page_tables_kib) {
   if (!total_kib || !page_tables_kib || page_tables_kib > total_kib) return 0;
-  const uint64_t cap = total_kib * 27 / 1000;
+  const uint64_t cap = pte_cap_kib(total_kib);
   if (!cap) return 0;
   if (page_tables_kib * 100 >= cap * 92) return 3;
   if (page_tables_kib * 100 >= cap * 80) return 2;
   if (page_tables_kib * 100 >= cap * 70) return 1;
   return 0;
+}
+inline constexpr uint64_t pte_guest_growth_kib(uint64_t current_pte_kib, uint64_t baseline_pte_kib) {
+  return (baseline_pte_kib && current_pte_kib > baseline_pte_kib)
+             ? (current_pte_kib - baseline_pte_kib)
+             : 0;
+}
+// Hard-blocking launchd spawns on global /proc/meminfo PageTables deadlocks
+// cold boot on 12 GB tablets whose HarmonyOS background apps (or larger KERN
+// page-table pool) already sit near/above 2.7% before HSM boots. Keep idle
+// PTE trimming eager at all times, and only engage pte_crowded admission
+// deferral after initial login, at desktop-scale process counts, and once
+// this session has materially grown host PageTables above its launch baseline.
+inline constexpr bool pte_crowded_admission(uint64_t total_kib, uint64_t current_pte_kib,
+                                            uint64_t baseline_pte_kib, unsigned live,
+                                            bool first_login) {
+  if (first_login || live < 96 || !total_kib || !current_pte_kib || current_pte_kib > total_kib)
+    return false;
+  if (host_ram_tier(total_kib).floor_kib != (2048ull << 10)) return false;
+  if (pte_pressure_level(total_kib, current_pte_kib) < 3) return false;
+  if (baseline_pte_kib) return pte_guest_growth_kib(current_pte_kib, baseline_pte_kib) >= (96ull << 10);
+  return live >= 112;
+}
+inline constexpr bool pte_fork_pace_needed(uint64_t total_kib, uint64_t current_pte_kib,
+                                           uint64_t baseline_pte_kib) {
+  if (!total_kib || !current_pte_kib || current_pte_kib > total_kib) return false;
+  if (pte_pressure_level(total_kib, current_pte_kib) < 3) return false;
+  return !baseline_pte_kib || pte_guest_growth_kib(current_pte_kib, baseline_pte_kib) >= (64ull << 10);
 }
 
 // Publish the tier as a single value, including across a host fork.
@@ -375,11 +405,12 @@ struct SessionTrim {
     return u.measured>=160 && u.measured_kib()>=3072*mib && u.pending_kib>=192*mib;
   }
 
-  // On Pro S (24 GiB) and 12 GiB compact tablets, tighten the local window
-  // budget so early cache trimming engages well before HMKernel's memory or
-  // PageTables watchdog is reached.
+  // On Pro S (24 GiB), 16 GiB laptops/foldables, and 12 GiB compact tablets,
+  // tighten the local window budget monotonically so early cache trimming
+  // engages well before HMKernel's memory or PageTables watchdog is reached.
   static constexpr uint64_t window_limit(HostRamTier tier) {
     if (tier.floor_kib==2048*mib) return gui_limit-768*mib;
+    if (tier.floor_kib==1792*mib) return gui_limit-576*mib;
     return tier.floor_kib==3584*mib ? gui_limit-320*mib : gui_limit;
   }
   static bool exceeds_window_budget(uint64_t current,uint64_t pending,uint64_t limit) {

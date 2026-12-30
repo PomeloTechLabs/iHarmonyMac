@@ -391,6 +391,14 @@ class Events {
         record("guest resident samples fresh=%d reused=%d missing=%d notices=%d",fresh,reused,missing,notices);
     } else if (line.starts_with("macOS memory pressure note=")) {
       record("guest memory pressure=%d listeners=%d", field(line, "note="), field(line, "listeners="));
+    } else if (line.starts_with("macOS pte pressure level=")) {
+      const int level = field(line, " level=");
+      const int host = field(line, " hostPteMiB=");
+      const int cap = field(line, " capMiB=");
+      const int base = field(line, " baseMiB=");
+      if (unsigned(level) <= 3 && host >= 0 && host <= 1048576 &&
+          cap >= 0 && cap <= 1048576 && base >= 0 && base <= 1048576)
+        record("guest pte level=%d hostMiB=%d capMiB=%d baseMiB=%d", level, host, cap, base);
     } else if (line.starts_with("macOS surface creates noRoom=")) {
       const int room=field(line," noRoom="), pool=field(line," noPool=");
       const int slot=field(line," noSlot="), client=field(line," noClient="), mapping=field(line," noMapping=");

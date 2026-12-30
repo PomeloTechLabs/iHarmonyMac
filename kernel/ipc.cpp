@@ -388,6 +388,8 @@ struct Ipc {
   std::atomic<uint64_t> guest_pressure{0};
   std::atomic<bool> trim_active{false};
   std::atomic<uint8_t> pte_pressure{0};
+  std::atomic<uint64_t> pte_baseline_kib{0};
+  std::atomic<uint64_t> pte_current_kib{0};
   std::atomic<uint32_t> pte_trim_gen{0};
   std::atomic<uint64_t> pte_trim_last_ns{0};
   idle_pageout::Gate idle_gate;
@@ -2858,6 +2860,21 @@ void* pressure_main(void*) {
   pressure::SessionTrim trim{};
   unsigned fresh=0,reused=0,missing=0,notices=0,sustained_ticks=0;
   bool host_normal=true;
+  bool pte_logged=false;
+  if (adaptive) {
+    const auto initial=memory_snapshot();
+    if (initial.valid_ptes) {
+      g->pte_baseline_kib.store(initial.page_tables,std::memory_order_release);
+      g->pte_current_kib.store(initial.page_tables,std::memory_order_release);
+      const uint8_t init_pte=pressure::pte_pressure_level(initial.total,initial.page_tables);
+      g->pte_pressure.store(init_pte,std::memory_order_release);
+      ILOG(kLoad,"macOS pte pressure level=%u hostPteMiB=%llu capMiB=%llu baseMiB=%llu",
+           unsigned(init_pte),(unsigned long long)(initial.page_tables>>10),
+           (unsigned long long)(pressure::pte_cap_kib(initial.total)>>10),
+           (unsigned long long)(initial.page_tables>>10));
+      pte_logged=true;
+    }
+  }
   for (;;) {
     bool tick=false;
     uint8_t note=0;
@@ -2913,14 +2930,24 @@ void* pressure_main(void*) {
       const auto now=drag_meter::nanos(CLOCK_MONOTONIC);
       const uint8_t prev_pte=g->pte_pressure.load(std::memory_order_relaxed);
       const uint8_t next_pte=host.valid_ptes ? pressure::pte_pressure_level(host.total,host.page_tables) : 0;
+      uint64_t base_pte=g->pte_baseline_kib.load(std::memory_order_relaxed);
+      if (host.valid_ptes) {
+        g->pte_current_kib.store(host.page_tables,std::memory_order_release);
+        if (!base_pte || (footprint.live<=5 && host.page_tables<base_pte)) {
+          base_pte=host.page_tables;
+          g->pte_baseline_kib.store(base_pte,std::memory_order_release);
+        }
+      }
       g->pte_pressure.store(next_pte,std::memory_order_release);
-      if (next_pte!=prev_pte) {
-        ILOG(kLoad,"macOS pte pressure level=%u hostPteMiB=%llu capMiB=%llu",
+      if (host.valid_ptes && (!pte_logged || next_pte!=prev_pte)) {
+        pte_logged=true;
+        ILOG(kLoad,"macOS pte pressure level=%u hostPteMiB=%llu capMiB=%llu baseMiB=%llu",
              unsigned(next_pte),(unsigned long long)(host.page_tables>>10),
-             (unsigned long long)((host.total*27/1000)>>10));
+             (unsigned long long)(pressure::pte_cap_kib(host.total)>>10),
+             (unsigned long long)(base_pte>>10));
       }
       if (next_pte>=2 && (next_pte>prev_pte || next_pte>=3))
-        request_pte_trim();
+        (void)request_pte_trim();
       const bool was_active=trim.active;
       const auto previous=trim.hold_until;
       trim.update(footprint,host,now);
@@ -3585,14 +3612,20 @@ uint32_t memory_pressure_level() {
 uint8_t pte_pressure_level() {
   return g ? g->pte_pressure.load(std::memory_order_acquire) : 0;
 }
-void request_pte_trim() {
-  if (!g) return;
+uint64_t pte_current_kib() {
+  return g ? g->pte_current_kib.load(std::memory_order_acquire) : 0;
+}
+uint64_t pte_baseline_kib() {
+  return g ? g->pte_baseline_kib.load(std::memory_order_acquire) : 0;
+}
+bool request_pte_trim() {
+  if (!g) return false;
   const uint64_t now = drag_meter::nanos(CLOCK_MONOTONIC);
   const uint8_t lvl = g->pte_pressure.load(std::memory_order_acquire);
   const uint64_t min_gap = lvl >= 3 ? 1000000000ull : 2000000000ull;
   uint64_t prev = g->pte_trim_last_ns.load(std::memory_order_acquire);
-  if (prev && now >= prev && now - prev < min_gap) return;
-  if (!g->pte_trim_last_ns.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) return;
+  if (prev && now >= prev && now - prev < min_gap) return false;
+  if (!g->pte_trim_last_ns.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) return false;
   g->pte_trim_gen.fetch_add(1, std::memory_order_release);
   std::atomic<uint32_t>* wakes[kMaxTasks];
   unsigned nw = 0;
@@ -3607,6 +3640,7 @@ void request_pte_trim() {
     }
   }
   for (unsigned i = 0; i < nw; ++i) shm::wake_all(wakes[i]);
+  return true;
 }
 
 // Snapshot before acquiring the process-table lock. Multiple eligible

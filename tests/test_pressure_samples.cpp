@@ -28,11 +28,15 @@ static void tier_boundaries() {
   static_assert(pressure::host_ram_tier(10*gib-1).floor_kib==0);
   static_assert(pressure::host_ram_tier(10*gib).floor_kib==2048*mib);
   static_assert(pressure::host_ram_tier(14*gib-1).floor_kib==2048*mib);
-  static_assert(pressure::host_ram_tier(14*gib).floor_kib==2560*mib);
-  static_assert(pressure::host_ram_tier(20*gib-1).floor_kib==2560*mib);
+  static_assert(pressure::host_ram_tier(14*gib).floor_kib==1792*mib);
+  static_assert(pressure::host_ram_tier(20*gib-1).floor_kib==1792*mib);
   static_assert(pressure::host_ram_tier(20*gib).floor_kib==3584*mib);
   static_assert(pressure::host_ram_tier(28*gib-1).floor_kib==3584*mib);
   static_assert(pressure::host_ram_tier(28*gib).floor_kib==4096*mib);
+  static_assert(idroid::host_memory_stats::compact_16g_tier(14ull<<30));
+  static_assert(idroid::host_memory_stats::compact_16g_tier(16201264ull<<10));
+  static_assert(!idroid::host_memory_stats::compact_16g_tier(12ull<<30));
+  static_assert(!idroid::host_memory_stats::compact_16g_tier(20ull<<30));
   for (uint64_t total:{8*gib,12*gib,16*gib,24*gib,28*gib-1,28*gib,32*gib,16*gib}) {
     Usage::configure_for_ram(total);
     const bool high=total>=28*gib;
@@ -67,8 +71,10 @@ static void compact_window_pressure() {
   static_assert(SessionTrim::window_limit(host_ram_tier(10*gib-1))==3776*mib);
   static_assert(SessionTrim::window_limit(host_ram_tier(10*gib))==limit);
   static_assert(SessionTrim::window_limit(host_ram_tier(14*gib-1))==limit);
-  static_assert(SessionTrim::window_limit(host_ram_tier(14*gib))==3776*mib);
+  static_assert(SessionTrim::window_limit(host_ram_tier(14*gib))==3200*mib);
+  static_assert(SessionTrim::window_limit(host_ram_tier(20*gib-1))==3200*mib);
   static_assert(SessionTrim::window_limit(host_ram_tier(24*gib))==3456*mib);
+  static_assert(SessionTrim::window_limit(host_ram_tier(28*gib))==3776*mib);
   HostSample host{12*gib,4*gib,0,false};
   DesktopUsage::configure_for_ram(host.total);
   DesktopUsage u{limit+1,170,170,0,second};
@@ -140,10 +146,14 @@ static void pool_headroom() {
     return pool_owner(procs,u.kib,u.measured,u.live,now,adaptive,
                       SessionTrim::pool_candidate(u,now),ledger);
   };
-  for (auto ram : {16u,28u,32u}) {
+  // 16 GiB (SPN-W52 Fold) also uses early pool trimming at 3200 MiB, while
+  // 28/32 GiB hosts keep the unreduced 3776 MiB window limit.
+  for (auto ram : {28u,32u}) {
     DesktopUsage::configure_for_ram(uint64_t(ram)<<20);
     assert(!owner().pid);
   }
+  DesktopUsage::configure_for_ram(16201264ull);
+  assert(owner().early && owner().pid==4 && owner().pages==2);
   DesktopUsage::configure_for_ram(host.total);
   auto o=owner();
   assert(!owner(false).pid && o.early && o.pid==4 && o.pages==2);
@@ -1257,6 +1267,39 @@ static void pte_pressure_levels() {
   assert(pte_pressure_level(s.total, 256625) == 2);
   assert(pte_pressure_level(s.total, 295117) == 2);
   assert(pte_pressure_level(s.total, 295119) == 3);
+  // MRO-W00 / GEM-W40 replay: 12 GB tablets with high pre-launch HarmonyOS
+  // PageTables must never deadlock cold boot or low-live sessions, nor pace
+  // forks before guest PTE growth reaches 64 MiB.
+  constexpr uint64_t mro_total = 12124728;
+  constexpr uint64_t mro_base = 260ull << 10;
+  constexpr uint64_t mro_cur = 305ull << 10;  // >= 92% of 2.7% (~294 MiB), delta +45 MiB
+  assert(pte_pressure_level(mro_total, mro_cur) == 3);
+  assert(!pte_crowded_admission(mro_total, mro_cur, mro_base, 34, true));
+  assert(!pte_crowded_admission(mro_total, mro_cur, mro_base, 50, false));
+  assert(!pte_crowded_admission(mro_total, mro_cur, mro_base, 100, false));
+  assert(!pte_fork_pace_needed(mro_total, mro_cur, mro_base));
+  // GEM-W40 replay: 12 GB tablet with 65 processes at level 3 during/after boot.
+  constexpr uint64_t gem_total = 12055324;
+  constexpr uint64_t gem_base = 245ull << 10;
+  constexpr uint64_t gem_cur = 300ull << 10;  // delta +55 MiB
+  assert(pte_pressure_level(gem_total, gem_cur) == 3);
+  assert(!pte_crowded_admission(gem_total, gem_cur, gem_base, 65, true));
+  assert(!pte_crowded_admission(gem_total, gem_cur, gem_base, 65, false));
+  assert(!pte_fork_pace_needed(gem_total, gem_cur, gem_base));
+  // MatePad Mini replay: low baseline (175 MiB), desktop grows to 309 MiB (+134 MiB).
+  // Never block during first_login or live < 96; engage once desktop is up.
+  constexpr uint64_t mini_base = 179180;
+  constexpr uint64_t mini_cur = 316416;
+  assert(pte_pressure_level(s.total, mini_cur) == 3);
+  assert(!pte_crowded_admission(s.total, mini_cur, mini_base, 93, true));
+  assert(!pte_crowded_admission(s.total, mini_cur, mini_base, 95, false));
+  assert(pte_crowded_admission(s.total, mini_cur, mini_base, 101, false));
+  assert(pte_fork_pace_needed(s.total, mini_cur, mini_base));
+  // Missing baseline fallback still avoids low-live deadlocks.
+  assert(!pte_crowded_admission(s.total, mini_cur, 0, 96, false));
+  assert(pte_crowded_admission(s.total, mini_cur, 0, 112, false));
+  // Non-12 GB tiers (e.g. 16 GB Fold) never engage 12 GB pte_crowded.
+  assert(!pte_crowded_admission(16201264, 420ull << 10, 200ull << 10, 120, false));
 }
 int main() {
   tier_boundaries();

@@ -14,9 +14,10 @@ namespace idroid::pane_dependency {
 inline bool omit_desktop_job(std::string_view file, bool daemon, bool local,
                              bool static_backdrop = false, bool apple_push = false,
                              bool extended = false, bool demand_ready = false,
-                             bool compact_12g = false) {
+                             bool compact_12g = false, bool compact_16g = false) {
   if (file.size() <= 16 || !file.starts_with("com.apple.") || !file.ends_with(".plist")) return false;
   if (local && compact_12g && omit_compact_12g_job(file, daemon)) return true;
+  if (local && compact_16g && omit_compact_16g_job(file, daemon)) return true;
   // The verified projection is the sole source for these providers, including
   // their fallback visibility. Never maintain a second copy in the omit lists.
   if (launch_demand::provider(file, daemon)) return !(local && demand_ready);
@@ -133,7 +134,7 @@ namespace idroid::system_jobs {
 // Select once at boot, before PID 1. Directory reads and the verified cache
 // must stay on that same decision even if the launcher later changes flags.
 struct LaunchProfile {
-  bool desktop{}, local{}, backdrop{}, push{}, extended{}, demand{}, compact_12g{};
+  bool desktop{}, local{}, backdrop{}, push{}, extended{}, demand{}, compact_12g{}, compact_16g{};
 #if defined(MINE_UPDATE_LOOKUP_TRIAL)
   bool update_lookup{};
 #endif
@@ -148,6 +149,7 @@ struct LaunchProfile {
     p.extended = present("MINE_MAC_APP_SERVICES");
     p.demand = p.local && stage();
     p.compact_12g = p.local && present("MINE_TEST_COMPACT_12G");
+    p.compact_16g = p.local && !p.compact_12g && present("MINE_TEST_COMPACT_16G");
     return p;
   }
   bool omit(std::string_view file, bool daemon) const {
@@ -156,7 +158,7 @@ struct LaunchProfile {
         file == "com.apple.softwareupdated.plist") return false;
 #endif
     return desktop && pane_dependency::omit_desktop_job(file, daemon, local, backdrop,
-                                                        push, extended, demand, compact_12g);
+                                                        push, extended, demand, compact_12g, compact_16g);
   }
 };
 const LaunchProfile& launch_profile();

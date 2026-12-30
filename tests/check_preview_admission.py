@@ -734,9 +734,10 @@ int main() {
       assert(service_capacity("MemTotal: 12000000 kB\nMemFree: 1048576 kB\nMemAvailable: 4194304 kB\n",&grow,&spare) && grow && spare==640);
       assert(service_capacity("MemTotal: 12000000 kB\nMemAvailable: 2097152 kB\n",&grow,&spare) && !grow && !spare);
       assert(!service_capacity("MemTotal: 12000000 kB\nMemAvailable: 2097151 kB\n",&grow,&spare) && !spare);
-      assert(service_capacity("MemTotal: 16777216 kB\nMemFree: 1048576 kB\nMemAvailable: 5242880 kB\n",&grow,&spare) && grow && spare==640);
-      assert(service_capacity("MemTotal: 16777216 kB\nMemAvailable: 2621440 kB\n",&grow,&spare) && !grow && !spare);
-      assert(!service_capacity("MemTotal: 16777216 kB\nMemAvailable: 2621439 kB\n",&grow,&spare) && !spare);
+      assert(service_capacity("MemTotal: 16777216 kB\nMemFree: 1048576 kB\nMemAvailable: 4194304 kB\n",&grow,&spare) && grow && spare==640);
+      assert(service_capacity("MemTotal: 16201264 kB\nMemFree: 489248 kB\nMemAvailable: 2336768 kB\n",&grow,&spare) && !grow && spare==245);
+      assert(service_capacity("MemTotal: 16777216 kB\nMemAvailable: 1835008 kB\n",&grow,&spare) && !grow && !spare);
+      assert(!service_capacity("MemTotal: 16777216 kB\nMemAvailable: 1835007 kB\n",&grow,&spare) && !spare);
       assert(service_capacity("MemTotal: 33554432 kB\nMemFree: 1572864 kB\nMemAvailable: 7864320 kB\n",&grow,&spare) && grow && spare==640);
       assert(service_capacity("MemTotal: 33554432 kB\nMemAvailable: 4194304 kB\n",&grow,&spare) && !grow && !spare);
       assert(!service_capacity("MemTotal: 33554432 kB\nMemAvailable: 4194303 kB\n",&grow,&spare) && !spare);

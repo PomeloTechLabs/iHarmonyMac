@@ -141,6 +141,68 @@ constexpr bool omit_compact_12g_job(std::string_view file, bool daemon) {
   return false;
 }
 
+// Conservative 16 GB HarmonyOS foldable/laptop profile (14-20 GiB host RAM).
+// Hides non-hardware, telemetry, Siri/ML, Spotlight indexing, and container-broken
+// crash-loop jobs to save ~30-35 boot processes (~350-500 MiB MemAvailable) so
+// login completes reliably even when HarmonyOS background apps leave ~3 GiB free,
+// while preserving full PC desktop services (clipboard pbs, System Settings,
+// App Store, Apple Account, iCloud, QuickLook, Safari, Wi-Fi, Audio, WeChat).
+constexpr bool omit_compact_16g_job(std::string_view file, bool daemon) {
+  if (file.size() <= 16 || !file.starts_with("com.apple.") || !file.ends_with(".plist")) return false;
+  file.remove_prefix(10);
+  file.remove_suffix(6);
+  if (daemon) {
+    constexpr std::string_view skip_daemons[] = {
+      "spindump", "SubmitDiagInfo", "tailspind", "powerdatad",
+      "ecosystemanalyticsd", "audioanalyticsd", "wifianalyticsd", "wifivelocityd",
+      "perfpowermetricd", "PerfPowerTelemetryClient", "watchdogd",
+      "memory-maintenance", "deleted_helper",
+      "wifip2pd", "BTServer.le", "accessoryd",
+      "bridgeOSUpdateProxy", "cameraispd", "cameraispdarwinsimd",
+      "liquiddetectiond", "griddatad", "lskdd", "oahd",
+      "GameController.gamecontrollerd", "gamepolicyd",
+      "remotemanagementd", "endpointsecurity.endpointsecurityd",
+      "cryptexd", "security.cryptexd",
+      "metadata.mds", "metadata.mds.index", "metadata.mds.index.readonly",
+      "metadata.mds.scan", "metadata.mds.spindump"
+    };
+    for (auto name : skip_daemons) if (file == name) return true;
+    return false;
+  }
+  constexpr std::string_view skip_agents[] = {
+    "spindump_agent", "diagnostics_agent", "diagnosticextensionsd", "diagnosticspushd",
+    "dprivacyd", "metrickitd", "feedbackd", "betaenrollmentagent",
+    "ReportCrash", "CrashReporterSupportHelper",
+    "ScreenTimeAgent", "ScreenTimeSettingsAgent", "UsageTrackingAgent", "FamilyControlsAgent",
+    "RemoteManagementAgent", "DeviceConfigurationAgent", "SoftwareUpdateNotificationManager",
+    "bluetoothuserd", "bluetoothUIServer",
+    "SpacesTouchBarAgent", "controlstrip", "TMHelperAgent",
+    "usbnotificationagent", "midiserver", "rcd",
+    "GameController.gamecontrolleragentd", "GamePolicyAgent", "gamed",
+    "mbproximityhelper", "companiond",
+    "photolibraryd", "cloudphotod", "photoanalysisd",
+    "corespotlightd", "spotlightknowledged", "spotlightknowledged.updater",
+    "textunderstandingd", "assistantd", "intelligenceplatformd",
+    "knowledgeconstructiond", "proactived", "sensingpredictd",
+    "mlhostd", "mlruntimed", "privatecloudcomputed",
+    "GenerativeFunctions.agentstored", "ModelCatalogAgent", "imageplaygroundd",
+    "siriactionsd", "siriappintentsd", "SiriNCService", "siri.launcher", "Siri", "SiriUI",
+    "linkd", "ciphermld", "intelligentroutingd",
+    "remindd", "tipsd", "weatherd", "newsd", "watchlistd",
+    "homeenergyd", "financed", "bookdatastored", "voicebankingd",
+    "stickersd", "peopled", "asktod", "callverificationd",
+    "facetimemessagestored", "imtransferagent", "geoanalyticsd",
+    "businessservicesd", "ensemble", "ndoagent", "seserviced",
+    "swtransparencyd", "timezoneupdates.tznotify", "toolkitd",
+    "SSInvitationAgent", "FeatureAccessAgent", "avatarsd",
+    "familycircled", "askpermissiond", "transparencyd",
+    "familynotificationd", "iCloudNotificationAgent", "iCloudUserNotifications",
+    "icloudmailagent", "icloudwebd", "managedappdistributionagent"
+  };
+  for (auto name : skip_agents) if (file == name) return true;
+  return false;
+}
+
 // A job label is not necessarily a Mach service. Match only advertised
 // client interfaces on 26B131, never APS delegates or cache maintenance.
 // Discovery and scheduling use the same catalog. launchd retains the

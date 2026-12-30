@@ -384,9 +384,9 @@ void run_gpu_host(const std::string& dir, bool trace, bool panel, idroid::boot::
     else if (verbose) argv[argc++] = "-v";
     struct sysinfo si{};
     const uint64_t host_ram = !sysinfo(&si) ? uint64_t(si.totalram) * si.mem_unit : 0;
-    const bool compact_12g = host_ram >= (10ull << 30) && host_ram < (14ull << 30);
+    const bool compact_surface = host_ram >= (10ull << 30) && host_ram < (20ull << 30);
     argv[argc++] = "--surface-ram";
-    argv[argc++] = compact_12g ? "256" : "512";
+    argv[argc++] = compact_surface ? "256" : "512";
     argv[argc++] = socket_path.c_str();
     argv[argc] = nullptr;
     read_device_name = reinterpret_cast<DeviceName>(dlsym(host, "idroid_gpu_name"));
@@ -1981,6 +1981,7 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
   // Never inherit this opt-in from another session, including utility modes.
   unsetenv("MINE_TEST_IDLE_PAGEOUT");
   unsetenv("MINE_TEST_COMPACT_12G");
+  unsetenv("MINE_TEST_COMPACT_16G");
   for (auto* fd = args.fdList.head; fd; fd = fd->next) {
     if (strcmp(fd->fdName, kLogFd) != 0) continue;
     if (dup2(fd->fd, STDOUT_FILENO) < 0 || dup2(fd->fd, STDERR_FILENO) < 0) _exit(125);
@@ -2224,6 +2225,11 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
           setenv("MINE_TEST_COMPACT_12G", "1", 1);
         else
           unsetenv("MINE_TEST_COMPACT_12G");
+        if (idroid::host_memory_stats::compact_16g_tier(host_phys) &&
+            access((dir + "/macos-no-compact-16g").c_str(), F_OK) != 0)
+          setenv("MINE_TEST_COMPACT_16G", "1", 1);
+        else
+          unsetenv("MINE_TEST_COMPACT_16G");
         if (access((dir + "/macos-no-tracked-reuse").c_str(), F_OK) == 0)
           setenv("MINE_TEST_TRACKED_REUSE", "0", 1);
         if (access((dir + "/macos-no-service-heap").c_str(), F_OK) == 0)
@@ -2241,12 +2247,13 @@ extern "C" __attribute__((visibility("default"))) void IHarmonyChild(NativeChild
           setenv("MINE_TEST_LAZY_CACHE","0",1);
         else
           setenv("MINE_TEST_LAZY_CACHE","1",0);
-        printf("macOS policy tracked_reuse=%s service_heap=%s pretrim=%s lazy_cache=%s compact_12g=%d refresh_hz=%u\n",
+        printf("macOS policy tracked_reuse=%s service_heap=%s pretrim=%s lazy_cache=%s compact_12g=%d compact_16g=%d refresh_hz=%u\n",
                getenv("MINE_TEST_TRACKED_REUSE") ? getenv("MINE_TEST_TRACKED_REUSE") : "default",
                getenv("MINE_TEST_SERVICE_HEAP") ? getenv("MINE_TEST_SERVICE_HEAP") : "default",
                getenv("MINE_TEST_CACHE_PRETRIM") ? getenv("MINE_TEST_CACHE_PRETRIM") : "default",
                getenv("MINE_TEST_LAZY_CACHE") ? getenv("MINE_TEST_LAZY_CACHE") : "default",
                int(getenv("MINE_TEST_COMPACT_12G") != nullptr),
+               int(getenv("MINE_TEST_COMPACT_16G") != nullptr),
                host_refresh_hz);
         bool controls = false;
         const bool pcm = idroid::mac_audio::output >= 0 &&

@@ -555,6 +555,12 @@ int main() {
   log.guest("macOS idle paging open=1 attempts=4 acceptedKiB=64 failed=1 slow=4");
   log.guest("macOS idle paging open=1 attempts=0 acceptedKiB=0");
   assert(log.take().empty());
+  log.guest("macOS pte pressure level=3 hostPteMiB=305 capMiB=319 baseMiB=260 private");
+  const auto pte = log.take();
+  assert(pte.ends_with("guest pte level=3 hostMiB=305 capMiB=319 baseMiB=260\n") && pte.find("private") == pte.npos);
+  log.guest("macOS pte pressure level=4 hostPteMiB=305 capMiB=319 baseMiB=260");
+  log.guest("macOS pte pressure level=2 hostPteMiB=305 capMiB=319");
+  assert(log.take().empty());
   auto stress = [&] { for (int i = 0; i < 2000; ++i) log.record("id=%d", i); };
   std::thread a(stress), b(stress);
   a.join();

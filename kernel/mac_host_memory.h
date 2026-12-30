@@ -21,6 +21,9 @@ struct Capacity {
 constexpr bool tablet_12g_tier(uint64_t physical) {
   return physical >= (10ull << 30) && physical < (14ull << 30);
 }
+constexpr bool compact_16g_tier(uint64_t physical) {
+  return physical >= (14ull << 30) && physical < (20ull << 30);
+}
 constexpr bool pro_s_tier(uint64_t physical) {
   return physical >= (20ull << 30) && physical < (28ull << 30);
 }

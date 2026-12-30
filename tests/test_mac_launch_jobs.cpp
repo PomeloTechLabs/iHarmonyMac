@@ -173,6 +173,49 @@ int main() {
                         "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent.plist"}) {
         assert(!compact(file, false));
       }
+      // Conservative 16 GB profile hides telemetry/ML/no-hardware/crash-loop
+      // services while keeping PC desktop services (pbs, Settings, App Store,
+      // Apple Account, iCloud, QuickLook, Safari, Audio, Wi-Fi) intact.
+      auto compact16 = [=](std::string_view file, bool daemon = false) {
+        return omit_desktop_job(file, daemon, local, backdrop, false, false, true, false, true);
+      };
+      for (std::string_view file : {"com.apple.spindump.plist", "com.apple.SubmitDiagInfo.plist",
+                        "com.apple.wifip2pd.plist", "com.apple.BTServer.le.plist",
+                        "com.apple.oahd.plist", "com.apple.GameController.gamecontrollerd.plist",
+                        "com.apple.cryptexd.plist", "com.apple.security.cryptexd.plist",
+                        "com.apple.metadata.mds.plist", "com.apple.perfpowermetricd.plist"}) {
+        assert(compact16(file, true) == local);
+      }
+      for (std::string_view file : {"com.apple.spindump_agent.plist", "com.apple.ScreenTimeAgent.plist",
+                        "com.apple.photolibraryd.plist", "com.apple.corespotlightd.plist",
+                        "com.apple.bluetoothuserd.plist", "com.apple.remindd.plist",
+                        "com.apple.assistantd.plist", "com.apple.intelligenceplatformd.plist",
+                        "com.apple.ReportCrash.plist", "com.apple.tipsd.plist"}) {
+        const bool always_omitted = file == "com.apple.remindd.plist" ||
+                                    file == "com.apple.assistantd.plist" ||
+                                    file == "com.apple.intelligenceplatformd.plist";
+        assert(compact16(file, false) == (local || always_omitted));
+      }
+      for (auto file : {"com.apple.WindowServer.plist", "com.apple.loginwindow.plist",
+                        "com.apple.appstored.plist", "com.apple.mobileassetd.plist",
+                        "com.apple.installcoordinationd.plist", "com.apple.SetStoreUpdateService.plist",
+                        "com.apple.AppSSODaemon.plist", "com.apple.ctkd.plist",
+                        "com.apple.airportd.plist", "com.apple.mDNSResponder.plist",
+                        "com.apple.biometrickitd.plist", "com.apple.akd.plist",
+                        "com.apple.cloudd.plist"}) {
+        assert(!compact16(file, true));
+      }
+      for (auto file : {"com.apple.Finder.plist", "com.apple.dock.plist",
+                        "com.apple.pbs.plist", "com.apple.systemsettingsagent.plist",
+                        "com.apple.mbbackgrounduseragent.plist", "com.apple.SetStoreUpdateService.plist",
+                        "com.apple.appstoreagent.plist", "com.apple.appstorecomponentsd.plist",
+                        "com.apple.calaccessd.plist", "com.apple.bird.plist",
+                        "com.apple.syncdefaultsd.plist", "com.apple.FileProvider.plist",
+                        "com.apple.quicklook.ThumbnailsAgent.plist",
+                        "com.apple.AppSSOAgent.plist", "com.apple.accountsd.plist",
+                        "com.apple.identityservicesd.plist", "com.apple.swcd.plist"}) {
+        assert(!compact16(file, false));
+      }
     }
   }
 }

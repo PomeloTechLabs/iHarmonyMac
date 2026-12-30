@@ -2376,7 +2376,10 @@ struct StartupDependency {
 // or registration. Bind one short admission window to the live Aqua agent.
 // Each role can borrow an ordinary slot at most once, including in flight.
 struct LoginBootstrap {
-  static constexpr uint64_t duration=3000000000ull;
+  // Delayed PendingLogin::reconcile anchors at proxy_start, which on cold
+  // shader boots can already be 3-5 s old. Keep a 15 s bounded window for the
+  // 10 one-shot GUI domain roles so login handoff cannot expire on arrival.
+  static constexpr uint64_t duration=15000000000ull;
   int anchor=-1;
   int32_t pid{}, host{};
   uint64_t birth{}, started{};
@@ -4171,12 +4174,18 @@ bool poll_children() {
 static pid_t fork_guest_with_monitors() {
 #if defined(__OHOS__)
   // When host PageTables approach HongMeng's fixed HKIP MMU pool ceiling
-  // (level 3 = >=92% of cap), wake idle daemons to flush lazy_rx/file_ro PTEs
-  // and briefly pace new spawns (up to 600 ms) before fork clones page tables.
+  // (level 3 = >=92% of cap), wake idle daemons to flush lazy_rx/file_ro PTEs.
+  // Only pause briefly when this spawn actually triggered a fresh trim wave
+  // AND host PageTables have grown materially above pre-launch baseline, so
+  // devices with high HarmonyOS baseline PTEs never stall 600 ms on every fork.
   if (ipc::pte_pressure_level() >= 3) {
-    ipc::request_pte_trim();
-    for (unsigned wait = 0; wait < 6 && ipc::pte_pressure_level() >= 3; ++wait) {
-      usleep(100000);
+    const bool triggered = ipc::request_pte_trim();
+    if (triggered && pressure::pte_fork_pace_needed(
+            pressure::runtime_ram_kib().load(std::memory_order_relaxed),
+            ipc::pte_current_kib(), ipc::pte_baseline_kib())) {
+      for (unsigned wait = 0; wait < 3 && ipc::pte_pressure_level() >= 3; ++wait) {
+        usleep(50000);
+      }
     }
   }
 #endif
@@ -4907,8 +4916,16 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (local_services && window_reserve && elastic_request &&
         pending_login.reconcile(g->procs,startup,sample_time))
       ILOG(kLoad,"macOS GUI domain pid=%d slot=%d anchored=1 delayed=1",startup.pid,startup.anchor);
+    const auto login_headroom = [&] {
+      if (!ipc::host_memory_normal()) return false;
+      if (room) return true;
+      const auto tier = pressure::runtime_tier();
+      if (!tier.floor_kib || tier.floor_kib > (2048ull << 10)) return false;
+      const auto u = usage_now();
+      return u.live < 140 && u.kib < (2400ull << 10);
+    };
     const bool updating = local_services && window_reserve && elastic_request &&
-        limit == kDesktopServices && !image_request && room && ipc::host_memory_normal() &&
+        limit == kDesktopServices && !image_request && login_headroom() &&
         preview_login::active(g->procs,startup.started,sample_time);
     static preview_login::LoginClients login_clients;
     const bool login_burst = updating && sample_time-startup.started < preview_login::burst_ns &&
@@ -5017,13 +5034,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             sample_time - phase_start < phase_limit && ipc::host_memory_normal() &&
             usage.kib < ((startup.started ? 3200ull : 2700ull) << 10) &&
             boot_credit.allow(g->procs,usage.live,kTrialEnd-kBackgroundReserve,startup.started!=0,scoped);
-        const bool pte_crowded =
-            (pressure::runtime_tier().floor_kib == (2048ull << 10)) &&
-            ipc::pte_pressure_level() >= 3;
-        if (pte_crowded) ipc::request_pte_trim();
+        const bool pte_crowded = pressure::pte_crowded_admission(
+            pressure::runtime_ram_kib().load(std::memory_order_relaxed),
+            ipc::pte_current_kib(), ipc::pte_baseline_kib(),
+            usage.live, first_login);
+        if (ipc::pte_pressure_level() >= 3) (void)ipc::request_pte_trim();
         crowded=crowded || pte_crowded || (!first_login && usage.defer(scoped,window_reserve,local));
         if (crowded && local && window_reserve && !image_request && argv && argv[0])
-          login_slot=startup.claim(g->procs,usage,sample_time,room && ipc::host_memory_normal(),
+          login_slot=startup.claim(g->procs,usage,sample_time,login_headroom(),
                                    spawn_audit,argv[1],startup_ticket);
         static unsigned reports=0;
         if (crowded && !(reports++ % 64))
@@ -5498,7 +5516,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       ILOG(kLoad,"macOS login handoff slot=%d live=%u audit=%d",pslot,cached_usage.live,spawn_audit!=nullptr);
     }
     if (pslot<0 && provider && local_services && window_reserve && elastic_request &&
-        limit==kDesktopServices && !image_request && room && reserve_memory() &&
+        limit==kDesktopServices && !image_request && login_headroom() && reserve_memory() &&
         ipc::host_memory_normal() && !getenv("MINE_TEST_SERVICE_TRIAL") &&
         argv && argv[0] && argv[1] && preview_login::rendering_job(argv[1])) {
       pslot=preview_login::aqua_slot(g->procs,startup,usage_now(),spawn_audit,sample_time,

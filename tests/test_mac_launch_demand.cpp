@@ -7,7 +7,7 @@ using namespace idroid::launch_demand;
 using idroid::pane_dependency::omit_desktop_job;
 
 int main() {
-  for (unsigned bits = 0; bits < 128; ++bits) {
+  for (unsigned bits = 0; bits < 256; ++bits) {
     unsigned calls = 0;
     auto profile = idroid::system_jobs::LaunchProfile::prepare([&](std::string_view key) {
       if (key == "MINE_TEST_VIRTUAL_DISPLAY") return bool(bits & 1);
@@ -16,20 +16,24 @@ int main() {
       if (key == "MINE_MAC_APPLE_PUSH") return bool(bits & 8);
       if (key == "MINE_MAC_APP_SERVICES") return bool(bits & 16);
       if (key == "MINE_TEST_COMPACT_12G") return bool(bits & 64);
+      if (key == "MINE_TEST_COMPACT_16G") return bool(bits & 128);
       assert(false);
       return false;
     }, [&] { ++calls; return bool(bits & 32); });
     assert(calls == unsigned((bits & 3) == 3));
     assert(profile.demand == ((bits & 35) == 35));
     assert(profile.compact_12g == ((bits & 67) == 67));
+    assert(profile.compact_16g == ((bits & 195) == 131));
     assert(profile.omit("com.apple.apsd.plist", true) == ((bits & 9) == 1));
     assert(profile.omit("com.apple.wallpaper.plist", false) == ((bits & 7) == 7));
     assert(profile.omit("com.apple.revisiond.plist", true) == ((bits & 19) == 3));
     assert(!profile.omit("com.apple.identityservicesd.plist", false));
     assert(profile.omit("com.apple.assistantd.plist", false) ==
-           ((bits & 1) && (!profile.demand || profile.compact_12g)));
-    assert(profile.omit("com.apple.spindump.plist", true) == profile.compact_12g);
-    assert(profile.omit("com.apple.ScreenTimeAgent.plist", false) == profile.compact_12g);
+           ((bits & 1) && (!profile.demand || profile.compact_12g || profile.compact_16g)));
+    assert(profile.omit("com.apple.spindump.plist", true) == (profile.compact_12g || profile.compact_16g));
+    assert(profile.omit("com.apple.ScreenTimeAgent.plist", false) == (profile.compact_12g || profile.compact_16g));
+    assert(profile.omit("com.apple.pbs.plist", false) == profile.compact_12g);
+    assert(profile.omit("com.apple.appstored.plist", true) == profile.compact_12g);
     assert(!profile.omit("com.apple.FileProvider.plist", false));
     assert(!profile.omit("com.apple.AppSSOAgent.plist", false));
   }
